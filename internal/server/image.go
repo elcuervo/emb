@@ -12,6 +12,7 @@ import (
 
 	"github.com/tidwall/redcon"
 
+	"github.com/elcuervo/emb/internal/imageproc"
 	"github.com/elcuervo/emb/internal/registry"
 )
 
@@ -20,6 +21,35 @@ import (
 // key (never stale), each output of one image is addressable on its own, and
 // model-scoped flush still works.
 const imageCachePrefix = "img:"
+
+// imageDecodeBudgetPerCPU is the decoded-pixel memory one effective CPU may
+// keep in flight. Live footprint is ~8 B/px (decoded source plus NRGBA copy);
+// 96 MiB is the measured footprint of a 12 MP image, so images that size keep
+// the full CPU-derived concurrency and only larger ones are throttled.
+const imageDecodeBudgetPerCPU = 96 << 20
+
+// imageWorkers sizes decode concurrency from the largest declared image in a
+// chunk: budget/(largestPixels*8) images fit in the memory budget. The result
+// is floored at 1 (an image larger than the budget still decodes, one at a
+// time) and capped by GOMAXPROCS and the chunk length.
+func imageWorkers(largestPixels, budget int64, images int) int {
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if largestPixels > 0 && budget > 0 {
+		if per := budget / (largestPixels * 8); per < int64(workers) {
+			workers = int(max(per, 1))
+		}
+	}
+	if workers > images {
+		workers = images
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	return workers
+}
 
 // Image batch chunk bounds. Peak memory for one command is proportional to a
 // chunk, not to the number of images: an image expands to exactly 3*size*size
@@ -396,13 +426,23 @@ func (s *Server) embedImages(modelName string, res *registry.ImageResources, out
 		}
 
 		out := make([]preprocessed, len(chunk))
-		workers := runtime.GOMAXPROCS(0)
-		if workers < 1 {
-			workers = 1
+		// Size decode concurrency from the largest declared image in the chunk,
+		// not from max_image_pixels: the cap is 33.5 MP even when the images are
+		// small, so sizing by it would throttle every default-config request. One
+		// header-only pass (no pixel allocation) supplies the declared size; a
+		// header error is left to plan.Tensor, which fails only that slot.
+		var largestPixels int64
+		for _, slot := range chunk {
+			cfg, _, err := imageproc.DecodeConfig(images[slot], plan.MaxPixels)
+			if err != nil {
+				continue
+			}
+			if px := int64(cfg.Width) * int64(cfg.Height); px > largestPixels {
+				largestPixels = px
+			}
 		}
-		if workers > len(chunk) {
-			workers = len(chunk)
-		}
+		budget := min(imageDecodeBudgetPerCPU*int64(registry.EffectiveNumCPU()), int64(registry.EffectiveMemoryLimit()/4))
+		workers := imageWorkers(largestPixels, budget, len(chunk))
 		sem := make(chan struct{}, workers)
 		var wg sync.WaitGroup
 		var preprocessNs atomic.Int64

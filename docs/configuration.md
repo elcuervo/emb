@@ -607,6 +607,12 @@ unauthenticated client point snapshot writes at an arbitrary path. Bind
 `localhost` for a password-free deployment, or set `password` (and `AUTH`)
 when serving non-loopback clients.
 
+The same gate covers `CONFIG SET` for the request caps
+`max_command_bytes`, `max_image_pixels`, `max_images`, `max_texts`, and
+`max_pairs`: an exposed, unauthenticated client cannot change or clear its own
+guards, while a loopback or authenticated client can still set them, including
+`0` for unlimited.
+
 ## Shutdown
 
 SIGTERM, SIGINT, and the `SHUTDOWN` command run the same sequence. These

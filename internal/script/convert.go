@@ -35,13 +35,19 @@ type ReplyWriter interface {
 // tables always produce identical bytes (content-addressed caching depends on
 // deterministic conversion). Mixed key tables (ints and strings) are an error.
 func Convert(w ReplyWriter, v lua.LValue) error {
-	if err := convertValue(w, v); err != nil {
+	if err := convertValue(w, v, 0); err != nil {
 		return fmt.Errorf("converting script result: %w", err)
 	}
 	return nil
 }
 
-func convertValue(w ReplyWriter, v lua.LValue) error {
+// maxReplyDepth bounds how deeply a script result may nest. It matches
+// gopher-lua's call-stack limit, so a value that converts is one a script could
+// have built without hitting Lua's own guard; a cycle hits this bound and
+// returns an error instead of recursing until the Go stack overflows.
+const maxReplyDepth = 200
+
+func convertValue(w ReplyWriter, v lua.LValue, depth int) error {
 	switch t := v.(type) {
 	case lua.LBool:
 		if bool(t) {
@@ -59,14 +65,17 @@ func convertValue(w ReplyWriter, v lua.LValue) error {
 	case lua.LString:
 		w.WriteBulk([]byte(t))
 	case *lua.LTable:
-		return convertTable(w, t)
+		if depth >= maxReplyDepth {
+			return fmt.Errorf("value exceeds %d levels of nesting", maxReplyDepth)
+		}
+		return convertTable(w, t, depth+1)
 	default:
 		w.WriteNull()
 	}
 	return nil
 }
 
-func convertTable(w ReplyWriter, t *lua.LTable) error {
+func convertTable(w ReplyWriter, t *lua.LTable, depth int) error {
 	keys := make([]lua.LValue, 0, t.Len())
 	intLike := true
 	strOnly := true
@@ -109,7 +118,7 @@ func convertTable(w ReplyWriter, t *lua.LTable) error {
 		list := sortedIntKeys(keys)
 		w.WriteArray(len(list))
 		for _, k := range list {
-			if err := convertValue(w, t.RawGetInt(k)); err != nil {
+			if err := convertValue(w, t.RawGetInt(k), depth); err != nil {
 				return err
 			}
 		}
@@ -130,7 +139,7 @@ func convertTable(w ReplyWriter, t *lua.LTable) error {
 		w.WriteArray(2 * len(names))
 		for _, name := range names {
 			w.WriteBulk([]byte(name))
-			if err := convertValue(w, t.RawGetString(name)); err != nil {
+			if err := convertValue(w, t.RawGetString(name), depth); err != nil {
 				return err
 			}
 		}

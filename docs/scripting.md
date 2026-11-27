@@ -191,8 +191,10 @@ requires in practice:
   in a script.
 - **Limits.** Each evaluation is bounded by a wall-clock deadline, a call-stack
   depth limit, a script-size cap, and a per-evaluation tensor-element budget
-  (inputs and outputs both count). Exceeding a bound fails only that request.
-  Scripted commands count toward `max_concurrent_requests`.
+  (inputs and outputs both count). Returned values — both the RESP reply and
+  `json.encode` — may nest at most 200 levels; a deeper or cyclic table fails
+  that request instead of exhausting the stack. Exceeding a bound fails only
+  that request. Scripted commands count toward `max_concurrent_requests`.
 - **Memory and parallelism.** A scripted model loads its named-tensor sessions
   and tokenizer **lazily**: a script that returns a constant, or that only uses
   `emb.embed`, opens none. When a script calls `emb.run`, `script_workers`
