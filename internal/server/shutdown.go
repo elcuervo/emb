@@ -178,7 +178,7 @@ func (s *Server) Shutdown(ctx context.Context, flags config.ShutdownFlags) error
 	if gate := s.gate.Load(); gate != nil {
 		gate.Release()
 	}
-	closeErr := s.srv.Close()
+	closeErr := s.closeRedcon()
 	s.finishShutdown()
 	if timedOut {
 		return errors.Join(ErrShutdownTimeout, drainCtx.Err(), closeErr)

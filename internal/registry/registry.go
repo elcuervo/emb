@@ -1380,21 +1380,29 @@ func (r *Registry) ResolveReady(name string) (*ModelEntry, error) {
 		r.mu.RUnlock()
 		return entry, nil
 	}
-	r.mu.RUnlock()
 
 	// Start the load off the request path. once makes it single-flight, so
 	// concurrent requests cannot each start a load or wait on one another;
 	// loadKick makes the *goroutine* single-flight too, so a storm of not-ready
-	// requests spawns one background load instead of one goroutine (each holding
-	// the read lock) per request. The read lock is held for the load's duration
-	// so a concurrent Close waits for it instead of closing resources under it.
+	// requests spawns one background load instead of one goroutine per request.
+	// The read lock stays held across the spawn, so a Close already waiting
+	// cannot clear the map before the load is registered. The goroutine then
+	// takes the read lock itself and re-checks that its entry is still the
+	// registered one: a registry closed in between no longer holds it, and the
+	// load returns without opening a session. Holding the lock for the load's
+	// duration (the goroutine's own RLock) is what makes Close wait for it
+	// instead of closing resources under it.
 	entry.loadKick.Do(func() {
 		go func() {
 			r.mu.RLock()
 			defer r.mu.RUnlock()
+			if r.models[name] != entry {
+				return
+			}
 			entry.once.Do(entry.startLoad)
 		}()
 	})
+	r.mu.RUnlock()
 
 	if entry.layoutDecided() {
 		return entry, nil

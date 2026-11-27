@@ -664,11 +664,23 @@ func (s *Server) Close() error {
 		s.telemetryExport.Close()
 	}
 	if gate := s.gate.Load(); gate != nil {
-		// Let a held Accept return, so redcon's serve loop ends (and closes its
-		// connections) instead of blocking on the gate forever.
+		// Let a held Accept return, and close the bound listener directly: a
+		// Close that races the first Serve has not reached redcon's registration
+		// yet, so redcon would report "not serving" and leak the listener.
 		gate.Release()
+		_ = gate.Close()
 	}
-	return s.srv.Close()
+	return s.closeRedcon()
+}
+
+// closeRedcon stops redcon's serve loop, tolerating a Close that races the
+// first Serve: the listener is already closed by the gate, and redcon reports
+// "not serving" until Serve registers it.
+func (s *Server) closeRedcon() error {
+	if err := s.srv.Close(); err != nil && err.Error() != "not serving" {
+		return err
+	}
+	return nil
 }
 
 func (s *Server) SetReady() {

@@ -608,20 +608,36 @@ func (s *Server) WarmScripts(warmups []ScriptWarmup) <-chan struct{} {
 
 // warmScriptsAsync is WarmScripts with the client-traffic signal injected, so
 // both the schedule (it returns before the warm completes) and the yield rule
-// are testable without racing a real client.
+// are testable without racing a real client. The warm joins s.active, so
+// Shutdown's drain waits for an in-flight payload before resources close.
 func (s *Server) warmScriptsAsync(warmups []ScriptWarmup, served func(model string) int64) <-chan struct{} {
 	done := make(chan struct{})
+	s.admissionMu.Lock()
+	if s.shuttingDown.Load() {
+		s.admissionMu.Unlock()
+		close(done)
+		return done
+	}
+	s.active.Add(1)
+	s.admissionMu.Unlock()
 	go func() {
 		defer close(done)
+		defer s.active.Done()
 		s.warmScripts(warmups, served)
 	}()
 	return done
 }
 
 // warmScripts is the warm loop: payloads in declared order, stopping when the
-// client-traffic signal moves.
+// client-traffic signal moves or shutdown begins. A payload already inside
+// inference is allowed to finish (the drain waits for it); the next one never
+// starts, so Close cannot run under a warm payload.
 func (s *Server) warmScripts(warmups []ScriptWarmup, served func(model string) int64) {
 	for _, w := range warmups {
+		if s.shuttingDown.Load() {
+			log.Printf("warm: shutdown requested; skipping %q", w.Model)
+			return
+		}
 		entry, ok := s.scripts.Get(w.Model, w.SHA)
 		if !ok {
 			log.Printf("warm: model %q has no script %s", w.Model, w.SHA)
@@ -632,6 +648,10 @@ func (s *Server) warmScripts(warmups []ScriptWarmup, served func(model string) i
 			if served(w.Model) != baseline {
 				log.Printf("warm: %q stopped after %d payload(s): a client request was served", w.Model, i)
 				break
+			}
+			if s.shuttingDown.Load() {
+				log.Printf("warm: %q stopped after %d payload(s): shutdown requested", w.Model, i)
+				return
 			}
 			ctx, cancel := s.admissionContext()
 			_, _, err := s.evalScripted(ctx, w.Model, entry.src, w.SHA, entry.config, entry.digest, []string{p.Text}, p.Args)
