@@ -291,8 +291,9 @@ starts its layout in the background when its first request arrives
 (single-flight, so concurrent refusals start no second load), and requests that
 arrive while its layout is undecided are answered `ERR not ready: model "x" is
 initializing` rather than waiting for calibration. `EMB.MODELS` reports each
-model's state (`ready`, `loading`, `uninitialized`, or `failed: <reason>`), so a
-lazy path is observable instead of just slow. For a model on a serving path, set
+model's state (`ready`, `loading`, `uninitialized`, or `failed`; a failure's
+reason stays in the server log), so a lazy path is observable instead of just
+slow. For a model on a serving path, set
 `preload: true`: readiness then waits for the layout at boot instead of the
 first requests after a cold start being refused.
 

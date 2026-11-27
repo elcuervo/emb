@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -79,7 +80,6 @@ type ModelEntry struct {
 	loadKick    sync.Once
 	cfg         config.ModelConfig
 	poolReady   atomic.Bool
-	loaded      atomic.Bool
 	loadErr     error
 	loadStarted atomic.Bool
 	loadDone    atomic.Bool
@@ -650,7 +650,7 @@ func (e *ModelEntry) setLayout(out layoutOutcome) {
 }
 
 func (e *ModelEntry) ensurePool() error {
-	if e.loaded.Load() {
+	if e.poolReady.Load() {
 		return nil
 	}
 
@@ -864,7 +864,6 @@ func (e *ModelEntry) ensurePool() error {
 
 	e.Pool = pool
 	e.poolReady.Store(true)
-	e.loaded.Store(true)
 	workers := numWorkers
 	batchInfo := ""
 	if timeoutMS > 0 {
@@ -1067,14 +1066,19 @@ func downloadModel(cfg *config.ModelConfig, name string) error {
 	}
 	if _, err := os.Stat(cfg.ONNX); err == nil {
 		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("checking %s: %w", cfg.ONNX, err)
 	}
 	// With quantize enabled the download writes the pre-quantized member next to
 	// the configured fp32 path, which is never created. Without this the model
 	// would re-download on every boot.
 	if cfg.Quantize != "off" {
 		for _, q := range hfhub.QuantizedWeightNames {
-			if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(q))); err == nil {
+			cand := filepath.Join(dir, filepath.FromSlash(q))
+			if _, err := os.Stat(cand); err == nil {
 				return nil
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("checking %s: %w", cand, err)
 			}
 		}
 	}
@@ -1096,10 +1100,12 @@ func downloadModel(cfg *config.ModelConfig, name string) error {
 		// dual-encoder model that names a tokenizer must get it or every text
 		// command fails after a load that looked successful.
 		if cfg.Tokenizer != "" {
-			if _, err := os.Stat(cfg.Tokenizer); err != nil {
+			if _, err := os.Stat(cfg.Tokenizer); errors.Is(err, fs.ErrNotExist) {
 				if _, err := client.Download(tokenizerRepo, "tokenizer.json", dir); err != nil {
 					return fmt.Errorf("downloading tokenizer from %s: %w", tokenizerRepo, err)
 				}
+			} else if err != nil {
+				return fmt.Errorf("checking %s: %w", cfg.Tokenizer, err)
 			}
 		}
 		log.Printf("  downloaded %s to %s", name, dir)
@@ -1352,6 +1358,9 @@ func (e *ModelEntry) Preload() error {
 // the request path, and the caller gets an explicit answer it can retry.
 var ErrNotReady = errors.New("not ready")
 
+// ErrModelNotFound reports a lookup for a model that is not registered.
+var ErrModelNotFound = errors.New("model not found")
+
 // ResolveReady returns a model entry whose embedding layout is decided, without
 // ever initializing one on the caller's path. An undecided model is started in
 // the background (once, idempotent) and reported as not ready, so no request
@@ -1363,7 +1372,7 @@ func (r *Registry) ResolveReady(name string) (*ModelEntry, error) {
 	entry, ok := r.models[name]
 	if !ok {
 		r.mu.RUnlock()
-		return nil, fmt.Errorf("model '%s' not found", name)
+		return nil, fmt.Errorf("%w: %q", ErrModelNotFound, name)
 	}
 	if entry.layoutDecided() {
 		r.mu.RUnlock()
@@ -1422,9 +1431,10 @@ func (e *ModelEntry) LoadError() error {
 }
 
 // Status is the model's readiness answer, exported by EMB.MODELS: "ready" once
-// its embedding layout is decided, "failed: <reason>" once a load has failed,
-// "loading" while initialization runs, "uninitialized" for a lazy model that has
-// not been asked for anything yet. It reads published state only and never
+// its embedding layout is decided, "failed" once a load has failed, "loading"
+// while initialization runs, "uninitialized" for a lazy model that has not been
+// asked for anything yet. A failure reports no reason: the chain names host
+// paths and is logged at load time. It reads published state only and never
 // starts an initialization.
 func (e *ModelEntry) Status() string {
 	switch {
@@ -1432,7 +1442,7 @@ func (e *ModelEntry) Status() string {
 		return "ready"
 	case e.loadDone.Load():
 		if e.loadErr != nil {
-			return "failed: " + e.loadErr.Error()
+			return "failed"
 		}
 		return "ready"
 	case e.loadStarted.Load():
@@ -1484,7 +1494,7 @@ func (r *Registry) Resolve(name string) (*ModelEntry, error) {
 	defer r.mu.RUnlock()
 	entry, ok := r.models[name]
 	if !ok {
-		return nil, fmt.Errorf("model '%s' not found", name)
+		return nil, fmt.Errorf("%w: %q", ErrModelNotFound, name)
 	}
 	return entry, nil
 }
@@ -1546,18 +1556,6 @@ func (r *Registry) Add(name string, entry *ModelEntry) {
 	r.models[name] = entry
 }
 
-func (r *Registry) ModelsLoaded() (loaded, total int) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	total = len(r.models)
-	for _, entry := range r.models {
-		if entry.loaded.Load() {
-			loaded++
-		}
-	}
-	return loaded, total
-}
-
 func (r *Registry) SetModelCount(n int) {
 	r.totalModels.Store(int64(n))
 }
@@ -1601,7 +1599,7 @@ func (r *Registry) FingerprintState() map[string]ModelFingerprint {
 	result := make(map[string]ModelFingerprint, len(models))
 	for _, entry := range models {
 		st := ModelFingerprint{Dim: entry.Dim}
-		if entry.loaded.Load() {
+		if entry.LoadedPool() != nil {
 			fp, err := entry.Fingerprint()
 			if err != nil {
 				log.Printf("snapshot: skipping loaded model %q fingerprint: %v", entry.Name, err)

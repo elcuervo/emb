@@ -47,8 +47,8 @@ func TestServerSnapshotRestoreLifecycle(t *testing.T) {
 		if got := s.cache.Stats().Entries; got != 0 {
 			t.Fatalf("live cache entries = %d, want 0 (quarantined)", got)
 		}
-		if loaded, _ := s.reg.ModelsLoaded(); loaded != 0 {
-			t.Fatalf("restore loaded %d lazy model sessions", loaded)
+		if s.reg.List()[0].LoadedPool() != nil || s.reg.List()[0].Status() != "uninitialized" {
+			t.Fatalf("restore loaded lazy model state: pool=%v status=%q", s.reg.List()[0].LoadedPool(), s.reg.List()[0].Status())
 		}
 		if status := s.snapshot.Status(); status.RestoreError != "" || status.RestoredEntries != 0 || status.QuarantinedEntries != 2 {
 			t.Fatalf("restore status = %#v", status)
@@ -103,7 +103,7 @@ func TestServerSnapshotRestoreLifecycle(t *testing.T) {
 	})
 }
 
-func TestServerSnapshotQuarantineAdmission(t *testing.T) {
+func TestServerSnapshotPreloadedAdmission(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.embcache")
 	makeLifecycleSnapshot(t, path)
 	addr, srv := serveTestWithCacheOptions(t, "1MB", WithPersistence(PersistenceConfig{
@@ -111,28 +111,19 @@ func TestServerSnapshotQuarantineAdmission(t *testing.T) {
 	}))
 	srv.SetReady()
 
-	// Boot: records for the never-loaded "test" model stay quarantined; the
-	// live cache must not serve them before the model loads.
-	if got := srv.cache.Stats().Entries; got != 0 {
-		t.Fatalf("live cache entries = %d, want 0 before first load", got)
+	// Boot: this model's pool is already built, so restore verifies its
+	// fingerprint and admits both records instead of quarantining them.
+	if got := srv.cache.Stats().Entries; got != 2 {
+		t.Fatalf("live cache entries = %d, want 2 admitted at boot", got)
 	}
-	if status := srv.snapshot.Status(); status.RestoreError != "" || status.QuarantinedEntries != 2 {
+	if status := srv.snapshot.Status(); status.RestoreError != "" || status.QuarantinedEntries != 0 {
 		t.Fatalf("restore status = %#v", status)
-	}
-
-	// The first request loads the model, verifies the stored fingerprint, and
-	// admits the two quarantined records before embedding the miss.
-	if got := redisCmd(t, addr, "EMB", "test", "hello"); got.kind != "bulk" {
-		t.Fatalf("EMB = %#v", got)
-	}
-	if got := srv.cache.Stats().Entries; got != 3 {
-		t.Fatalf("cache entries after admission = %d, want 3 (2 restored + 1 miss)", got)
 	}
 	srv.quarantineMu.Lock()
 	pending := len(srv.quarantine)
 	srv.quarantineMu.Unlock()
 	if pending != 0 {
-		t.Fatalf("quarantine not consumed: %d buckets remain", pending)
+		t.Fatalf("quarantine holds %d buckets for a loaded model", pending)
 	}
 
 	// A restored record now serves as a plain cache hit.

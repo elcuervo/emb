@@ -348,7 +348,10 @@ func readSnapshot(path string, maxBytes int64, current map[string]registry.Model
 		return result, errors.New("invalid snapshot magic")
 	}
 	version, err := readU16(stream)
-	if err != nil || version != snapshotVersion {
+	if err != nil {
+		return result, fmt.Errorf("reading snapshot version: %w", err)
+	}
+	if version != snapshotVersion {
 		return result, fmt.Errorf("unsupported snapshot version %d", version)
 	}
 	payloadSize, err := readU64(stream)
@@ -366,7 +369,10 @@ func readSnapshot(path string, maxBytes int64, current map[string]registry.Model
 		return result, errors.New("unsupported snapshot numeric representation")
 	}
 	modelCount, err := readU32(stream)
-	if err != nil || modelCount > maxSnapshotModels {
+	if err != nil {
+		return result, fmt.Errorf("reading snapshot model count: %w", err)
+	}
+	if modelCount > maxSnapshotModels {
 		return result, errors.New("invalid snapshot model count")
 	}
 	compatible := make(map[string]registry.ModelFingerprint)
@@ -397,7 +403,10 @@ func readSnapshot(path string, maxBytes int64, current map[string]registry.Model
 		}
 	}
 	entryCount, err := readU64(stream)
-	if err != nil || entryCount > uint64(maxBytes/48)+1 {
+	if err != nil {
+		return result, fmt.Errorf("reading snapshot entry count: %w", err)
+	}
+	if entryCount > uint64(maxBytes/48)+1 {
 		return result, errors.New("invalid snapshot entry count")
 	}
 	seen := make(map[string]struct{})

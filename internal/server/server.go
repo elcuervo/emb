@@ -1034,13 +1034,16 @@ func admissionBusyMessage(err error) (string, bool) {
 
 // writeModelError maps a registry lookup error to its reply: a model whose
 // layout is still undecided is a not-ready answer (the caller may retry), not an
-// internal error.
+// internal error. Every other failure is a model-load failure whose chain names
+// host paths (ORT quotes the model directory), so it stays in the log and the
+// client gets one stable message.
 func writeModelError(conn redcon.Conn, err error) {
-	if errors.Is(err, registry.ErrNotReady) {
+	if errors.Is(err, registry.ErrNotReady) || errors.Is(err, registry.ErrModelNotFound) {
 		conn.WriteError("ERR " + err.Error())
 		return
 	}
-	conn.WriteError(fmt.Sprintf("ERR %v", err))
+	log.Printf("model request failed: %v", err)
+	conn.WriteError("ERR model unavailable")
 }
 
 func (s *Server) handleEMB(conn redcon.Conn, cmd redcon.Command) {

@@ -806,10 +806,11 @@ func serveImageBatchCap(t *testing.T, batchCap int) (string, *Server, map[string
 	return addr, srv, map[string]*fakeImageSession{"imgA": fake}
 }
 
-// TestTextOnImageOnlyModelNamesMissingTokenizer proves an image-only model
-// loads without a tokenizer, serves the image surface, and answers a text
-// command with an error naming the model and the tokenizer file it wanted.
-func TestTextOnImageOnlyModelNamesMissingTokenizer(t *testing.T) {
+// TestTextOnImageOnlyModelFailsOpaque proves an image-only model loads without
+// a tokenizer and serves the image surface, while a text command answers with
+// the stable model-unavailable error: the missing-tokenizer chain (and the path
+// it names) stays in the log.
+func TestTextOnImageOnlyModelFailsOpaque(t *testing.T) {
 	const model = "../../models/minilm/model.onnx"
 	if _, err := os.Stat(model); err != nil {
 		t.Skipf("test model not present: %v (run: just download-model)", err)
@@ -858,8 +859,13 @@ func TestTextOnImageOnlyModelNamesMissingTokenizer(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		got = errorOf(t, redisCmd(t, addr, "EMB", "imgonly", "hello"))
 	}
-	if !strings.Contains(got, "imgonly") || !strings.Contains(got, "tokenizer") {
-		t.Fatalf("text on an image-only model = %q, want the model and the missing tokenizer named", got)
+	if got != "ERR model unavailable" {
+		t.Fatalf("text on an image-only model = %q, want ERR model unavailable", got)
+	}
+	for _, leak := range []string{"/", "tokenizer", "imgonly"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("reply %q discloses %q", got, leak)
+		}
 	}
 }
 
