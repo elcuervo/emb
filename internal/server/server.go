@@ -1009,7 +1009,10 @@ func (s *Server) embedTexts(ctx context.Context, entry *registry.ModelEntry, mod
 	return results, fromResponse(cached, resp), nil
 }
 
-// admissionContext bounds how long an inference command may wait for admission.
+// admissionContext bounds how long an inference command may wait for CPU
+// admission. It bounds the wait only: a run admitted before the deadline
+// completes even if it outlives it, and a client disconnect is not observed
+// because redcon exposes no per-connection request context.
 func (s *Server) admissionContext() (context.Context, context.CancelFunc) {
 	if s.admissionTimeout <= 0 {
 		return context.Background(), func() {}
@@ -1100,8 +1103,8 @@ func (s *Server) handleEMB(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 
-	// One deadline for the whole command: it bounds the wait for admission and
-	// lets work whose caller has gone away stop rather than run to completion.
+	// One deadline for the whole command: it bounds the wait for CPU admission.
+	// An admitted run completes; a client disconnect is not observed.
 	ctx, cancel := s.admissionContext()
 	defer cancel()
 

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -103,7 +104,7 @@ func (f *fakeImageSession) Close() error { return nil }
 // pin the admission phase instead of measuring wall time. The wait is spent, not
 // just reported: the server subtracts it from the timed run, which would go
 // negative for a wait that never happened.
-func (f *fakeImageSession) RunNamedAdmitted(inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, time.Duration, error) {
+func (f *fakeImageSession) RunNamedAdmitted(_ context.Context, inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, time.Duration, error) {
 	time.Sleep(f.admitWait)
 	out, err := f.RunNamed(inputs)
 	return out, f.admitWait, err
@@ -426,7 +427,7 @@ func TestEMBIMGBatchDimensionMismatch(t *testing.T) {
 			}
 
 			srv := New(getFreeAddr(), reg, "", "", nil)
-			results, _, errs := srv.embedImages("imgA", ir, ir.Outputs, images)
+			results, _, errs := srv.embedImages(context.Background(), "imgA", ir, ir.Outputs, images)
 
 			want := fmt.Sprintf("image output %q has batch dimension %d, want %d",
 				"embedding", tc.outBatch, tc.images)

@@ -221,17 +221,17 @@ type budgetedNamedSession struct {
 }
 
 func (s *budgetedNamedSession) RunNamed(inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, error) {
-	out, _, err := s.RunNamedAdmitted(inputs)
+	out, _, err := s.RunNamedAdmitted(context.Background(), inputs)
 	return out, err
 }
 
 // RunNamedAdmitted runs the session and hands the wait the run paid at the gate
-// back to the caller with the run's result. The scripted and image host APIs
-// carry no context of their own, so their wait is bounded by the queue bound
-// alone; as with budgetedSession, the wait travels with the run rather than on
-// a field a leased session's other callers could overwrite.
-func (s *budgetedNamedSession) RunNamedAdmitted(inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, time.Duration, error) {
-	release, waited, err := s.gate.AcquireContextWait(context.Background(), s.width)
+// back to the caller with the run's result. Only the wait observes ctx: a run
+// admitted before the deadline completes, as documented. As with
+// budgetedSession, the wait travels with the run rather than on a field a
+// leased session's other callers could overwrite.
+func (s *budgetedNamedSession) RunNamedAdmitted(ctx context.Context, inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, time.Duration, error) {
+	release, waited, err := s.gate.AcquireContextWait(ctx, s.width)
 	if err != nil {
 		return nil, waited, err
 	}
@@ -243,14 +243,15 @@ func (s *budgetedNamedSession) RunNamedAdmitted(inputs []onnx.NamedTensor) (map[
 // admittedNamedSession is implemented by the gate wrappers: the wait a named run
 // paid at the gate travels back with the run's own result.
 type admittedNamedSession interface {
-	RunNamedAdmitted(inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, time.Duration, error)
+	RunNamedAdmitted(ctx context.Context, inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, time.Duration, error)
 }
 
 // runNamedAdmitted runs inputs and reports the wait the run paid at the CPU
-// gate, zero for sessions that do not pass through the gate.
-func runNamedAdmitted(sess onnx.NamedSession, inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, time.Duration, error) {
+// gate, zero for sessions that do not pass through the gate. ctx bounds that
+// wait; a fake without a gate ignores it.
+func runNamedAdmitted(ctx context.Context, sess onnx.NamedSession, inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, time.Duration, error) {
 	if a, ok := sess.(admittedNamedSession); ok {
-		return a.RunNamedAdmitted(inputs)
+		return a.RunNamedAdmitted(ctx, inputs)
 	}
 	out, err := sess.RunNamed(inputs)
 	return out, 0, err

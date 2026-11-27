@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 	"os"
@@ -343,7 +344,7 @@ func TestImageResourcesEmbedSingleRunBatched(t *testing.T) {
 	elem := plan.ElementCount()
 	a := make([]float32, elem)
 	b := make([]float32, elem)
-	got, _, err := res.Embed([][]float32{a, b}, outputs)
+	got, _, err := res.Embed(context.Background(), [][]float32{a, b}, outputs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +378,7 @@ func TestImageResourcesMeanPoolNormalizes(t *testing.T) {
 	}
 	outputs := []ImageOutput{{Name: "embedding", Tensor: "last_hidden_state", Select: "mean", Rows: 1, Dim: 2}}
 	res := &ImageResources{Sessions: []onnx.NamedSession{fake}, Plan: plan, Outputs: outputs, Normalize: true}
-	got, _, err := res.Embed([][]float32{make([]float32, plan.ElementCount())}, outputs)
+	got, _, err := res.Embed(context.Background(), [][]float32{make([]float32, plan.ElementCount())}, outputs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -733,7 +734,7 @@ func TestImageResourcesTokenGridValidation(t *testing.T) {
 		},
 	}}
 	res := &ImageResources{Sessions: []onnx.NamedSession{ok}, Plan: plan, Outputs: outputs, Normalize: false}
-	got, _, err := res.Embed([][]float32{make([]float32, plan.ElementCount())}, outputs)
+	got, _, err := res.Embed(context.Background(), [][]float32{make([]float32, plan.ElementCount())}, outputs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -751,7 +752,7 @@ func TestImageResourcesTokenGridValidation(t *testing.T) {
 		},
 	}}
 	res = &ImageResources{Sessions: []onnx.NamedSession{short}, Plan: plan, Outputs: outputs}
-	_, _, err = res.Embed([][]float32{make([]float32, plan.ElementCount())}, outputs)
+	_, _, err = res.Embed(context.Background(), [][]float32{make([]float32, plan.ElementCount())}, outputs)
 	if err == nil {
 		t.Fatal("expected a row-count refusal")
 	}

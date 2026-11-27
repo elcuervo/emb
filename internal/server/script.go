@@ -162,7 +162,11 @@ func (s *Server) handleEVAL(conn redcon.Conn, cmd redcon.Command) {
 		conn.WriteError(fmt.Sprintf("ERR %v", err))
 		return
 	}
-	s.runScripted(conn, rest.model, rest.script, rest.sha, nil, "", rest.texts, rest.args)
+	// One deadline for the whole evaluation: it bounds the script's waits for
+	// CPU admission; the Lua deadline bounds the VM separately.
+	ctx, cancel := s.admissionContext()
+	defer cancel()
+	s.runScripted(ctx, conn, rest.model, rest.script, rest.sha, nil, "", rest.texts, rest.args)
 }
 
 // handleEVSHA implements EMB.EVSHA <model> <sha> <numtexts> <text...> <arg...>.
@@ -185,7 +189,9 @@ func (s *Server) handleEVSHA(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 	rest.sha = sha
-	s.runScripted(conn, rest.model, cached.src, rest.sha, cached.config, cached.digest, rest.texts, rest.args)
+	ctx, cancel := s.admissionContext()
+	defer cancel()
+	s.runScripted(ctx, conn, rest.model, cached.src, rest.sha, cached.config, cached.digest, rest.texts, rest.args)
 }
 
 func cmdArgs(cmd redcon.Command) []string {
@@ -245,7 +251,7 @@ func splitEvalArgs(args []string) (*evalSplit, error) {
 // without re-running the script; any miss triggers one evaluation over the
 // full KEYS list, and each text's converted element is cached under its
 // content-addressed key.
-func (s *Server) runScripted(conn redcon.Conn, model, src, sha string, config map[string]any, digest string, texts, args []string) {
+func (s *Server) runScripted(ctx context.Context, conn redcon.Conn, model, src, sha string, config map[string]any, digest string, texts, args []string) {
 	// Record the evaluation for EMB.STATS and MONITOR (bounded ring, no text
 	// payloads). The clock starts before any work so the recorded latency
 	// covers parsing through reply writing, mirroring EMB.
@@ -283,10 +289,15 @@ func (s *Server) runScripted(conn redcon.Conn, model, src, sha string, config ma
 		}.attributed(attribution))
 	}()
 
-	replies, hits, err := s.evalScripted(model, src, sha, config, digest, texts, args)
+	replies, hits, err := s.evalScripted(ctx, model, src, sha, config, digest, texts, args)
 	attribution.cachedTexts = hits
 	if err != nil {
 		failed = true
+		if msg, busy := admissionBusyMessage(err); busy {
+			s.busyRefusals.Add(1)
+			conn.WriteError(msg)
+			return
+		}
 		conn.WriteError(fmt.Sprintf("ERR %v", err))
 		return
 	}
@@ -308,7 +319,7 @@ func (s *Server) scriptDispatchCounters(model string) (waitUs, runUs, runs, busy
 // writing to a connection, so boot-time warm payloads fill exactly the entries
 // a client call reads. The returned count is how many texts the reply cache
 // answered. Errors are returned for the caller to render.
-func (s *Server) evalScripted(model, src, sha string, config map[string]any, digest string, texts, args []string) ([][]byte, int, error) {
+func (s *Server) evalScripted(ctx context.Context, model, src, sha string, config map[string]any, digest string, texts, args []string) ([][]byte, int, error) {
 	if limit := s.maxTexts.Load(); limit > 0 && int64(len(texts)) > limit {
 		return nil, 0, fmt.Errorf("too many texts: %d (max %d)", len(texts), limit)
 	}
@@ -336,6 +347,15 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 		return res, resErr
 	}
 
+	// Lua turns a host error into a string, so the admission cause is kept
+	// aside here and reported as the busy reply instead of a script failure.
+	var admissionErr error
+	noteAdmission := func(err error) {
+		if _, busy := admissionBusyMessage(err); busy {
+			admissionErr = err
+		}
+	}
+
 	hosts := script.Hosts{
 		Config: config,
 		Run: func(inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, error) {
@@ -343,7 +363,9 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 			if err != nil {
 				return nil, err
 			}
-			return r.RunNamed(inputs)
+			out, err := r.RunNamed(ctx, inputs)
+			noteAdmission(err)
+			return out, err
 		},
 		SplitBatch: func() bool {
 			r, err := resolve()
@@ -419,7 +441,8 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 			if limit := s.maxTexts.Load(); limit > 0 && int64(len(texts)) > limit {
 				return nil, fmt.Errorf("too many texts: %d (max %d)", len(texts), limit)
 			}
-			results, _, err := s.embedTexts(context.Background(), e, model, texts)
+			results, _, err := s.embedTexts(ctx, e, model, texts)
+			noteAdmission(err)
 			return results, err
 		}
 	}
@@ -477,9 +500,11 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 				if err != nil {
 					return nil, err
 				}
-				results, _, errs := s.embedImages(model, r, outputs, images)
+				results, _, errs := s.embedImages(ctx, model, r, outputs, images)
 				for i, e := range errs {
 					if e != nil {
+						// The server's deadline, not this image, is the cause.
+						noteAdmission(e)
 						return nil, fmt.Errorf("image %d: %w", i, e)
 					}
 				}
@@ -515,6 +540,11 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 	// text returns the value itself.
 	v, err := s.compiler.Eval(model, src, texts, args, hosts, script.EvalOptions{Deadline: s.scriptDeadline})
 	if err != nil {
+		// A host call that ran out of admission time aborted the VM; report its
+		// cause rather than the Lua text the error became.
+		if admissionErr != nil {
+			return nil, 0, admissionErr
+		}
 		return nil, 0, err
 	}
 
@@ -603,7 +633,10 @@ func (s *Server) warmScripts(warmups []ScriptWarmup, served func(model string) i
 				log.Printf("warm: %q stopped after %d payload(s): a client request was served", w.Model, i)
 				break
 			}
-			if _, _, err := s.evalScripted(w.Model, entry.src, w.SHA, entry.config, entry.digest, []string{p.Text}, p.Args); err != nil {
+			ctx, cancel := s.admissionContext()
+			_, _, err := s.evalScripted(ctx, w.Model, entry.src, w.SHA, entry.config, entry.digest, []string{p.Text}, p.Args)
+			cancel()
+			if err != nil {
 				log.Printf("warm: %q payload %d failed: %v", w.Model, i, err)
 			}
 		}

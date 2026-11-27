@@ -2,6 +2,7 @@ package registry
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -249,13 +250,14 @@ type ScriptResources struct {
 }
 
 // RunNamed runs an inference on the first session that is free. Waiting calls
-// are served in arrival order by the pool.
-func (r *ScriptResources) RunNamed(inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, error) {
+// are served in arrival order by the pool. ctx bounds the wait at the CPU gate;
+// a run admitted before the deadline completes.
+func (r *ScriptResources) RunNamed(ctx context.Context, inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, error) {
 	waitStart := time.Now()
 	sess := r.pool.Acquire()
 	r.dispatchWaitUs.Add(time.Since(waitStart).Microseconds())
 	runStart := time.Now()
-	out, waited, err := runNamedAdmitted(sess, inputs)
+	out, waited, err := runNamedAdmitted(ctx, sess, inputs)
 	// The wait at the CPU gate is not run time, and a run admission never
 	// admitted is not a run. The wait stays visible in the gate's own pressure.
 	if !permit.IsAdmissionError(err) {

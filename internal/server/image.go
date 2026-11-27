@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -242,11 +243,21 @@ func (s *Server) handleIMG(conn redcon.Conn, cmd redcon.Command) {
 	}
 	images := imgArgs[:n]
 
-	results, attribution, errs := s.embedImages(modelName, res, outputs, images)
+	// One deadline for the whole command: it bounds each image's wait for CPU
+	// admission. An admitted run completes; a client disconnect is not observed.
+	ctx, cancel := s.admissionContext()
+	defer cancel()
+
+	results, attribution, errs := s.embedImages(ctx, modelName, res, outputs, images)
 	for _, e := range errs {
-		if e != nil {
-			failed = true
-			break
+		if e == nil {
+			continue
+		}
+		failed = true
+		if msg, busy := admissionBusyMessage(e); busy {
+			s.busyRefusals.Add(1)
+			conn.WriteError(msg)
+			return
 		}
 	}
 	writeIMGResult(conn, kw.format, outputs, results, n, total)
@@ -334,7 +345,7 @@ func writeImageOutputValue(conn redcon.Conn, format replyFormat, o registry.Imag
 // decoded tensors (plus one equally large contiguous batch) before any inference
 // runs. Chunking keeps peak memory proportional to the budget, not to the number
 // of images.
-func (s *Server) embedImages(modelName string, res *registry.ImageResources, outputs []registry.ImageOutput, images [][]byte) ([]map[string][]byte, requestAttribution, []error) {
+func (s *Server) embedImages(ctx context.Context, modelName string, res *registry.ImageResources, outputs []registry.ImageOutput, images [][]byte) ([]map[string][]byte, requestAttribution, []error) {
 	results := make([]map[string][]byte, len(images))
 	errs := make([]error, len(images))
 	if len(images) == 0 {
@@ -484,7 +495,7 @@ func (s *Server) embedImages(modelName string, res *registry.ImageResources, out
 				tensors = append(tensors, tensors[0])
 			}
 		}
-		computed, timing, err := res.Embed(tensors, need)
+		computed, timing, err := res.Embed(ctx, tensors, need)
 		// A failed or refused run still paid its waits; only its results are lost.
 		dispatchTotal += timing.DispatchWait
 		admissionTotal += timing.AdmissionWait
@@ -574,6 +585,10 @@ func (s *Server) handleIMGMULTI(conn redcon.Conn, cmd redcon.Command) {
 	names := kw.names
 
 	fanOut := s.multiPairFanOut(n)
+	// One deadline shared by every pair, as EMB.MULTI does: a pair that cannot
+	// be admitted in time fails its slot instead of waiting without limit.
+	ctx, cancel := s.admissionContext()
+	defer cancel()
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	for w := 0; w < fanOut; w++ {
@@ -581,7 +596,7 @@ func (s *Server) handleIMGMULTI(conn redcon.Conn, cmd redcon.Command) {
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				s.processIMGMultiPair(pairs, names, results, pairOutputs, idx)
+				s.processIMGMultiPair(ctx, pairs, names, results, pairOutputs, idx)
 			}
 		}()
 	}
@@ -622,7 +637,7 @@ func (s *Server) mapUnderValuesPairs(pairs [][]byte, kw imageKeywords) error {
 	return nil
 }
 
-func (s *Server) processIMGMultiPair(pairs [][]byte, names []string, results []map[string][]byte, pairOutputs [][]registry.ImageOutput, idx int) {
+func (s *Server) processIMGMultiPair(ctx context.Context, pairs [][]byte, names []string, results []map[string][]byte, pairOutputs [][]registry.ImageOutput, idx int) {
 	model := string(pairs[idx*2])
 	data := pairs[idx*2+1]
 
@@ -658,7 +673,7 @@ func (s *Server) processIMGMultiPair(pairs [][]byte, names []string, results []m
 		failed = true
 		return
 	}
-	embeddings, attribution, errs := s.embedImages(model, res, outputs, [][]byte{data})
+	embeddings, attribution, errs := s.embedImages(ctx, model, res, outputs, [][]byte{data})
 	if len(errs) == 1 && errs[0] != nil {
 		failed = true
 		return

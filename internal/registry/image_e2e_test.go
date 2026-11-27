@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 	"os"
@@ -123,7 +124,7 @@ func TestImageEmbeddingEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("preprocessing: %v", err)
 	}
-	embs, _, err := res.Embed([][]float32{tensor}, res.Outputs)
+	embs, _, err := res.Embed(context.Background(), [][]float32{tensor}, res.Outputs)
 	if err != nil {
 		t.Fatalf("embedding: %v", err)
 	}
@@ -197,7 +198,7 @@ func TestSigLIP2VisionAutoconfigAndReference(t *testing.T) {
 	if err != nil {
 		t.Fatalf("preprocessing: %v", err)
 	}
-	embs, _, err := res.Embed([][]float32{tensor}, res.Outputs)
+	embs, _, err := res.Embed(context.Background(), [][]float32{tensor}, res.Outputs)
 	if err != nil {
 		t.Fatalf("embedding: %v", err)
 	}

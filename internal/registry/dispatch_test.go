@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -52,7 +53,7 @@ func TestScriptIdleDispatchUsesFreeSession(t *testing.T) {
 
 	first := make(chan struct{})
 	go func() {
-		_, _ = res.RunNamed(nil)
+		_, _ = res.RunNamed(context.Background(), nil)
 		close(first)
 	}()
 
@@ -72,7 +73,7 @@ func TestScriptIdleDispatchUsesFreeSession(t *testing.T) {
 
 	second := make(chan struct{})
 	go func() {
-		_, _ = res.RunNamed(nil)
+		_, _ = res.RunNamed(context.Background(), nil)
 		close(second)
 	}()
 
@@ -92,7 +93,7 @@ func TestScriptIdleDispatchUsesFreeSession(t *testing.T) {
 func TestScriptDispatchCountersSerialAndContended(t *testing.T) {
 	serial := idleScriptResources(&fakeNamedSession{})
 	for i := 0; i < 5; i++ {
-		if _, err := serial.RunNamed(nil); err != nil {
+		if _, err := serial.RunNamed(context.Background(), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -108,13 +109,13 @@ func TestScriptDispatchCountersSerialAndContended(t *testing.T) {
 	contended := idleScriptResources(gated)
 	first := make(chan struct{})
 	go func() {
-		_, _ = contended.RunNamed(nil)
+		_, _ = contended.RunNamed(context.Background(), nil)
 		close(first)
 	}()
 	<-gated.entered
 	second := make(chan struct{})
 	go func() {
-		_, _ = contended.RunNamed(nil)
+		_, _ = contended.RunNamed(context.Background(), nil)
 		close(second)
 	}()
 	time.Sleep(20 * time.Millisecond) // the second call waits for the only session

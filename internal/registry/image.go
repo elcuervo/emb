@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -205,9 +206,9 @@ func (r *ImageResources) Session() onnx.NamedSession {
 
 // RunNamed runs an inference on the first session that is free. A
 // test-injected pool without an idle channel (idle == nil) falls back to
-// round-robin.
-func (r *ImageResources) RunNamed(inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, error) {
-	out, _, err := r.runTimed(inputs)
+// round-robin. ctx bounds the wait at the CPU gate.
+func (r *ImageResources) RunNamed(ctx context.Context, inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, error) {
+	out, _, err := r.runTimed(ctx, inputs)
 	return out, err
 }
 
@@ -215,7 +216,7 @@ func (r *ImageResources) RunNamed(inputs []onnx.NamedTensor) (map[string]onnx.Na
 // caller paid. Timings travel with the result rather than on the session: one
 // session is leased to several callers, so a field would be overwritten before
 // the run that paid it reads it.
-func (r *ImageResources) runTimed(inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, ImageRunTiming, error) {
+func (r *ImageResources) runTimed(ctx context.Context, inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, ImageRunTiming, error) {
 	var timing ImageRunTiming
 	var sess onnx.NamedSession
 	if r.idle == nil {
@@ -228,7 +229,7 @@ func (r *ImageResources) runTimed(inputs []onnx.NamedTensor) (map[string]onnx.Na
 	}
 	r.busy.Add(1)
 	runStart := time.Now()
-	out, waited, err := runNamedAdmitted(sess, inputs)
+	out, waited, err := runNamedAdmitted(ctx, sess, inputs)
 	// The wait at the CPU gate is not run time, and a run admission never
 	// admitted is not a run.
 	if !permit.IsAdmissionError(err) {
@@ -263,7 +264,7 @@ func (r *ImageResources) DispatchCounters() (preprocessUs, dispatchWaitUs, admis
 // returns, per image, one float32 blob per requested output name. Exactly one
 // session run executes regardless of the batch size or how many outputs are
 // requested.
-func (r *ImageResources) Embed(tensors [][]float32, outs []ImageOutput) ([]map[string][]byte, ImageRunTiming, error) {
+func (r *ImageResources) Embed(ctx context.Context, tensors [][]float32, outs []ImageOutput) ([]map[string][]byte, ImageRunTiming, error) {
 	var timing ImageRunTiming
 	n := len(tensors)
 	if n == 0 {
@@ -281,7 +282,7 @@ func (r *ImageResources) Embed(tensors [][]float32, outs []ImageOutput) ([]map[s
 		copy(batch[i*elem:], t)
 	}
 	shape := []int64{int64(n), 3, int64(r.Plan.Size), int64(r.Plan.Size)}
-	outsByTensor, timing, err := r.runTimed([]onnx.NamedTensor{{
+	outsByTensor, timing, err := r.runTimed(ctx, []onnx.NamedTensor{{
 		Name:  r.Plan.Input,
 		Shape: shape,
 		DType: onnx.TensorFloat32,
