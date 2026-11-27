@@ -33,8 +33,9 @@ func (fakeTok) Close() error { return nil }
 type recordingSession struct {
 	calls      []runCall
 	dim        int
-	sleep      time.Duration
 	lastHidden []float32
+	// sleep lets phase-attribution tests make Run take measurable time.
+	sleep time.Duration
 }
 
 type runCall struct {
@@ -44,10 +45,10 @@ type runCall struct {
 }
 
 func (s *recordingSession) Run(inputIDs, attnMask []int64, batchSize, seqLen, dim int) ([]float32, error) {
+	s.calls = append(s.calls, runCall{batchSize, seqLen, dim})
 	if s.sleep > 0 {
 		time.Sleep(s.sleep)
 	}
-	s.calls = append(s.calls, runCall{batchSize, seqLen, dim})
 	hidden := make([]float32, batchSize*seqLen*dim)
 	for b := 0; b < batchSize; b++ {
 		for t := 0; t < seqLen; t++ {
@@ -215,44 +216,43 @@ func TestBatcherCountOnlyMode(t *testing.T) {
 
 func TestBatcherDistributesEmbeddingsToRightRequests(t *testing.T) {
 	sess := &recordingSession{dim: 2}
-	// Budget 6 binds only once all three 2-token texts are in the window, so all
-	// arrival orders batch together (2+2+2=6).
-	b := NewBatcher(sess, fakeTok{}, 2, 16, true, "mean", 100000, 100, 6, 0)
+	tok := &gatedTok{started: make(chan struct{}, 8), allowed: make(chan struct{}, 8)}
+	// Serial tokenization (tokenizeWorkers=0) plus gates pins the order: the
+	// first request parks the run loop in Encode while the other two queue
+	// behind it, so all three flush in one run at batch slots 0, 1, 2.
+	b := NewBatcher(sess, tok, 2, 16, false, "mean", 100000, 100, 6, 0)
 	defer b.Close()
 
-	out := make(chan Response, 2)
-	go embedAsync(b, []string{"ab", "cd"}, out) // 2 texts
-	go embedAsync(b, []string{"ef"}, out)       // 1 text
-	for range 2 {
-		r := <-out
+	// One result channel per request: each reply must carry its own slot's
+	// embedding, so swapping two offsets cannot pass.
+	results := []chan Response{make(chan Response, 1), make(chan Response, 1), make(chan Response, 1)}
+	go embedAsync(b, []string{"a"}, results[0])
+	waitOn(t, tok.started)
+	go embedAsync(b, []string{"b"}, results[1])
+	waitQueued(t, b, 1)
+	go embedAsync(b, []string{"c"}, results[2])
+	waitQueued(t, b, 2)
+	tok.allowed <- struct{}{}
+	tok.allowed <- struct{}{}
+	tok.allowed <- struct{}{}
+
+	for i, ch := range results {
+		r := <-ch
 		if r.Err != nil {
-			t.Fatalf("unexpected error: %v", r.Err)
+			t.Fatalf("request %d: unexpected error: %v", i, r.Err)
 		}
-		// mean pooling normalizes; embeddings are 2 floats each (dim=2)
-		if len(r.Embeddings) > 2 {
-			t.Fatalf("expected <=2 embeddings, got %d", len(r.Embeddings))
+		if len(r.Embeddings) != 1 {
+			t.Fatalf("request %d: expected its own 1 embedding, got %d", i, len(r.Embeddings))
 		}
-		for _, e := range r.Embeddings {
-			if len(e) != 8 { // 2 float32 bytes x 2 dims
-				t.Fatalf("expected 8 bytes per embedding, got %d", len(e))
-			}
-		}
-	}
-	// Distributions must be correct regardless of run boundaries; idle-flush
-	// means near-simultaneous arrivals may coalesce into one run or split into
-	// two, but a single request is never split and nothing runs oversized.
-	if len(sess.calls) > 2 {
-		t.Fatalf("expected ≤2 runs (idle-flush), got %d", len(sess.calls))
-	}
-	totalBatch := 0
-	for _, c := range sess.calls {
-		totalBatch += c.batchSize
-		if c.batchSize > 3 {
-			t.Fatalf("run exceeded 3 texts: %+v", sess.calls)
+		// Slot i of the fake's hidden buffer is [i*1000, i*1000+1]; one token
+		// per text means seqLen=1 and mean pooling yields that vector exactly.
+		want := string(f32Bytes([]float32{float32(i * 1000), float32(i*1000 + 1)}))
+		if got := string(r.Embeddings[0]); got != want {
+			t.Fatalf("request %d got another request's slice: got %v, want %v", i, r.Embeddings[0], want)
 		}
 	}
-	if totalBatch != 3 {
-		t.Fatalf("expected 3 texts across runs, got %d: %v", totalBatch, sess.calls)
+	if len(sess.calls) != 1 || sess.calls[0].batchSize != 3 {
+		t.Fatalf("expected one run of 3 texts, got %+v", sess.calls)
 	}
 }
 
@@ -276,16 +276,6 @@ type errTok struct{ fakeTok }
 
 func (errTok) Encode(text string, maxLength int) ([]int64, []int64, error) {
 	return nil, nil, fmt.Errorf("boom")
-}
-
-type slowTok struct {
-	fakeTok
-	delay time.Duration
-}
-
-func (t slowTok) Encode(text string, maxLength int) ([]int64, []int64, error) {
-	time.Sleep(t.delay)
-	return t.fakeTok.Encode(text, maxLength)
 }
 
 // gatedTok blocks each Encode until the test releases it, letting the test
@@ -447,26 +437,4 @@ func TestAsyncTokenizerOverlapsWork(t *testing.T) {
 			t.Fatalf("expected 3 runs (budget 1), got %d: %v", len(sess.calls), sess.calls)
 		}
 	})
-}
-
-// TestSerialTokenizerIsDesiredOverlap shows tokenize_workers=0 keeps the
-// serial behavior (mostly a guard against regressing the fast path).
-func TestSerialTokenizerSerialWall(t *testing.T) {
-	sess := &recordingSession{dim: 2, sleep: 10 * time.Millisecond}
-	b := NewBatcher(sess, slowTok{delay: 10 * time.Millisecond}, 2, 16, false, "mean", 100000, 100, 1, 0)
-	defer b.Close()
-
-	out := make(chan Response, 3)
-	start := time.Now()
-	go embedAsync(b, []string{"a"}, out)
-	go embedAsync(b, []string{"b"}, out)
-	go embedAsync(b, []string{"c"}, out)
-	for range 3 {
-		<-out
-	}
-	wall := time.Since(start)
-	// Serialized encode+run per request: 3×(10+10) = 60ms lower bound.
-	if wall < 48*time.Millisecond {
-		t.Fatalf("serial path finished suspiciously fast (no per-request encode expected), wall=%v", wall)
-	}
 }

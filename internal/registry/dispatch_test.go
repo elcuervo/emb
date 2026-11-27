@@ -1,7 +1,9 @@
 package registry
 
 import (
+	"bytes"
 	"context"
+	"runtime"
 	"testing"
 	"time"
 
@@ -41,6 +43,24 @@ func idleScriptResources(sessions ...onnx.NamedSession) *ScriptResources {
 	res.allowance.Store(1)
 	res.class.Store(permit.ClassIdle)
 	return res
+}
+
+// waitPoolWaiter waits until a goroutine is parked in permit.Pool.Acquire.
+// The pool keeps its waiter list private, so the blocked stack is the
+// observable proof that the contended call queued instead of being admitted.
+// Bounded, so a regression fails the test instead of hanging it.
+func waitPoolWaiter(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	buf := make([]byte, 1<<20)
+	for time.Now().Before(deadline) {
+		n := runtime.Stack(buf, true)
+		if bytes.Contains(buf[:n], []byte("permit.(*Pool[")) && bytes.Contains(buf[:n], []byte("]).Acquire(")) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("the contended call never parked in the permit pool")
 }
 
 // TestScriptIdleDispatchUsesFreeSession proves a call runs on the idle session
@@ -118,7 +138,10 @@ func TestScriptDispatchCountersSerialAndContended(t *testing.T) {
 		_, _ = contended.RunNamed(context.Background(), nil)
 		close(second)
 	}()
-	time.Sleep(20 * time.Millisecond) // the second call waits for the only session
+	// Order on the observable waiter, not the scheduler: once a goroutine is
+	// parked in Pool.Acquire the contended call is known to be queued.
+	waitPoolWaiter(t)
+	time.Sleep(20 * time.Millisecond) // let the measured wait reach the bound
 	close(gated.release)
 	<-first
 	<-second

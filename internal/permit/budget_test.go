@@ -8,49 +8,91 @@ import (
 	"time"
 )
 
+// acquireResult carries a mustAcquire outcome out of a spawned goroutine, so
+// only the test goroutine ever calls t.Fatalf.
+type acquireResult struct {
+	release func()
+	err     error
+}
+
+func goAcquire(b *Budget, width int) acquireResult {
+	release, err := mustAcquire(b, width)
+	return acquireResult{release, err}
+}
+
 func TestBudgetDoesNotBargeAroundWideWaiter(t *testing.T) {
 	b := NewBudget(4)
-	first := mustAcquire(t, b, 4)
-	wide := make(chan func(), 1)
-	narrow := make(chan func(), 1)
-	go func() { wide <- mustAcquire(t, b, 3) }()
+	first := acquire(t, b, 4)
+	wide := make(chan acquireResult, 1)
+	narrow := make(chan acquireResult, 1)
+	go func() { wide <- goAcquire(b, 3) }()
 	waitBudgetQueue(t, b, 1)
-	go func() { narrow <- mustAcquire(t, b, 2) }()
+	go func() { narrow <- goAcquire(b, 2) }()
 	waitBudgetQueue(t, b, 2)
 	first()
 	w := <-wide
+	if w.err != nil {
+		t.Fatalf("wide waiter: %v", w.err)
+	}
 	select {
-	case release := <-narrow:
-		release()
+	case n := <-narrow:
+		if n.err != nil {
+			t.Fatalf("narrow waiter: %v", n.err)
+		}
+		n.release()
 		t.Fatal("narrow waiter barged ahead of the wide waiter")
 	default:
 	}
-	w()
-	(<-narrow)()
+	w.release()
+	n := <-narrow
+	if n.err != nil {
+		t.Fatalf("narrow waiter: %v", n.err)
+	}
+	n.release()
 }
 
 func TestBudgetAdmitsOversizedRunAlone(t *testing.T) {
 	b := NewBudget(2)
-	large := make(chan func(), 1)
-	small := make(chan func(), 1)
-	go func() { large <- mustAcquire(t, b, 4) }()
+	large := make(chan acquireResult, 1)
+	small := make(chan acquireResult, 1)
+	go func() { large <- goAcquire(b, 4) }()
 	l := <-large
-	go func() { small <- mustAcquire(t, b, 1) }()
+	if l.err != nil {
+		t.Fatalf("oversized run: %v", l.err)
+	}
+	go func() { small <- goAcquire(b, 1) }()
+	// Gate on the observable waiter: without it the non-admission check races
+	// the spawned goroutine and proves nothing.
+	waitBudgetQueue(t, b, 1)
 	select {
-	case release := <-small:
-		release()
+	case s := <-small:
+		if s.err != nil {
+			t.Fatalf("small waiter: %v", s.err)
+		}
+		s.release()
 		t.Fatal("run admitted alongside an oversized run")
 	default:
 	}
-	l()
-	(<-small)()
+	l.release()
+	s := <-small
+	if s.err != nil {
+		t.Fatalf("small waiter: %v", s.err)
+	}
+	s.release()
 }
 
 // mustAcquire waits for a permit without a deadline, the way a call site that
-// carries no context does.
-func mustAcquire(t *testing.T, b *Budget, width int) func() {
+// carries no context does. A caller running it in a goroutine reports the
+// error from the test goroutine instead of failing inside the goroutine.
+func mustAcquire(b *Budget, width int) (func(), error) {
+	return b.AcquireContext(context.Background(), width)
+}
+
+// acquire is mustAcquire for calls made on the test goroutine: a refusal there
+// is a test failure.
+func acquire(t *testing.T, b *Budget, width int) func() {
 	t.Helper()
-	release, err := b.AcquireContext(context.Background(), width)
+	release, err := mustAcquire(b, width)
 	if err != nil {
 		t.Fatalf("AcquireContext(width=%d): %v", width, err)
 	}
@@ -74,7 +116,7 @@ func waitBudgetQueue(t *testing.T, b *Budget, n int) {
 
 func TestBudgetAcquireRespectsDeadline(t *testing.T) {
 	b := NewBudget(2)
-	release := mustAcquire(t, b, 2)
+	release := acquire(t, b, 2)
 	defer release()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
@@ -101,7 +143,7 @@ func TestBudgetAcquireRespectsDeadline(t *testing.T) {
 
 func TestBudgetAcquireContextCancelled(t *testing.T) {
 	b := NewBudget(1)
-	release := mustAcquire(t, b, 1)
+	release := acquire(t, b, 1)
 	defer release()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -120,7 +162,7 @@ func TestBudgetAcquireContextCancelled(t *testing.T) {
 func TestBudgetQueueBoundRefusesRatherThanQueues(t *testing.T) {
 	b := NewBudget(1)
 	b.SetQueueBound(1)
-	release := mustAcquire(t, b, 1)
+	release := acquire(t, b, 1)
 	defer release()
 
 	blocked := make(chan error, 1)
@@ -148,27 +190,33 @@ func TestBudgetQueueBoundRefusesRatherThanQueues(t *testing.T) {
 
 func TestBudgetBorrowsIdleCapacityPastABlockedHead(t *testing.T) {
 	b := NewBudget(4)
-	held := mustAcquire(t, b, 2)
+	held := acquire(t, b, 2)
 	defer held()
 
-	wide := make(chan func(), 1)
-	go func() { wide <- mustAcquire(t, b, 3) }()
+	wide := make(chan acquireResult, 1)
+	go func() { wide <- goAcquire(b, 3) }()
 	waitBudgetQueue(t, b, 1)
 
-	narrow := make(chan func(), 1)
-	go func() { narrow <- mustAcquire(t, b, 2) }()
+	narrow := make(chan acquireResult, 1)
+	go func() { narrow <- goAcquire(b, 2) }()
 
 	// The narrow waiter fits the idle capacity, so it must be admitted at once
 	// while the wide head stays queued (2 held + 3 does not fit).
 	select {
-	case release := <-narrow:
-		release()
+	case n := <-narrow:
+		if n.err != nil {
+			t.Fatalf("narrow waiter: %v", n.err)
+		}
+		n.release()
 	case <-time.After(time.Second):
 		t.Fatal("a narrow waiter that fits idle capacity waited behind a blocked head")
 	}
 	select {
-	case release := <-wide:
-		release()
+	case w := <-wide:
+		if w.err != nil {
+			t.Fatalf("wide waiter: %v", w.err)
+		}
+		w.release()
 		t.Fatal("the wide waiter was admitted while its width did not fit")
 	default:
 	}
@@ -176,18 +224,22 @@ func TestBudgetBorrowsIdleCapacityPastABlockedHead(t *testing.T) {
 		t.Fatalf("want the wide waiter still queued, got %d waiters", queued)
 	}
 	held()
-	(<-wide)()
+	w := <-wide
+	if w.err != nil {
+		t.Fatalf("wide waiter: %v", w.err)
+	}
+	w.release()
 }
 
 func TestBudgetReleaseIsIdempotent(t *testing.T) {
 	b := NewBudget(2)
-	release := mustAcquire(t, b, 2)
+	release := acquire(t, b, 2)
 	release()
 	release()
 	if active, _ := b.Stats(); active != 0 {
 		t.Fatalf("double release corrupted the accounting: active=%d", active)
 	}
-	next := mustAcquire(t, b, 2)
+	next := acquire(t, b, 2)
 	defer next()
 	if active, _ := b.Stats(); active != 2 {
 		t.Fatalf("budget unusable after a double release: active=%d", active)
@@ -197,7 +249,7 @@ func TestBudgetReleaseIsIdempotent(t *testing.T) {
 func TestBudgetAdmissionNeverLeaksWhenTheDeadlineRacesAdmission(t *testing.T) {
 	b := NewBudget(1)
 	for i := 0; i < 200; i++ {
-		release := mustAcquire(t, b, 1)
+		release := acquire(t, b, 1)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%5)*time.Microsecond)
 		done := make(chan struct{})
 		var got func()
@@ -228,21 +280,25 @@ func TestBudgetAdmissionNeverLeaksWhenTheDeadlineRacesAdmission(t *testing.T) {
 func TestBudgetDoesNotStarveAWideWaiterBehindNarrowBorrows(t *testing.T) {
 	b := NewBudget(4)
 	b.borrowBurst = 2
-	held := mustAcquire(t, b, 3)
+	held := acquire(t, b, 3)
 
-	wide := make(chan func(), 1)
-	go func() { wide <- mustAcquire(t, b, 4) }()
+	wide := make(chan acquireResult, 1)
+	go func() { wide <- goAcquire(b, 4) }()
 	waitBudgetQueue(t, b, 1)
 
-	narrow1 := mustAcquire(t, b, 1) // borrows the idle unit
-	narrow2 := make(chan func(), 1)
-	go func() { narrow2 <- mustAcquire(t, b, 1) }()
+	narrow1 := acquire(t, b, 1) // borrows the idle unit
+	narrow2 := make(chan acquireResult, 1)
+	go func() { narrow2 <- goAcquire(b, 1) }()
 	waitBudgetQueue(t, b, 2)
 	narrow1() // frees the unit, which the second narrow waiter then borrows
 
 	var second func()
 	select {
-	case second = <-narrow2:
+	case n := <-narrow2:
+		if n.err != nil {
+			t.Fatalf("second narrow waiter: %v", n.err)
+		}
+		second = n.release
 	case <-time.After(time.Second):
 		t.Fatal("the second narrow waiter never borrowed the idle unit")
 	}
@@ -261,8 +317,11 @@ func TestBudgetDoesNotStarveAWideWaiterBehindNarrowBorrows(t *testing.T) {
 	second()
 	held()
 	select {
-	case release := <-wide:
-		release()
+	case w := <-wide:
+		if w.err != nil {
+			t.Fatalf("wide waiter: %v", w.err)
+		}
+		w.release()
 	case <-time.After(time.Second):
 		t.Fatal("the wide waiter was starved by narrow borrows")
 	}
@@ -273,22 +332,26 @@ func TestBudgetDoesNotStarveAWideWaiterBehindNarrowBorrows(t *testing.T) {
 // reports none, and a wait that ends without a grant is counted as one.
 func TestBudgetPressureSeparatesWaitFromAdmission(t *testing.T) {
 	b := NewBudget(1)
-	release := mustAcquire(t, b, 1)
+	release := acquire(t, b, 1)
 	if p := b.Pressure(); p.WaitUs != 0 || p.Waiters != 0 || p.Timeouts != 0 {
 		t.Fatalf("an uncontended gate reported pressure %+v", p)
 	}
 
 	// A waiter that is admitted after queueing reports the wait and clears the
 	// queue depth.
-	admitted := make(chan func(), 1)
-	go func() { admitted <- mustAcquire(t, b, 1) }()
+	admitted := make(chan acquireResult, 1)
+	go func() { admitted <- goAcquire(b, 1) }()
 	waitBudgetQueue(t, b, 1)
 	if p := b.Pressure(); p.Waiters != 1 {
 		t.Fatalf("queue depth not reported while a caller waited: %+v", p)
 	}
 	time.Sleep(30 * time.Millisecond)
 	release()
-	second := <-admitted
+	ad := <-admitted
+	if ad.err != nil {
+		t.Fatalf("admitted waiter: %v", ad.err)
+	}
+	second := ad.release
 	p := b.Pressure()
 	if p.Waiters != 0 {
 		t.Fatalf("queue depth not cleared after the wait ended: %+v", p)
