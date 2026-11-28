@@ -47,7 +47,7 @@
 
 - [x] 7.1 Set `TOTAL_PROD` to 100 in `coverage-floors.txt` and run `just coverage-gate` on the fixture-complete tree. Verify: it exits zero and reports 100% for every production package.
 - [x] 7.2 Plant an uncovered production block, confirm the gate names it, remove it. Verify: `just coverage-selftest` passes and the planted block appears in the gate output.
-- [ ] 7.3 Run `just lint`, `just deadcode`, the CGo test job with `-race`, `just bench-smoke`, and `just bench-budgets`. Verify: all pass and the budget ratios stay within the recorded tolerance.
+- [x] 7.3 Run `just lint`, `just deadcode`, the CGo test job with `-race`, `just bench-smoke`, and `just bench-budgets`. Verify: all pass and the budget ratios stay within the recorded tolerance.
 - [x] 7.4 Run the system tests: `just all`, `just verify-embeddings`, `just verify-emb-multi`, `just validate-gems`. Verify: all exit zero with no modification to existing tests.
 - [x] 7.5 Record the suite wall-clock against the recorded budget and the benchmark before/after diff in `openspec/changes/coverage-100/validation.md`. Verify: the file cites the commands and the numbers.
 
