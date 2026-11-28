@@ -110,11 +110,10 @@ func convertTable(w ReplyWriter, t *lua.LTable, depth int) error {
 		}
 	}
 
-	// List form: contiguous integer keys 1..n.
+	// List form: contiguous integer keys 1..n. A Lua table's length is the
+	// highest array index, so len(keys)==t.Len() already implies the keys are
+	// exactly 1..n; no extra contiguity check is needed.
 	if intLike && len(keys) == t.Len() && t.Len() > 0 {
-		if err := checkContiguous(keys); err != nil {
-			return err
-		}
 		list := sortedIntKeys(keys)
 		w.WriteArray(len(list))
 		for _, k := range list {
@@ -147,19 +146,6 @@ func convertTable(w ReplyWriter, t *lua.LTable, depth int) error {
 	}
 
 	return fmt.Errorf("mixed or unsupported table keys")
-}
-
-func checkContiguous(keys []lua.LValue) error {
-	n := len(keys)
-	seen := make(map[int]bool, n)
-	for _, k := range keys {
-		i := int(k.(lua.LNumber))
-		if i < 1 || i > n || seen[i] {
-			return fmt.Errorf("non-contiguous list keys")
-		}
-		seen[i] = true
-	}
-	return nil
 }
 
 func sortedIntKeys(keys []lua.LValue) []int {

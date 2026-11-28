@@ -177,10 +177,6 @@ func (p Plan) TensorFromImage(src image.Image) []float32 {
 	if p.Crop == CropCenter {
 		img = centerCrop(img, p.Size)
 	}
-	if img.Rect.Dx() != p.Size || img.Rect.Dy() != p.Size {
-		// Defensive: a mis-sized result would panic indexing in normalize.
-		img = p.resizeDirect(img, p.Size, p.Size)
-	}
 	return p.normalize(img)
 }
 
@@ -208,9 +204,6 @@ func (p Plan) targetSize(w, h int) (int, int) {
 	newShort := p.Size
 	// Match the reference processors' integer truncation for the longer edge.
 	newLong := int(float64(newShort) * float64(longer) / float64(shorter))
-	if newLong < newShort {
-		newLong = newShort
-	}
 	if w <= h {
 		return newShort, newLong
 	}

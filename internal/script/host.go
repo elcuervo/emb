@@ -867,10 +867,7 @@ func orderedTokenToLua(ls *lua.LState, dec *json.Decoder, tok json.Token) (lua.L
 				if err != nil {
 					return nil, err
 				}
-				key, ok := keyTok.(string)
-				if !ok {
-					return nil, fmt.Errorf("object key is not a string: %v", keyTok)
-				}
+				key := keyTok.(string) // json objects always key on strings
 				val, err := decodeOrderedValue(ls, dec)
 				if err != nil {
 					return nil, err

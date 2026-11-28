@@ -192,7 +192,7 @@ func (c *Client) Poll(known []string, afterSeq uint64) (*PollResult, error) {
 	if err := c.writePoll(known, afterSeq); err != nil {
 		return nil, err
 	}
-	if err := c.Flush(); err != nil {
+	if err := respFlush(c.Client); err != nil {
 		return nil, err
 	}
 
@@ -296,26 +296,34 @@ func parseEvents(r Reply) []Event {
 	return evs
 }
 
+// respWriteArgv and respFlush are the wire operations writePoll appends
+// through. They are resp.Client's methods in production; tests replace them to
+// exercise a failed append or flush deterministically.
+var (
+	respWriteArgv = (*resp.Client).WriteArgv
+	respFlush     = (*resp.Client).Flush
+)
+
 // writePoll appends the pipelined EMB.MODELS / EMB.INFO / EMB.STATS commands
 // and the MONITOR incremental fetch.
 func (c *Client) writePoll(known []string, afterSeq uint64) error {
-	if err := c.WriteArgv("EMB.MODELS"); err != nil {
+	if err := respWriteArgv(c.Client, "EMB.MODELS"); err != nil {
 		return err
 	}
 	for _, name := range known {
-		if err := c.WriteArgv("EMB.INFO", name); err != nil {
+		if err := respWriteArgv(c.Client, "EMB.INFO", name); err != nil {
 			return err
 		}
 	}
-	if err := c.WriteArgv("EMB.STATS"); err != nil {
+	if err := respWriteArgv(c.Client, "EMB.STATS"); err != nil {
 		return err
 	}
 	// INFO cpu carries the node's own gomaxprocs, so CPU is measured against
 	// the node's parallelism rather than the machine running emb-top.
-	if err := c.WriteArgv("INFO", "cpu"); err != nil {
+	if err := respWriteArgv(c.Client, "INFO", "cpu"); err != nil {
 		return err
 	}
-	return c.WriteArgv("MONITOR", strconv.FormatUint(afterSeq, 10), "512")
+	return respWriteArgv(c.Client, "MONITOR", strconv.FormatUint(afterSeq, 10), "512")
 }
 
 // Models sends EMB.MODELS and returns the models the node reports. The
@@ -325,7 +333,7 @@ func (c *Client) Models() ([]ModelListEntry, error) {
 	if err := c.WriteArgv("EMB.MODELS"); err != nil {
 		return nil, err
 	}
-	if err := c.Flush(); err != nil {
+	if err := respFlush(c.Client); err != nil {
 		return nil, err
 	}
 	rep, err := c.ReadReply()
@@ -351,7 +359,7 @@ func (c *Client) Embed(model, text string) error {
 	if err := c.WriteArgv("EMB", model, text); err != nil {
 		return err
 	}
-	if err := c.Flush(); err != nil {
+	if err := respFlush(c.Client); err != nil {
 		return err
 	}
 	rep, err := c.ReadReply()

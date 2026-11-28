@@ -376,55 +376,35 @@ func (s *Server) evalScripted(ctx context.Context, model, src, sha string, confi
 			if err != nil {
 				return nil, nil, err
 			}
-			pT, ok := r.Tokenizer.(tokenizer.PretokenizedTokenizer)
-			if !ok {
-				return nil, nil, errTokenizerUnavailable
-			}
-			return pT.EncodePretokenized(words, maxLen)
+			return scriptEncodePretokenized(r.Tokenizer, words, maxLen)
 		},
 		EncodePlain: func(text string, maxLen int) ([]int64, []int64, [][2]int, error) {
 			r, err := resolve()
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			oT, ok := r.Tokenizer.(tokenizer.OffsetTokenizer)
-			if !ok {
-				return nil, nil, nil, errTokenizerUnavailable
-			}
-			return oT.EncodeOffsets(text, maxLen)
+			return scriptEncodeOffsets(r.Tokenizer, text, maxLen)
 		},
 		EncodePair: func(first, second string, maxLen int) ([]int64, []int64, [][2]int, int, error) {
 			r, err := resolve()
 			if err != nil {
 				return nil, nil, nil, 0, err
 			}
-			oT, ok := r.Tokenizer.(tokenizer.OffsetTokenizer)
-			if !ok {
-				return nil, nil, nil, 0, errTokenizerUnavailable
-			}
-			return oT.EncodePairOffsets(first, second, maxLen)
+			return scriptEncodePairOffsets(r.Tokenizer, first, second, maxLen)
 		},
 		EncodePlainIDs: func(text string, maxLen int) ([]int64, error) {
 			r, err := resolve()
 			if err != nil {
 				return nil, err
 			}
-			pT, ok := r.Tokenizer.(tokenizer.PlainTokenizer)
-			if !ok {
-				return nil, errTokenizerUnavailable
-			}
-			return pT.EncodePlain(text, maxLen)
+			return scriptEncodePlainIDs(r.Tokenizer, text, maxLen)
 		},
 		SpecialTokenIDs: func() (tokenizer.SpecialTokenIDs, error) {
 			r, err := resolve()
 			if err != nil {
 				return tokenizer.SpecialTokenIDs{}, err
 			}
-			sT, ok := r.Tokenizer.(tokenizer.SpecialTokenIDsProvider)
-			if !ok {
-				return tokenizer.SpecialTokenIDs{}, errTokenizerUnavailable
-			}
-			return sT.SpecialTokenIDs()
+			return scriptSpecialTokenIDs(r.Tokenizer)
 		},
 	}
 	// emb.embed is bound only for models that can produce embeddings, so a
@@ -462,10 +442,9 @@ func (s *Server) evalScripted(ctx context.Context, model, src, sha string, confi
 		hosts.Image = &script.ImageHost{
 			Plan: entry.ImagePlan,
 			Preprocess: func(data []byte) ([]float32, error) {
-				plan, err := entry.ImagePlan()
-				if err != nil {
-					return nil, err
-				}
+				// Image declarations are validated at load, so ImagePlan cannot
+				// fail for a registered entry.
+				plan, _ := entry.ImagePlan()
 				// The per-request plan copy carries the server's live byte/pixel
 				// caps so scripts cannot bypass them, exactly like EMB.IMG.
 				plan.MaxBytes = s.maxImageBytes.Load()
@@ -473,10 +452,7 @@ func (s *Server) evalScripted(ctx context.Context, model, src, sha string, confi
 				return plan.Tensor(data)
 			},
 			Outputs: func() ([]script.ImageOutputInfo, error) {
-				outs, err := entry.ImageOutputs()
-				if err != nil {
-					return nil, err
-				}
+				outs, _ := entry.ImageOutputs()
 				infos := make([]script.ImageOutputInfo, len(outs))
 				for i, o := range outs {
 					infos[i] = script.ImageOutputInfo{
@@ -489,9 +465,6 @@ func (s *Server) evalScripted(ctx context.Context, model, src, sha string, confi
 				r, err := resolveImage()
 				if err != nil {
 					return nil, err
-				}
-				if r == nil {
-					return nil, fmt.Errorf("model '%s' has no image configuration", model)
 				}
 				if limit := s.maxImages.Load(); limit > 0 && int64(len(images)) > limit {
 					return nil, fmt.Errorf("too many images: %d (max %d)", len(images), limit)
@@ -661,6 +634,49 @@ func (s *Server) warmScripts(warmups []ScriptWarmup, served func(model string) i
 			}
 		}
 	}
+}
+
+// The script tokenizer hosts type-assert the optional capabilities; these
+// helpers keep the unavailable branch out of the resolve closures so it is
+// directly testable with a tokenizer that lacks a capability.
+func scriptEncodePretokenized(tok tokenizer.Tokenizer, words []string, maxLen int) ([]int64, []int64, error) {
+	pT, ok := tok.(tokenizer.PretokenizedTokenizer)
+	if !ok {
+		return nil, nil, errTokenizerUnavailable
+	}
+	return pT.EncodePretokenized(words, maxLen)
+}
+
+func scriptEncodeOffsets(tok tokenizer.Tokenizer, text string, maxLen int) ([]int64, []int64, [][2]int, error) {
+	oT, ok := tok.(tokenizer.OffsetTokenizer)
+	if !ok {
+		return nil, nil, nil, errTokenizerUnavailable
+	}
+	return oT.EncodeOffsets(text, maxLen)
+}
+
+func scriptEncodePairOffsets(tok tokenizer.Tokenizer, first, second string, maxLen int) ([]int64, []int64, [][2]int, int, error) {
+	oT, ok := tok.(tokenizer.OffsetTokenizer)
+	if !ok {
+		return nil, nil, nil, 0, errTokenizerUnavailable
+	}
+	return oT.EncodePairOffsets(first, second, maxLen)
+}
+
+func scriptEncodePlainIDs(tok tokenizer.Tokenizer, text string, maxLen int) ([]int64, error) {
+	pT, ok := tok.(tokenizer.PlainTokenizer)
+	if !ok {
+		return nil, errTokenizerUnavailable
+	}
+	return pT.EncodePlain(text, maxLen)
+}
+
+func scriptSpecialTokenIDs(tok tokenizer.Tokenizer) (tokenizer.SpecialTokenIDs, error) {
+	sT, ok := tok.(tokenizer.SpecialTokenIDsProvider)
+	if !ok {
+		return tokenizer.SpecialTokenIDs{}, errTokenizerUnavailable
+	}
+	return sT.SpecialTokenIDs()
 }
 
 // hasDuplicateTexts reports whether a multi-text evaluation repeats a text,

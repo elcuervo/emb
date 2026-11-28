@@ -470,9 +470,6 @@ func (e *ModelEntry) openImageResources() (*ImageResources, error) {
 	if tuned := int(e.tunedWorkers.Load()); e.cpuPolicy && cfg.Workers <= 0 && tuned > 0 {
 		numSessions = tuned
 	}
-	if numSessions < 1 {
-		numSessions = 1
-	}
 	if err := e.resolveImage().err; err != nil {
 		return nil, err
 	}
@@ -482,6 +479,13 @@ func (e *ModelEntry) openImageResources() (*ImageResources, error) {
 // buildImageResources opens numSessions named-tensor sessions over the resolved
 // plan and outputs. Sessions are created here and nowhere else, so the
 // production pool and the single-session test helper cannot drift.
+// imageGraphInputInfo and imageGraphOutputInfo are seams so construction
+// failures after a successful plan resolution are testable.
+var (
+	imageGraphInputInfo  = onnx.GetInputInfo
+	imageGraphOutputInfo = onnx.GetOutputInfo
+)
+
 func (e *ModelEntry) buildImageResources(numSessions int) (*ImageResources, error) {
 	cfg := e.cfg
 	resolved := e.resolveImage()
@@ -490,7 +494,7 @@ func (e *ModelEntry) buildImageResources(numSessions int) (*ImageResources, erro
 	}
 	plan, outputs := resolved.plan, resolved.outputs
 
-	inputInfos, err := onnx.GetInputInfo(cfg.ONNX)
+	inputInfos, err := imageGraphInputInfo(cfg.ONNX)
 	if err != nil {
 		return nil, fmt.Errorf("reading input info for %q: %w", e.Name, err)
 	}
@@ -498,7 +502,7 @@ func (e *ModelEntry) buildImageResources(numSessions int) (*ImageResources, erro
 	for i, in := range inputInfos {
 		inputNames[i] = in.Name
 	}
-	outInfo, err := onnx.GetOutputInfo(cfg.ONNX)
+	outInfo, err := imageGraphOutputInfo(cfg.ONNX)
 	if err != nil {
 		return nil, fmt.Errorf("reading output info for %q: %w", e.Name, err)
 	}
@@ -758,15 +762,15 @@ func staticSquareSize(dims []int64) int {
 // preset, then the ONNX graph, then the built-in default — and an unresolvable
 // size fails the load with a descriptive error rather than guessing.
 func resolveImageResources(cfg config.ModelConfig, name string) (imageproc.Plan, []ImageOutput, imagePlanSources, error) {
+	preset, presetSet, err := imagePresetFor(cfg, name)
+	if err != nil {
+		return imageproc.Plan{}, nil, imagePlanSources{}, err
+	}
 	plan, src, err := resolveImagePlan(cfg, name)
 	if err != nil {
 		return imageproc.Plan{}, nil, src, err
 	}
-	preset, presetSet, err := imagePresetFor(cfg, name)
-	if err != nil {
-		return imageproc.Plan{}, nil, src, err
-	}
-	outInfo, err := onnx.GetOutputInfo(cfg.ONNX)
+	outInfo, err := imageGraphOutputInfo(cfg.ONNX)
 	if err != nil {
 		return imageproc.Plan{}, nil, src, fmt.Errorf("model %q: reading output info: %w", name, err)
 	}

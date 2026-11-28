@@ -1,0 +1,13 @@
+# Files whose statement blocks are dropped before coverage is measured.
+#
+# The only permitted entry is a `main_entry.go` holding exactly one top-level
+# function, `main`: the process entrypoint cannot be exercised in-process, and
+# it is the sole exclusion from the 100% production bar. Everything else in a
+# production package must execute under a test.
+#
+# One repo-relative path per line. entries outside the production tree, files
+# that are not named main_entry.go, files defining anything besides main, and
+# entries matching no profile block fail the gate.
+#
+# website/repl/main_entry.go
+website/repl/main_entry.go

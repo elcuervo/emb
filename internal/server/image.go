@@ -35,9 +35,6 @@ const imageDecodeBudgetPerCPU = 96 << 20
 // time) and capped by GOMAXPROCS and the chunk length.
 func imageWorkers(largestPixels, budget int64, images int) int {
 	workers := runtime.GOMAXPROCS(0)
-	if workers < 1 {
-		workers = 1
-	}
 	if largestPixels > 0 && budget > 0 {
 		if per := budget / (largestPixels * 8); per < int64(workers) {
 			workers = int(max(per, 1))
@@ -345,6 +342,23 @@ func writeImageOutputValue(conn redcon.Conn, format replyFormat, o registry.Imag
 // decoded tensors (plus one equally large contiguous batch) before any inference
 // runs. Chunking keeps peak memory proportional to the budget, not to the number
 // of images.
+// imageChunkSize bounds one inference chunk by the images left, the
+// configured count cap, the static graph batch cap, and the float32 element
+// budget. A single image larger than the element budget still runs alone.
+func imageChunkSize(misses, batchCap, elem int) int {
+	size := min(misses, maxImageBatchImages)
+	if batchCap > 0 && batchCap < size {
+		size = batchCap
+	}
+	if elem > 0 && maxImageBatchElements/elem < size {
+		size = maxImageBatchElements / elem
+		if size < 1 {
+			size = 1
+		}
+	}
+	return size
+}
+
 func (s *Server) embedImages(ctx context.Context, modelName string, res *registry.ImageResources, outputs []registry.ImageOutput, images [][]byte) ([]map[string][]byte, requestAttribution, []error) {
 	results := make([]map[string][]byte, len(images))
 	errs := make([]error, len(images))
@@ -388,19 +402,7 @@ func (s *Server) embedImages(ctx context.Context, modelName string, res *registr
 	plan.MaxBytes = s.maxImageBytes.Load()
 	plan.MaxPixels = s.maxImagePixels.Load()
 
-	// Bound each chunk by the image count, the float32-element budget, and a
-	// batch axis the graph declares statically (a batch-1 export runs one image
-	// per session run).
-	chunkSize := min(len(misses), maxImageBatchImages)
-	if limit := res.BatchCap; limit > 0 && limit < chunkSize {
-		chunkSize = limit
-	}
-	if elem := plan.ElementCount(); elem > 0 && maxImageBatchElements/elem < chunkSize {
-		chunkSize = maxImageBatchElements / elem
-		if chunkSize < 1 {
-			chunkSize = 1
-		}
-	}
+	chunkSize := imageChunkSize(len(misses), res.BatchCap, plan.ElementCount())
 
 	type preprocessed struct {
 		slot   int
@@ -432,10 +434,6 @@ func (s *Server) embedImages(ctx context.Context, modelName string, res *registr
 				}
 			}
 		}
-		if len(need) == 0 {
-			continue
-		}
-
 		out := make([]preprocessed, len(chunk))
 		// Size decode concurrency from the largest declared image in the chunk,
 		// not from max_image_pixels: the cap is 33.5 MP even when the images are

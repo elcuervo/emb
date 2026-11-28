@@ -156,11 +156,6 @@ func (b *Batcher) run() {
 	defer close(b.runDone)
 	var batch []batchItem
 	budget := 0
-	timerRunning := false
-	timer := time.NewTimer(0)
-	if !timer.Stop() {
-		<-timer.C
-	}
 
 	flush := func() {
 		if len(batch) == 0 {
@@ -284,32 +279,16 @@ func (b *Batcher) run() {
 	}
 
 	enqueue := func(it batchItem) {
-		// Idle-flush: when no batch is collecting, serve the first pending
-		// request immediately — draining whatever is already queued so bursts
-		// still coalesce — instead of waiting out the batching window. A lone
-		// request therefore incurs no artificial delay when the run loop is
-		// idle.
-		if len(batch) == 0 && !timerRunning {
-			appendItem(it)
-			for len(batch) < b.maxBatch &&
-				(b.maxBatchTokens <= 0 || budget < b.maxBatchTokens) &&
-				tryAppendOne() {
-			}
-			flush()
-			return
-		}
+		// Idle-flush: serve the first pending request immediately — draining
+		// whatever is already queued so bursts still coalesce — instead of
+		// waiting out the batching window. A lone request therefore incurs no
+		// artificial delay when the run loop is idle.
 		appendItem(it)
-		// Budget reached OR count reached — flush as one run.
-		if len(batch) >= b.maxBatch || (b.maxBatchTokens > 0 && budget >= b.maxBatchTokens) {
-			flush()
-			if timerRunning {
-				timer.Stop()
-				timerRunning = false
-			}
-		} else if !timerRunning {
-			timer.Reset(b.timeout)
-			timerRunning = true
+		for len(batch) < b.maxBatch &&
+			(b.maxBatchTokens <= 0 || budget < b.maxBatchTokens) &&
+			tryAppendOne() {
 		}
+		flush()
 	}
 
 	for {
@@ -331,9 +310,6 @@ func (b *Batcher) run() {
 				continue
 			}
 			enqueue(batchItem{req: tr.req, encs: tr.encs, tokens: tr.tokens})
-		case <-timer.C:
-			timerRunning = false
-			flush()
 		case <-b.done:
 			flush()
 			return

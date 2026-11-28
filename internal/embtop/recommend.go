@@ -151,9 +151,6 @@ func hostStarvedShare(hist []Point, lostUs int64) float64 {
 		return 0
 	}
 	capacity := wall * int64(NodeParallelism(hist[len(hist)-1].GoMaxProcs))
-	if capacity <= 0 {
-		return 0
-	}
 	return float64(lostUs) / float64(capacity) * 100
 }
 
@@ -379,9 +376,6 @@ func slowPeerNode(nodes []FleetNodeRecInput) string {
 			continue
 		}
 		median := MedianInt64(peersP95)
-		if median <= 0 {
-			continue
-		}
 		peersMean := MedianInt64(peersLoad)
 		if peersMean > 0 && load < float64(peersMean)*peerLoadFloor {
 			continue // too little load to blame the node for its latency

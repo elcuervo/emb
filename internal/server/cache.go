@@ -243,16 +243,14 @@ func (c *Cache) Set(key string, value []byte) {
 		c.perModel(modelOf(key)).bytes += delta
 		entry.value = value
 		c.generation++
-		for c.maxBytes > 0 && c.curBytes > c.maxBytes {
+		for c.maxBytes > 0 && c.curBytes > c.maxBytes && c.ll.Len() > 0 {
 			c.evictTailLocked()
 		}
 		return
 	}
 
-	for c.maxBytes > 0 && c.curBytes+entryBytes > c.maxBytes {
-		if c.evictTailLocked() == nil {
-			break
-		}
+	for c.maxBytes > 0 && c.curBytes+entryBytes > c.maxBytes && c.ll.Len() > 0 {
+		c.evictTailLocked()
 	}
 
 	elem := c.ll.PushFront(&cacheEntry{key: key, value: value})
@@ -292,10 +290,8 @@ func (c *Cache) SetMaxBytes(maxBytes int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.maxBytes = maxBytes
-	for c.maxBytes > 0 && c.curBytes > c.maxBytes {
-		if c.evictTailLocked() == nil {
-			break
-		}
+	for c.maxBytes > 0 && c.curBytes > c.maxBytes && c.ll.Len() > 0 {
+		c.evictTailLocked()
 	}
 }
 
@@ -441,8 +437,11 @@ func (c *Cache) replaceStorageFrom(staging *Cache) {
 	staging.mu.Unlock()
 }
 
+// totalSystemMemory is a test seam for the auto-tuned cache budget.
+var totalSystemMemory = registry.TotalSystemMemory
+
 func autoTuneCache() int64 {
-	mem := registry.TotalSystemMemory()
+	mem := totalSystemMemory()
 	if mem == 0 {
 		return 100 * 1024 * 1024
 	}

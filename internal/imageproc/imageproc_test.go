@@ -3,13 +3,17 @@ package imageproc
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"image"
 	"image/color"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
+	"math"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -300,5 +304,109 @@ func TestPixelCapOnRealImage(t *testing.T) {
 	plan.MaxPixels = 100
 	if _, err := plan.Tensor(data); err == nil {
 		t.Fatal("expected pixel-cap error")
+	}
+}
+
+func init() {
+	image.RegisterFormat("emb-zero", "EMBZERO", func(io.Reader) (image.Image, error) {
+		return image.NewNRGBA(image.Rect(0, 0, 0, 0)), nil
+	}, func(io.Reader) (image.Config, error) {
+		return image.Config{Width: 4, Height: 4, ColorModel: color.NRGBAModel}, nil
+	})
+	image.RegisterFormat("emb-no-dimensions", "EMBNODIM", func(io.Reader) (image.Image, error) {
+		return image.NewNRGBA(image.Rect(0, 0, 1, 1)), nil
+	}, func(io.Reader) (image.Config, error) {
+		return image.Config{}, nil
+	})
+	image.RegisterFormat("emb-decode-fails", "EMBFAIL", func(io.Reader) (image.Image, error) {
+		return nil, errors.New("injected decode failure")
+	}, func(io.Reader) (image.Config, error) {
+		return image.Config{Width: 4, Height: 4, ColorModel: color.NRGBAModel}, nil
+	})
+}
+
+func TestDecodeEdgeErrors(t *testing.T) {
+	if _, _, err := DecodeConfig([]byte("EMBNODIM"), 0); err == nil || !strings.Contains(err.Error(), "invalid image dimensions") {
+		t.Fatalf("zero-dimension header error = %v", err)
+	}
+	if _, err := Decode([]byte("EMBZERO"), 0); err == nil || !strings.Contains(err.Error(), "has no pixels") {
+		t.Fatalf("empty decoded image error = %v", err)
+	}
+	if _, err := Decode([]byte("EMBFAIL"), 0); err == nil || !strings.Contains(err.Error(), "decoding image") {
+		t.Fatalf("decode failure error = %v", err)
+	}
+}
+
+func TestCropModeStringsAndParsing(t *testing.T) {
+	cases := []struct {
+		keyword string
+		mode    CropMode
+		ok      bool
+	}{
+		{"", CropNone, true},
+		{"none", CropNone, true},
+		{"center", CropCenter, true},
+		{"bogus", CropNone, false},
+	}
+	for _, tc := range cases {
+		got, err := ParseCrop(tc.keyword)
+		if (err == nil) != tc.ok || got != tc.mode {
+			t.Fatalf("ParseCrop(%q) = (%v, %v), want (%v, ok=%v)", tc.keyword, got, err, tc.mode, tc.ok)
+		}
+	}
+	if CropCenter.String() != "center" || CropNone.String() != "none" {
+		t.Fatalf("crop strings = %q/%q, want center/none", CropCenter.String(), CropNone.String())
+	}
+}
+
+func TestResampleStringsAndParsing(t *testing.T) {
+	cases := []struct {
+		keyword string
+		mode    Resample
+		ok      bool
+	}{
+		{"", ResampleBicubic, true},
+		{"bicubic", ResampleBicubic, true},
+		{"bilinear", ResampleBilinear, true},
+		{"nearest", ResampleNearest, true},
+		{"lanczos", ResampleLanczos, true},
+		{"bogus", ResampleBicubic, false},
+	}
+	for _, tc := range cases {
+		got, err := ParseResample(tc.keyword)
+		if (err == nil) != tc.ok || got != tc.mode {
+			t.Fatalf("ParseResample(%q) = (%v, %v), want (%v, ok=%v)", tc.keyword, got, err, tc.mode, tc.ok)
+		}
+	}
+	for mode, want := range map[Resample]string{
+		ResampleBicubic:  "bicubic",
+		ResampleBilinear: "bilinear",
+		ResampleNearest:  "nearest",
+		ResampleLanczos:  "lanczos",
+	} {
+		if got := mode.String(); got != want {
+			t.Fatalf("Resample(%d).String() = %q, want %q", mode, got, want)
+		}
+	}
+}
+
+func TestPlanShapeAndInterpolators(t *testing.T) {
+	plan := Plan{Size: 4}
+	if plan.ElementCount() != 48 || len(plan.Shape()) != 4 || plan.Shape()[3] != 4 {
+		t.Fatalf("plan shape = %v, elements = %d", plan.Shape(), plan.ElementCount())
+	}
+	for _, mode := range []Resample{ResampleBicubic, ResampleBilinear, ResampleNearest, ResampleLanczos} {
+		if got := (Plan{Resample: mode}).interpolator(); got == nil {
+			t.Fatalf("interpolator for %v is nil", mode)
+		}
+	}
+	if lanczosInterpolator.At(0) != 1 {
+		t.Fatalf("lanczos at 0 = %v, want 1", lanczosInterpolator.At(0))
+	}
+	if v := lanczosInterpolator.At(0.5); math.IsNaN(v) || math.IsInf(v, 0) {
+		t.Fatalf("lanczos at 0.5 = %v", v)
+	}
+	if got := normalizeChannel(10, 0, Plan{Rescale: 1}); got != 10 {
+		t.Fatalf("normalizeChannel with zero std = %v, want the rescaled raw value 10", got)
 	}
 }

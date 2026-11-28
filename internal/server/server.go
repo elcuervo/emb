@@ -228,6 +228,42 @@ func (s *Server) admitInference() (release func(), replyErr string, admitted boo
 	}, "", true
 }
 
+// admitCommand runs the inference admission gate for one dispatched command.
+// It reports ok=false after closing the connection (clients stopped, no reply)
+// or writing the busy error.
+func (s *Server) admitCommand(conn redcon.Conn) (release func(), ok bool) {
+	release, replyErr, admitted := s.admitInference()
+	if !admitted {
+		_ = conn.Close()
+		return nil, false
+	}
+	if replyErr != "" {
+		conn.WriteError(replyErr)
+		return nil, false
+	}
+	return release, true
+}
+
+// acceptConn registers an accepted connection, refusing new ones once
+// shutdown started or the connection cap is reached.
+func (s *Server) acceptConn(conn redcon.Conn) bool {
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
+	if s.shuttingDown.Load() {
+		return false
+	}
+	if s.maxConns > 0 && s.conns.Load() >= int64(s.maxConns) {
+		// redcon closes refused conns without firing the closed handler,
+		// so refusing before counting keeps the accounting balanced.
+		return false
+	}
+	s.conns.Add(1)
+	s.clientMu.Lock()
+	s.clients[conn] = struct{}{}
+	s.clientMu.Unlock()
+	return true
+}
+
 func (s *Server) beginDraining() {
 	s.admissionMu.Lock()
 	s.shuttingDown.Store(true)
@@ -336,10 +372,14 @@ func WithTelemetry(cfg telemetry.Config, opts ...telemetry.Option) Option {
 	}
 }
 
+// fatalf is the startup-fatal seam: tests replace it to assert the message
+// without exiting the process.
+var fatalf = log.Fatalf
+
 func New(addr string, reg *registry.Registry, password string, cacheConfig string, tlsConfig *tls.Config, opts ...Option) *Server {
 	cacheBytes, err := parseCacheConfig(cacheConfig)
 	if err != nil {
-		log.Fatalf("parsing cache config: %v", err)
+		fatalf("parsing cache config: %v", err)
 	}
 	var c *Cache
 	if cacheBytes > 0 {
@@ -469,41 +509,18 @@ func New(addr string, reg *registry.Registry, password string, cacheConfig strin
 		// commands keep answering during saturation so operators can still
 		// observe and probe. The counter increments for every EMB command so
 		// EMB.STATS/INFO report live in-flight counts even when the cap is 0.
-		if len(cmd.Args) > 0 {
-			name := strings.ToLower(string(cmd.Args[0]))
-			if isInferenceCommand(name) {
-				var replyErr string
-				var admitted bool
-				release, replyErr, admitted = s.admitInference()
-				if !admitted {
-					_ = conn.Close()
-					return
-				}
-				if replyErr != "" {
-					conn.WriteError(replyErr)
-					return
-				}
+		if len(cmd.Args) > 0 && isInferenceCommand(strings.ToLower(string(cmd.Args[0]))) {
+			var ok bool
+			release, ok = s.admitCommand(conn)
+			if !ok {
+				return
 			}
 		}
 		mux.ServeRESP(conn, cmd)
 	},
 		func(conn redcon.Conn) bool {
 			conn.SetContext(&connState{})
-			s.admissionMu.Lock()
-			defer s.admissionMu.Unlock()
-			if s.shuttingDown.Load() {
-				return false
-			}
-			if s.maxConns > 0 && s.conns.Load() >= int64(s.maxConns) {
-				// redcon closes refused conns without firing the closed handler,
-				// so refusing before counting keeps the accounting balanced.
-				return false
-			}
-			s.conns.Add(1)
-			s.clientMu.Lock()
-			s.clients[conn] = struct{}{}
-			s.clientMu.Unlock()
-			return true
+			return s.acceptConn(conn)
 		},
 		func(conn redcon.Conn, err error) {
 			s.conns.Add(-1)
@@ -726,13 +743,10 @@ func (s *Server) PreloadScriptConfig(model, src string, scriptConfig map[string]
 	if len(src) > script.DefaultMaxScriptBytes {
 		return "", script.ErrScriptTooLarge
 	}
-	if err := script.Compile(src); err != nil {
-		return "", err
+	if err := s.compiler.Precompile(model, src); err != nil {
+		return "", fmt.Errorf("compiling script: %w", err)
 	}
 	sha, _ := s.scripts.Load(model, src, scriptConfig)
-	if err := s.compiler.Precompile(model, src); err != nil {
-		return "", err
-	}
 	return sha, nil
 }
 
@@ -1885,10 +1899,8 @@ func writeMultiResult(conn redcon.Conn, s *Server, format replyFormat, pairs [][
 func (s *Server) multiPairFanOut(n int) int {
 	cap := s.fanOut
 	if cap <= 0 {
+		// runtime.GOMAXPROCS is never below 1.
 		cap = runtime.GOMAXPROCS(0)
-	}
-	if cap < 1 {
-		cap = 1
 	}
 	if cap > n {
 		cap = n

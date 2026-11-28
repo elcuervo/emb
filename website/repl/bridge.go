@@ -57,6 +57,27 @@ type execRequest struct {
 	Bin   []int    `json:"bin,omitempty"`
 }
 
+// upstream is the wire client the bridge drives. It is resp.Client in
+// production and a scripted fake in tests, so every connection failure can be
+// exercised deterministically.
+type upstream interface {
+	EnsureConn() (bool, error)
+	SetTimeout(time.Duration)
+	SetDeadline(time.Time) error
+	Hello(int) error
+	WriteArgv(...string) error
+	Flush() error
+	ReadReply() (resp.Reply, error)
+	Close() error
+}
+
+// newUpstream builds the production wire client; tests substitute a fake.
+var newUpstream = func(addr string) upstream { return resp.NewClient(addr, "", false) }
+
+// roundTripFor is the command seam execute drives; tests substitute a failure
+// that is not a bridgeError.
+var roundTripFor = (*Bridge).roundTrip
+
 // Bridge is the one public surface. It holds the single upstream connection
 // (RESP is not multiplexed, so one connection carries one in-flight command),
 // the allowlist's preset manifest, and the spend bounds.
@@ -65,7 +86,7 @@ type Bridge struct {
 	presets  presets
 	limits   Limits
 	origins  map[string]bool
-	client   *resp.Client
+	client   upstream
 	lim      *limiter
 	mu       sync.Mutex // serializes the upstream connection
 
@@ -109,7 +130,7 @@ func NewBridge(upstream string, p presets, limits Limits, origins []string, trus
 		presets:    p,
 		limits:     limits,
 		origins:    allowed,
-		client:     resp.NewClient(upstream, "", false),
+		client:     newUpstream(upstream),
 		lim:        newLimiter(limits),
 		now:        time.Now,
 		stats:      newStatsService(),
@@ -341,7 +362,7 @@ func (b *Bridge) execute(args []string, proto int, client string, bin map[int]bo
 	}
 	defer release()
 
-	rep, elapsed, err := b.roundTrip(args, proto)
+	rep, elapsed, err := roundTripFor(b, args, proto)
 	if err != nil {
 		var be *bridgeError
 		if errors.As(err, &be) {

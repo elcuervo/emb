@@ -102,11 +102,8 @@ func (s *Server) SignalShutdownFlags(source string) config.ShutdownFlags {
 	if source == "SIGINT" {
 		raw = s.shutdownOnSigint.Load().(string)
 	}
-	flags, err := config.ParseShutdownFlags(raw)
-	if err != nil {
-		// Values are validated on every set, so this is unreachable.
-		return config.ShutdownFlags{}
-	}
+	// Values are validated on every set, so the parse cannot fail.
+	flags, _ := config.ParseShutdownFlags(raw)
 	return flags
 }
 

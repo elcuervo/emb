@@ -2024,3 +2024,30 @@ func modelTokens(t *testing.T, addr, model string) int {
 	t.Fatalf("no tokens field in EMB.INFO %s", model)
 	return 0
 }
+
+// TestNewBadCacheConfigFatalMessage proves a bad cache config reaches the
+// process-fatal seam with the operator-facing message instead of being
+// swallowed: the seam is replaced so the test does not exit.
+func TestNewBadCacheConfigFatalMessage(t *testing.T) {
+	real := fatalf
+	t.Cleanup(func() { fatalf = real })
+
+	var msg string
+	fatalf = func(format string, args ...any) {
+		msg = fmt.Sprintf(format, args...)
+		panic("fatal")
+	}
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("New returned without reaching the fatal seam")
+			}
+		}()
+		_ = New(":0", registry.New(), "", "bogus-cache-size", nil)
+	}()
+
+	if !strings.Contains(msg, "parsing cache config") || !strings.Contains(msg, "bogus-cache-size") {
+		t.Fatalf("fatal message = %q, want the cache config error", msg)
+	}
+}

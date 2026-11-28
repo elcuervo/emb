@@ -53,10 +53,16 @@ deadcode:
 cover:
     @bash scripts/coverage.sh report
 
-# Enforce coverage-floors.txt: fail when a production package is below its
-# recorded floor or has no recorded floor.
+# Enforce coverage-floors.txt: a package with a 100 floor must leave no
+# statement block unexecuted; transitional lower floors compare the exact
+# percentage; a production package with no recorded floor fails.
 coverage-gate:
     @bash scripts/coverage.sh gate
+
+# Prove the gate fails on an uncovered block even when the percentage rounds
+# to 100.0, and rejects stale or non-main_entry.go exclusions.
+coverage-selftest:
+    @bash scripts/coverage-selftest.sh
 
 # Run all benchmarks (no baseline comparison)
 bench:
@@ -552,7 +558,9 @@ bench-fargate-baseline:
 bench-fargate-diff before after:
     @{{ort_var}}="{{ort_lib}}:${{ort_var}}" go run ./bench/fargate -mode diff -before {{before}} -after {{after}}
 
-# Verify embeddings match Python reference (requires downloaded model)
+# Verify embeddings match Python reference (requires downloaded model).
+# Serves test-two-models.yaml: both models are preloaded at boot, so the first
+# request is answered instead of racing the lazy load.
 verify-embeddings: build
     @if [ ! -f ./models/minilm/model.onnx ]; then \
         echo "ERROR: ./models/minilm/model.onnx not found — run 'just download-model' first"; \
@@ -567,14 +575,14 @@ verify-embeddings: build
         rm -rf /tmp/emb-verify-venv; \
     else echo "✓ reference-embeddings.json exists (use 'python3 cmd/emb-verify/generate-reference.py --refresh' to regenerate)"; fi
     @echo "Starting server..."
-    DYLD_LIBRARY_PATH="{{ort_lib}}:$DYLD_LIBRARY_PATH" ./bin/emb -config config.yaml & echo $! > /tmp/emb-srv.pid
-    @deadline=$(( $(date +%s) + 60 )); until redis-cli -p 6379 ping >/dev/null 2>&1; do \
+    DYLD_LIBRARY_PATH="{{ort_lib}}:$DYLD_LIBRARY_PATH" ./bin/emb -config test-two-models.yaml & echo $! > /tmp/emb-srv.pid
+    @deadline=$(( $(date +%s) + 60 )); until redis-cli -p 16379 ping >/dev/null 2>&1; do \
         kill -0 `cat /tmp/emb-srv.pid` 2>/dev/null || { echo "ERROR: emb exited during startup"; exit 1; }; \
         [ $(date +%s) -lt $deadline ] || { echo "ERROR: emb not ready within 60s"; exit 1; }; \
         sleep 1; \
     done
     @echo "Running verification..."
-    CGO_ENABLED=0 go run ./cmd/emb-verify -model minilm -reference reference-embeddings.json
+    CGO_ENABLED=0 go run ./cmd/emb-verify -addr 127.0.0.1:16379 -model minilm -reference reference-embeddings.json
     -kill `cat /tmp/emb-srv.pid` 2>/dev/null
     rm -f /tmp/emb-srv.pid
 

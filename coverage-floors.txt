@@ -2,30 +2,39 @@
 # `go test -coverpkg=./... ./...`. One line per production package plus
 # TOTAL_PROD (the production total, excluding cmd/* and bench/*).
 #
-# Regenerate from a clean run on the reference toolchain with:
+# The bar is 100%: a package with a floor of 100 fails when any statement
+# block is unexecuted, even if the percentage rounds to 100.0. Lower floors are
+# transitional during the coverage-100 change and compare the exact percentage
+# until the package's last gap closes; every floor ends at 100.
+#
+# The only exclusion is a production `main_entry.go` holding exactly one
+# top-level function, `main`, listed in coverage-exclusions.txt. The gate
+# rejects any other exclusion and any entry that matches no profile block.
+# Run `just coverage-selftest` to prove the block check and exclusion rules.
+#
+# Regenerate from a clean, fixture-complete run with:
 #   bash scripts/coverage.sh report
-# and set each floor to the measured percentage rounded down by one point, so
-# ordinary platform/toolchain jitter does not trip the gate. Lowering a floor
-# requires a recorded justification in the change that does it.
+# and move each floor up as its package reaches 100; lowering a floor requires
+# a recorded justification in the change that does it.
 #
 # Format: <package><whitespace><floor-percent>
-TOTAL_PROD	86
-github.com/elcuervo/emb/internal/bounded	96
-github.com/elcuervo/emb/internal/config	91
-github.com/elcuervo/emb/internal/contract	89
-github.com/elcuervo/emb/internal/embstress	87
-github.com/elcuervo/emb/internal/embtop	91
-github.com/elcuervo/emb/internal/embverify	92
-github.com/elcuervo/emb/internal/emoji	97
-github.com/elcuervo/emb/internal/hfhub	90
-github.com/elcuervo/emb/internal/imageproc	81
-github.com/elcuervo/emb/internal/onnx	78
-github.com/elcuervo/emb/internal/permit	88
-github.com/elcuervo/emb/internal/pipeline	87
-github.com/elcuervo/emb/internal/registry	78
-github.com/elcuervo/emb/internal/resp	78
-github.com/elcuervo/emb/internal/script	85
-github.com/elcuervo/emb/internal/server	90
-github.com/elcuervo/emb/internal/telemetry	79
-github.com/elcuervo/emb/internal/tokenizer	87
-github.com/elcuervo/emb/website/repl	78
+TOTAL_PROD	100
+github.com/elcuervo/emb/internal/bounded	100
+github.com/elcuervo/emb/internal/config	100
+github.com/elcuervo/emb/internal/contract	100
+github.com/elcuervo/emb/internal/embstress	100
+github.com/elcuervo/emb/internal/embtop	100
+github.com/elcuervo/emb/internal/embverify	100
+github.com/elcuervo/emb/internal/emoji	100
+github.com/elcuervo/emb/internal/hfhub	100
+github.com/elcuervo/emb/internal/imageproc	100
+github.com/elcuervo/emb/internal/onnx	100
+github.com/elcuervo/emb/internal/permit	100
+github.com/elcuervo/emb/internal/pipeline	100
+github.com/elcuervo/emb/internal/registry	100
+github.com/elcuervo/emb/internal/resp	100
+github.com/elcuervo/emb/internal/script	100
+github.com/elcuervo/emb/internal/server	100
+github.com/elcuervo/emb/internal/telemetry	100
+github.com/elcuervo/emb/internal/tokenizer	100
+github.com/elcuervo/emb/website/repl	100

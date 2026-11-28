@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"runtime/metrics"
 
+	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/mem"
 	"github.com/shirou/gopsutil/v4/process"
 )
@@ -13,17 +14,35 @@ import (
 // accounting, no cgo) plus the Go runtime's own non-blocking metrics. Safe to
 // call from INFO/EMB.STATS handlers, which run concurrently per connection.
 
+// The gopsutil entry points are package vars so tests can drive the
+// platform-unsupported fallbacks without an unreadable process.
+var (
+	hostMemory = mem.VirtualMemory
+	// processMemoryInfo reads one process's resident set size.
+	processMemoryInfo = func(pid int32) (*process.MemoryInfoStat, error) {
+		p, err := process.NewProcess(pid)
+		if err != nil {
+			return nil, err
+		}
+		return p.MemoryInfo()
+	}
+	// processTimes reads one process's cumulative user and system CPU time.
+	processTimes = func(pid int32) (*cpu.TimesStat, error) {
+		p, err := process.NewProcess(pid)
+		if err != nil {
+			return nil, err
+		}
+		return p.Times()
+	}
+)
+
 // CurrentMemoryUsage returns the process resident set size in bytes and whether
 // the value is a real RSS measurement. gopsutil reads the kernel's own process
 // accounting (Linux /proc/self/statm, macOS proc_pidinfo, …) and includes
 // native (CGo/ONNX Runtime) allocations that live outside the Go heap. If the
 // platform is unsupported the Go heap is reported instead (fromRSS = false).
 func CurrentMemoryUsage() (bytes uint64, fromRSS bool) {
-	p, err := process.NewProcess(int32(os.Getpid()))
-	if err != nil {
-		return HeapInUseBytes(), false
-	}
-	mi, err := p.MemoryInfo()
+	mi, err := processMemoryInfo(int32(os.Getpid()))
 	if err != nil || mi == nil {
 		return HeapInUseBytes(), false
 	}
@@ -32,7 +51,7 @@ func CurrentMemoryUsage() (bytes uint64, fromRSS bool) {
 
 // TotalSystemMemory returns the host's total physical memory in bytes.
 func TotalSystemMemory() uint64 {
-	vm, err := mem.VirtualMemory()
+	vm, err := hostMemory()
 	if err != nil {
 		return 0
 	}
@@ -44,11 +63,7 @@ func TotalSystemMemory() uint64 {
 // values come from one sampling call so a single INFO render reads a
 // consistent pair.
 func ProcessCPUTimes() (userUsec, sysUsec uint64) {
-	p, err := process.NewProcess(int32(os.Getpid()))
-	if err != nil {
-		return 0, 0
-	}
-	ti, err := p.Times()
+	ti, err := processTimes(int32(os.Getpid()))
 	if err != nil {
 		return 0, 0
 	}
