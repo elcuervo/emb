@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	ort "github.com/yalue/onnxruntime_go"
 )
@@ -116,14 +117,14 @@ func TestLibraryCandidates(t *testing.T) {
 		want   []string
 	}{
 		{"darwin name probes", "darwin", "", darwin},
-		{"darwin adds the executable directory", "darwin", "/opt/emb/bin", append(append([]string{}, darwin...),
+		{"darwin prefers the executable directory", "darwin", "/opt/emb/bin", append([]string{
 			filepath.Join("/opt/emb/bin", "onnxruntime.dylib"),
 			filepath.Join("/opt/emb/bin", "libonnxruntime.dylib"),
-			filepath.Join("/opt/emb/bin", "libonnxruntime.1.dylib"))},
-		{"linux adds the executable directory", "linux", "/opt/emb/bin", append(append([]string{}, linux...),
+			filepath.Join("/opt/emb/bin", "libonnxruntime.1.dylib")}, darwin...)},
+		{"linux prefers the executable directory", "linux", "/opt/emb/bin", append([]string{
 			filepath.Join("/opt/emb/bin", "onnxruntime.so"),
 			filepath.Join("/opt/emb/bin", "libonnxruntime.so"),
-			filepath.Join("/opt/emb/bin", "libonnxruntime.so.1"))},
+			filepath.Join("/opt/emb/bin", "libonnxruntime.so.1")}, linux...)},
 		{"unknown OS has no candidates", "windows", "/opt/emb/bin", nil},
 	}
 	for _, tc := range cases {
@@ -155,6 +156,113 @@ func TestExecutableDirFollowsSymlinks(t *testing.T) {
 	}
 	if got := executableDir(); got != wantDir {
 		t.Fatalf("executableDir() = %q, want the symlink target's dir %q", got, wantDir)
+	}
+}
+
+// fakeFileInfo is an os.FileInfo carrying only IsDir, so the -ort-lib probe
+// runs through the stat seam without a filesystem.
+type fakeFileInfo struct{ dir bool }
+
+func (f fakeFileInfo) Name() string       { return "fake" }
+func (f fakeFileInfo) Size() int64        { return 0 }
+func (f fakeFileInfo) Mode() os.FileMode  { return 0 }
+func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) IsDir() bool        { return f.dir }
+func (f fakeFileInfo) Sys() any           { return nil }
+
+func TestResolveLibPath(t *testing.T) {
+	const dir = "/opt/ort/lib"
+	// exists answers the stat seam with exactly these paths present.
+	exists := func(paths ...string) func(string) (os.FileInfo, error) {
+		return func(p string) (os.FileInfo, error) {
+			for _, e := range paths {
+				if p == e {
+					return fakeFileInfo{dir: p == dir}, nil
+				}
+			}
+			return nil, errors.New("not found")
+		}
+	}
+	orig := statPath
+	t.Cleanup(func() { statPath = orig })
+
+	cases := []struct {
+		name    string
+		libPath string
+		goos    string
+		stat    func(string) (os.FileInfo, error)
+		want    string
+	}{
+		{"directory resolves the first candidate", dir, "darwin",
+			exists(dir, filepath.Join(dir, "onnxruntime.dylib"), filepath.Join(dir, "libonnxruntime.dylib")),
+			filepath.Join(dir, "onnxruntime.dylib")},
+		{"directory resolves a later candidate", dir, "linux",
+			exists(dir, filepath.Join(dir, "libonnxruntime.so.1")),
+			filepath.Join(dir, "libonnxruntime.so.1")},
+		{"file path is used unchanged", "/opt/ort/lib/libonnxruntime.so", "linux",
+			exists("/opt/ort/lib/libonnxruntime.so"), "/opt/ort/lib/libonnxruntime.so"},
+		{"missing path is used unchanged", "/nope", "linux", exists(), "/nope"},
+		{"unknown OS directory is used unchanged", dir, "windows", exists(dir), dir},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			statPath = tc.stat
+			got, err := resolveLibPath(tc.libPath, tc.goos)
+			if err != nil {
+				t.Fatalf("resolveLibPath(%q) = %q, %v", tc.libPath, got, err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolveLibPath(%q) = %q, want %q", tc.libPath, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestResolveLibPathNoCandidate pins the failure for a directory holding none
+// of the platform's runtime names: it names the directory and the names tried.
+func TestResolveLibPathNoCandidate(t *testing.T) {
+	const dir = "/opt/ort/lib"
+	orig := statPath
+	t.Cleanup(func() { statPath = orig })
+	statPath = func(p string) (os.FileInfo, error) {
+		if p == dir {
+			return fakeFileInfo{dir: true}, nil
+		}
+		return nil, errors.New("not found")
+	}
+	_, err := resolveLibPath(dir, "linux")
+	if err == nil {
+		t.Fatal("resolveLibPath accepted a directory with no runtime")
+	}
+	for _, want := range []string{dir, "onnxruntime.so", "libonnxruntime.so", "libonnxruntime.so.1"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not name %q", err, want)
+		}
+	}
+}
+
+// TestInitEnvironmentExpandsLibDir proves -ort-lib is handed to the ORT call as
+// the library file, not the directory.
+func TestInitEnvironmentExpandsLibDir(t *testing.T) {
+	const dir = "/opt/ort/lib"
+	file := filepath.Join(dir, "libonnxruntime.dylib")
+	orig := statPath
+	t.Cleanup(func() { statPath = orig })
+	statPath = func(p string) (os.FileInfo, error) {
+		switch p {
+		case dir:
+			return fakeFileInfo{dir: true}, nil
+		case file:
+			return fakeFileInfo{}, nil
+		}
+		return nil, errors.New("not found")
+	}
+	var path string
+	if err := initEnvironment(dir, "darwin", "", func(p string) { path = p }, func() error { return nil }); err != nil {
+		t.Fatalf("initEnvironment: %v", err)
+	}
+	if path != file {
+		t.Fatalf("setPath(%q), want the resolved %q", path, file)
 	}
 }
 
@@ -209,10 +317,10 @@ func TestInitEnvironment(t *testing.T) {
 		{"all probes fail then the final init is tried", "", "linux", "", 9,
 			[]string{"onnxruntime.so", "libonnxruntime.so", "libonnxruntime.so.1"}, 4, true},
 		{"unknown OS goes straight to the final init", "", "windows", "", 1, nil, 1, true},
-		{"darwin probes the executable directory", "", "darwin", "/opt/emb/bin", 9,
-			[]string{"onnxruntime.dylib", "libonnxruntime.dylib", "libonnxruntime.1.dylib",
-				"/opt/emb/bin/onnxruntime.dylib", "/opt/emb/bin/libonnxruntime.dylib",
-				"/opt/emb/bin/libonnxruntime.1.dylib"}, 7, true},
+		{"darwin probes the executable directory first", "", "darwin", "/opt/emb/bin", 9,
+			[]string{"/opt/emb/bin/onnxruntime.dylib", "/opt/emb/bin/libonnxruntime.dylib",
+				"/opt/emb/bin/libonnxruntime.1.dylib", "onnxruntime.dylib", "libonnxruntime.dylib",
+				"libonnxruntime.1.dylib"}, 7, true},
 		{"explicit library path fails", "/opt/ort/lib", "darwin", "", 1, []string{"/opt/ort/lib"}, 1, true},
 		{"probes fail then the final init succeeds", "", "linux", "", 3,
 			[]string{"onnxruntime.so", "libonnxruntime.so", "libonnxruntime.so.1"}, 4, false},

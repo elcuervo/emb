@@ -48,7 +48,8 @@ nix develop --command bash -c 'go test ./internal/server/'   # one-shot
 
 Running the server binary **outside** the dev shell fails with
 `Error loading ONNX shared library .../bin/libonnxruntime.1.dylib` — always run it
-inside `nix develop` (or pass `-ort-lib <nix-store-path>/lib`).
+inside `nix develop` (or pass `-ort-lib <nix-store-path>/lib`, the directory
+form; it overrides the co-located runtime picked up first).
 
 ## Standard checks (`just`)
 

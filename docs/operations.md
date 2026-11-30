@@ -145,23 +145,24 @@ runs the preset half alone.
 
 ### Missing ONNX Runtime
 
-Startup probes the executable's directory and the loader path. If none resolve,
-the error names every path it tried:
+Startup probes the executable's directory first, then the loader path. If none
+resolve, the error names every path it tried, in order:
 
 ```text
-initializing ONNX Runtime: loading ONNX Runtime: tried onnxruntime.so,
-libonnxruntime.so, libonnxruntime.so.1, /usr/local/bin/onnxruntime.so, …;
+initializing ONNX Runtime: loading ONNX Runtime: tried /usr/local/bin/onnxruntime.so,
+…, onnxruntime.so, libonnxruntime.so, libonnxruntime.so.1;
 pass -ort-lib <dir> or install it beside the binary: …
 ```
 
-Pass the directory containing `libonnxruntime.so`:
+Pass the directory containing `libonnxruntime.so` (or the library file itself):
 
 ```bash
 emb -ort-lib /opt/onnxruntime/lib -config /etc/emb/config.yaml
 ```
 
-On Linux, `LD_LIBRARY_PATH=/opt/onnxruntime/lib` works too. The release tarballs
-place the library beside the binary, so neither is needed there.
+`-ort-lib` overrides the co-located copy and the loader path. On Linux,
+`LD_LIBRARY_PATH=/opt/onnxruntime/lib` works too. The release tarballs place the
+library beside the binary, so neither is needed there.
 
 ## Observability
 

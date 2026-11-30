@@ -277,25 +277,59 @@ func (s *RuntimeSession) Close() error {
 	return s.session.Destroy()
 }
 
+// libraryNames lists the platform's shared-library file names, in load order.
+func libraryNames(goos string) []string {
+	switch goos {
+	case "darwin":
+		return []string{"onnxruntime.dylib", "libonnxruntime.dylib", "libonnxruntime.1.dylib"}
+	case "linux":
+		return []string{"onnxruntime.so", "libonnxruntime.so", "libonnxruntime.so.1"}
+	}
+	return nil
+}
+
 // libraryCandidates lists the shared-library paths probed, in order, for one
 // OS. It is pure so both platforms' lists are testable on any host.
 func libraryCandidates(goos, exeDir string) []string {
-	var names []string
-	switch goos {
-	case "darwin":
-		names = []string{"onnxruntime.dylib", "libonnxruntime.dylib", "libonnxruntime.1.dylib"}
-	case "linux":
-		names = []string{"onnxruntime.so", "libonnxruntime.so", "libonnxruntime.so.1"}
-	default:
+	names := libraryNames(goos)
+	if len(names) == 0 {
 		return nil
 	}
-	cands := append([]string(nil), names...)
+	var cands []string
 	if exeDir != "" {
 		for _, name := range names {
 			cands = append(cands, filepath.Join(exeDir, name))
 		}
 	}
-	return cands
+	// The co-located runtime precedes the bare names: an extracted tarball must
+	// never pick up a host runtime from the loader path instead.
+	return append(cands, names...)
+}
+
+// statPath is a seam so the -ort-lib probe is testable.
+var statPath = os.Stat
+
+// resolveLibPath accepts either the shared library file or a directory holding
+// one: dlopen needs a file, but every startup error and the docs name -ort-lib
+// as a directory.
+func resolveLibPath(libPath, goos string) (string, error) {
+	info, err := statPath(libPath)
+	if err != nil || !info.IsDir() {
+		// Not ours to diagnose: dlopen reports the path it could not load.
+		return libPath, nil
+	}
+	names := libraryNames(goos)
+	for _, name := range names {
+		cand := filepath.Join(libPath, name)
+		if _, err := statPath(cand); err == nil {
+			return cand, nil
+		}
+	}
+	if len(names) == 0 {
+		return libPath, nil
+	}
+	return "", fmt.Errorf("loading ONNX Runtime from %q: no shared library in the directory (tried %s)",
+		libPath, strings.Join(names, ", "))
 }
 
 // initFirst probes candidates in order and returns the last error when none
@@ -316,9 +350,13 @@ func initFirst(candidates []string, init func(string) error) error {
 // injected, so every branch runs without loading a real shared library.
 func initEnvironment(libPath, goos, exeDir string, setPath func(string), init func() error) error {
 	if libPath != "" {
-		setPath(libPath)
+		path, err := resolveLibPath(libPath, goos)
+		if err != nil {
+			return err
+		}
+		setPath(path)
 		if err := init(); err != nil {
-			return fmt.Errorf("loading ONNX Runtime from %q: %w", libPath, err)
+			return fmt.Errorf("loading ONNX Runtime from %q: %w", path, err)
 		}
 		return nil
 	}
