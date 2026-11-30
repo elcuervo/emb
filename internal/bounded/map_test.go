@@ -184,8 +184,81 @@ func TestPendingOverflowCompilesInline(t *testing.T) {
 	}
 }
 
+// watchWaiterArrival installs the waiter hook and returns the channel it
+// signals once a GetOrCreate caller parks on an in-flight create.
+func watchWaiterArrival(t *testing.T) <-chan struct{} {
+	t.Helper()
+	arrived := make(chan struct{}, 1)
+	testHookWaiter = func(string, string) {
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+	}
+	t.Cleanup(func() { testHookWaiter = nil })
+	return arrived
+}
+
+func awaitArrival(t *testing.T, arrived <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-arrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter did not park on the in-flight create")
+	}
+}
+
+// TestCreatePanicReleasesWaiters proves a panicking single-flight create does
+// not wedge the key: waiters get an error, the record is removed, and the next
+// request retries the create.
+func TestCreatePanicReleasesWaiters(t *testing.T) {
+	m := New[string](4)
+	arrived := watchWaiterArrival(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	creatorErr := make(chan error, 1)
+	go func() {
+		_, _, err := m.GetOrCreate("b", "k", func() (string, error) {
+			close(started)
+			<-release
+			panic("boom")
+		})
+		creatorErr <- err
+	}()
+	<-started
+
+	waiterErr := make(chan error, 1)
+	go func() {
+		_, _, err := m.GetOrCreate("b", "k", func() (string, error) {
+			t.Error("waiter ran create")
+			return "", nil
+		})
+		waiterErr <- err
+	}()
+	awaitArrival(t, arrived)
+	close(release)
+
+	if err := <-creatorErr; err == nil {
+		t.Fatal("panicking create returned no error")
+	}
+	if err := <-waiterErr; err == nil {
+		t.Fatal("waiter received no error")
+	}
+	m.mu.Lock()
+	pending := len(m.pending)
+	m.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("%d in-flight entries left after a panic", pending)
+	}
+	// The next request retries the create and stores its result.
+	if v, existed, err := m.GetOrCreate("b", "k", func() (string, error) { return "v", nil }); err != nil || existed || v != "v" {
+		t.Fatalf("retry = %q, existed=%v, err=%v; want a fresh create", v, existed, err)
+	}
+}
+
 func TestPendingErrorIsSharedWithWaiters(t *testing.T) {
 	m := New[int](4)
+	arrived := watchWaiterArrival(t)
 	boom := errors.New("boom")
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -207,7 +280,7 @@ func TestPendingErrorIsSharedWithWaiters(t *testing.T) {
 		})
 		errs <- err
 	}()
-	time.Sleep(10 * time.Millisecond)
+	awaitArrival(t, arrived)
 	close(release)
 	<-done
 	if err := <-errs; !errors.Is(err, boom) {
@@ -217,6 +290,7 @@ func TestPendingErrorIsSharedWithWaiters(t *testing.T) {
 
 func TestPendingSuccessIsSharedWithWaiters(t *testing.T) {
 	m := New[string](4)
+	arrived := watchWaiterArrival(t)
 	started := make(chan struct{})
 	release := make(chan struct{})
 	done := make(chan struct{})
@@ -243,7 +317,7 @@ func TestPendingSuccessIsSharedWithWaiters(t *testing.T) {
 		}
 		values <- v
 	}()
-	time.Sleep(10 * time.Millisecond)
+	awaitArrival(t, arrived)
 	close(release)
 	<-done
 	if v := <-values; v != "v" {

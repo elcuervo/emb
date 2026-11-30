@@ -106,6 +106,9 @@ func (b *Budget) AcquireContextWait(ctx context.Context, width int) (func(), tim
 	if b.maxWaiters > 0 && len(b.waiters) >= b.maxWaiters {
 		b.mu.Unlock()
 		atomic.AddInt64(&b.refused, 1)
+		// The waiter was never queued; return it so a refusal cannot drain the
+		// pool.
+		waiterPool.Put(w)
 		return nil, 0, ErrBusy
 	}
 	b.waiters = append(b.waiters, w)

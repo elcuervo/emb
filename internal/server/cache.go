@@ -310,7 +310,11 @@ func (c *Cache) evict() {
 		if max <= 0 || c.curBytes.Load() <= max {
 			return
 		}
-		c.evictGlobalTail()
+		// Accounting can say over budget while no entry remains; stop rather
+		// than spin on an empty cache.
+		if !c.evictGlobalTail() {
+			return
+		}
 	}
 }
 
@@ -465,14 +469,13 @@ func (c *Cache) FlushModel(model string) int {
 		}
 		sh.mu.Unlock()
 	}
-	if n == 0 {
-		return 0
+	if n > 0 {
+		c.curBytes.Add(-removedBytes)
+		stats := c.perModel(model)
+		stats.entries.Add(int64(-n))
+		stats.bytes.Add(-removedBytes)
+		c.generation.Add(1)
 	}
-	c.curBytes.Add(-removedBytes)
-	stats := c.perModel(model)
-	stats.entries.Add(int64(-n))
-	stats.bytes.Add(-removedBytes)
-	c.generation.Add(1)
 	c.flushMu.Lock()
 	c.flushes++
 	c.flushedEntries += uint64(n)

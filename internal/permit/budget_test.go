@@ -408,6 +408,40 @@ func TestBudgetFastPathAllocations(t *testing.T) {
 	}
 }
 
+// TestBudgetRefusalReturnsWaiter keeps a refusal from draining the waiter
+// pool: the refused caller is never queued, so its waiter goes straight back.
+func TestBudgetRefusalReturnsWaiter(t *testing.T) {
+	b := NewBudget(1)
+	b.SetQueueBound(1)
+	release, err := b.AcquireContext(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	parked := make(chan struct{})
+	go func() {
+		defer close(parked)
+		_, _ = b.AcquireContext(ctx, 1)
+	}()
+	waitBudgetQueue(t, b, 1)
+	// Warm the pool with one refusal, then measure: every refusal must reuse
+	// the pooled waiter instead of taking a new one.
+	if _, err := b.AcquireContext(context.Background(), 1); !errors.Is(err, ErrBusy) {
+		t.Fatalf("acquire past the bound = %v, want ErrBusy", err)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if _, err := b.AcquireContext(context.Background(), 1); !errors.Is(err, ErrBusy) {
+			t.Errorf("acquire past the bound = %v, want ErrBusy", err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("refused acquire allocated %.1f objects, want 0", allocs)
+	}
+	cancel()
+	<-parked
+}
+
 func TestAcquireContextHonorsDeadline(t *testing.T) {
 	p := New([]int{1}, 1, 1)
 	held := p.Acquire()

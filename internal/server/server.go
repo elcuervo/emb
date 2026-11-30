@@ -56,7 +56,7 @@ type Server struct {
 	// routes is the contract doc of every mux registration, for coverage tests.
 	routes       []contract.Doc
 	srv          *redcon.Server
-	ln           net.Listener
+	boundAddr    atomic.Value // string; the bound address, published by listen
 	active       sync.WaitGroup
 	panics       atomic.Int64
 	admissionMu  sync.Mutex
@@ -616,8 +616,8 @@ func (s *Server) Start() (<-chan error, error) {
 // Addr returns the address the server is listening on. Before Start it is the
 // configured address; after a :0 bind it is the assigned port.
 func (s *Server) Addr() string {
-	if s.ln != nil {
-		return s.ln.Addr().String()
+	if a, ok := s.boundAddr.Load().(string); ok {
+		return a
 	}
 	return s.addr
 }
@@ -641,7 +641,6 @@ func (s *Server) listen() (net.Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listening on %s: %w", s.addr, err)
 	}
-	s.ln = ln
 	gate := newGateListener(ln)
 	s.gate.Store(gate)
 	if s.tlsConfig != nil {

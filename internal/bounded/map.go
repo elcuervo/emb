@@ -4,7 +4,10 @@
 // per bucket, evict the lexicographically smallest key), so it lives here once.
 package bounded
 
-import "sync"
+import (
+	"fmt"
+	"sync"
+)
 
 // pendingCall is one in-flight create for a bucket/key. Waiters share the
 // result, so a cache miss compiles once without holding the map lock.
@@ -13,6 +16,11 @@ type pendingCall[V any] struct {
 	v    V
 	err  error
 }
+
+// testHookWaiter, when set, runs after a caller finds an in-flight create and
+// before it blocks on it. Tests use it to handshake a waiter's arrival instead
+// of sleeping.
+var testHookWaiter func(bucket, key string)
 
 // Map is a concurrency-safe cache of string-keyed values grouped into
 // independent buckets (a bucket per model, in both call sites). Each bucket
@@ -62,6 +70,9 @@ func (m *Map[V]) GetOrCreate(bucket, key string, create func() (V, error)) (V, b
 	}
 	if p := m.pending[bucket][key]; p != nil {
 		m.mu.Unlock()
+		if testHookWaiter != nil {
+			testHookWaiter(bucket, key)
+		}
 		<-p.done
 		var zero V
 		if p.err != nil {
@@ -94,7 +105,7 @@ func (m *Map[V]) GetOrCreate(bucket, key string, create func() (V, error)) (V, b
 	m.pending[bucket][key] = p
 	m.mu.Unlock()
 
-	v, err := create()
+	v, err := safeCreate(create)
 
 	m.mu.Lock()
 	p.v, p.err = v, err
@@ -113,6 +124,18 @@ func (m *Map[V]) GetOrCreate(bucket, key string, create func() (V, error)) (V, b
 		return zero, false, err
 	}
 	return v, false, nil
+}
+
+// safeCreate runs create, converting a panic into an error: an escaping panic
+// would skip the publication that completes the pending entry and wedge every
+// later caller waiting on the same key.
+func safeCreate[V any](create func() (V, error)) (v V, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("bounded: create panicked: %v", r)
+		}
+	}()
+	return create()
 }
 
 // storeLocked inserts v, evicting the lexicographically smallest key when the

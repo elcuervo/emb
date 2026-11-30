@@ -30,6 +30,7 @@ type infoSnapshot struct {
 	version             string
 	uptime              int
 	process             int
+	panics              int64
 	totalReq            int64
 	totalTok            int64
 	totalErr            int64
@@ -197,6 +198,7 @@ func (s *Server) infoSnapshot() infoSnapshot {
 		version:             s.version,
 		uptime:              int(time.Since(s.started).Seconds()),
 		process:             os.Getpid(),
+		panics:              s.panics.Load(),
 		totalReq:            totalReq,
 		totalTok:            totalTok,
 		totalErr:            s.reg.TotalErrors(),
@@ -274,6 +276,7 @@ func buildInfoSections(which []string, snap infoSnapshot) string {
 		fmt.Fprintf(&b, "emb_version:%s\r\n", snap.version)
 		fmt.Fprintf(&b, "uptime_secs:%d\r\n", snap.uptime)
 		fmt.Fprintf(&b, "process_id:%d\r\n", snap.process)
+		fmt.Fprintf(&b, "panics:%d\r\n", snap.panics)
 		// Redis reports the remaining grace only while a shutdown is pending.
 		if snap.shutdownInMillis >= 0 {
 			fmt.Fprintf(&b, "shutdown_in_milliseconds:%d\r\n", snap.shutdownInMillis)

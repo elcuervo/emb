@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -33,6 +34,9 @@ func TestPanicInHandlerIsContained(t *testing.T) {
 	if got := srv.panics.Load(); got != 1 {
 		t.Fatalf("panics = %d, want 1", got)
 	}
+	if body := bulkOf(t, redisCmd(t, addr, "INFO", "server")); !strings.Contains(body, "panics:1") {
+		t.Fatalf("INFO server missing panics:1 in:\n%s", body)
+	}
 
 	c2 := dial(t, addr)
 	defer c2.Close()
@@ -41,6 +45,65 @@ func TestPanicInHandlerIsContained(t *testing.T) {
 	}
 	if resp := readRESP(t, c2); resp != "+PONG\r\n" {
 		t.Fatalf("server stopped serving after a panic: %q", resp)
+	}
+}
+
+// TestAddrDuringGoroutineStart covers the documented `go srv.Start()` pattern:
+// the address is readable while the listener is being bound, reports the
+// kernel-assigned port, and raises no race (run under -race).
+func TestAddrDuringGoroutineStart(t *testing.T) {
+	srv := New("127.0.0.1:0", nil, "", "", nil)
+	done := make(chan error, 1)
+	t.Cleanup(func() {
+		srv.Close()
+		<-done
+	})
+	go func() {
+		_, err := srv.Start()
+		done <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.Addr() == "127.0.0.1:0" {
+		if time.Now().After(deadline) {
+			t.Fatal("Addr never reported the assigned port")
+		}
+		runtime.Gosched()
+	}
+}
+
+// TestPanicAfterAdmissionReleasesAccounting proves the dispatch defer releases
+// admission and in-flight accounting when an admitted request panics.
+func TestPanicAfterAdmissionReleasesAccounting(t *testing.T) {
+	var fired atomic.Bool
+	testHookBeforeHandler = func(_ redcon.Conn, cmd redcon.Command) {
+		if len(cmd.Args) > 0 && strings.EqualFold(string(cmd.Args[0]), "EMB") && fired.CompareAndSwap(false, true) {
+			panic("boom")
+		}
+	}
+	t.Cleanup(func() { testHookBeforeHandler = nil })
+
+	addr, srv := serveTestWithOptions(t, WithMaxConcurrentRequests(1))
+	c := dial(t, addr)
+	if _, err := c.Write(respCommand("EMB", "test", "hello")); err != nil {
+		t.Fatal(err)
+	}
+	if resp := readRESP(t, c); !strings.HasPrefix(resp, "-ERR internal error") {
+		t.Fatalf("panic reply = %q, want an internal error", resp)
+	}
+	if got := srv.panics.Load(); got != 1 {
+		t.Fatalf("panics = %d, want 1", got)
+	}
+	if got := srv.activeReqs.Load(); got != 0 {
+		t.Fatalf("active requests = %d after a panicking admitted request, want 0", got)
+	}
+
+	// The cap is one, so a leaked admission would now refuse this as busy.
+	c2 := dial(t, addr)
+	if _, err := c2.Write(respCommand("EMB", "test", "hello")); err != nil {
+		t.Fatal(err)
+	}
+	if resp := readRESP(t, c2); strings.HasPrefix(resp, "-") {
+		t.Fatalf("next admitted request = %q, want a successful reply", resp)
 	}
 }
 
