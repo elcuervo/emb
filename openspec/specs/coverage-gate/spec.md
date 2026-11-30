@@ -23,7 +23,7 @@ The project SHALL measure test coverage with cross-package instrumentation so a 
 
 ### Requirement: Coverage floor for production packages
 
-The project SHALL enforce 100% cross-package statement coverage for every production package and for the production total, failing the gate when any production block is unexecuted. The only permitted exclusion is the process entrypoint (`main` function) of each package.
+The project SHALL enforce 100% cross-package statement coverage for every production package and for the production total, failing the gate when any production block is unexecuted. The exclusions SHALL be the documented ones: the `main` entrypoint of each package, the command packages under `cmd/`, and the benchmark harnesses under `bench/`. The production total SHALL be reported using exactly those exclusions.
 
 #### Scenario: Package below floor fails the gate
 
@@ -39,6 +39,12 @@ The project SHALL enforce 100% cross-package statement coverage for every produc
 
 - **WHEN** a production statement block is never executed and it is not a process entrypoint
 - **THEN** the coverage gate SHALL fail, even when the package's percentage rounds to 100%
+
+#### Scenario: Exclusions match the gate
+
+- **WHEN** the production total is reported
+- **THEN** the excluded packages SHALL be exactly those the gate skips
+- **AND** the exclusion list itself SHALL be checked, not assumed
 
 ### Requirement: CI executes the CGo-dependent suites
 

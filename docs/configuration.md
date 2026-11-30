@@ -123,6 +123,31 @@ models:
         - {name: patches, tensor: last_hidden_state, select: tokens}
 ```
 
+## Server options
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `listen` | `:6379` | RESP listen address |
+| `password` | none | RESP `AUTH` password; empty disables authentication |
+| `tls_cert` | none | TLS certificate path; with `tls_key`, serves RESP over TLS |
+| `tls_key` | none | TLS private-key path |
+| `models` | `{}` | Map of model name to [model options](#model-options) |
+| `cache` | empty (disabled) | Cache byte budget: `auto`, a size (`1GB`, `256MB`), or a percentage of host RAM |
+| `cpu_budget` | `auto` | Process-wide intra-op token budget: `auto`, `off`, or a positive integer (see [Thread budget](#thread-budget)) |
+| `cpu_reserve` | tier default (`2`/`1`/`0`) | Tokens withheld from the automatic budget |
+| `calibrate` | `true` | Briefly benchmark each automatic model layout at load |
+| `idle_timeout` | `15m` | Close connections idle this long; `0` disables reaping |
+| `max_connections` | `0` (unlimited) | Refuse new connections beyond the cap |
+| `max_concurrent_requests` | `0` (unlimited) | Answer `EMB`/`EMB.MULTI` with a busy error beyond the cap |
+| `admission_timeout` | `10s` | Longest an inference command may wait for CPU admission; `0` is unbounded |
+| `max_texts` | `4096` | Texts per `EMB` command; overflow reply slots are null; `0` is unlimited |
+| `max_pairs` | `4096` | Pairs per `EMB.MULTI` command; overflow reply slots are null; `0` is unlimited |
+| `max_images` | `4096` | Images per `EMB.IMG`/`EMB.IMGMULTI`; overflow reply slots are null; `0` is unlimited |
+| `max_command_bytes` | `64MB` | Buffered bytes per command; refused before decode; `0` is unlimited |
+| `max_image_bytes` | `32MB` | Per-image byte cap; `0` is unlimited |
+| `max_image_pixels` | `33554432` | Decoded pixels per image, checked from the header before decoding; `0` is unlimited |
+| `telemetry` | disabled unless an endpoint is set | OTLP/HTTP metrics block (see [Telemetry](#telemetry-opentelemetry)) |
+
 ## Model options
 
 | Field | Default | Description |
@@ -166,6 +191,8 @@ A `scripts` entry is either a path or a mapping:
 | `path` | Lua source file (required) |
 | `config` | Table exposed to the script as `emb.script.config` |
 | `warm` | Load-time calls: `{args: [...], texts: [...]}` |
+| `args` | Arguments passed to each load-time call (inside `warm`) |
+| `texts` | Texts passed to each load-time call (inside `warm`) |
 
 ### Quantized weights
 
@@ -428,6 +455,23 @@ undeterminable `size` is a load error naming the field. `crop: center` resizes
 the shortest edge then center-crops (CLIP); `crop: none` resizes directly to
 `size×size` (SigLIP, DINOv3).
 
+| Field | Default | Description |
+|-------|---------|-------------|
+| `input` | auto-detected | ONNX input tensor that receives the pixel tensor |
+| `size` | auto-detected | Target square edge length; an undeterminable value fails the load |
+| `preset` | unset | Family profile (`clip`, `siglip`, `imagenet`, `dinov3`) filling unspecified preprocessing fields |
+| `crop` | `none` | `none` resizes directly to `size×size`; `center` resizes the shortest edge then center-crops |
+| `resample` | `bicubic` | Resize kernel: `nearest`, `bilinear`, `bicubic`, or `lanczos` |
+| `rescale` | auto-detected (1/255) | Multiplier applied to each pixel in [0, 255] after resize |
+| `mean` | auto-detected | Per-channel RGB normalization mean |
+| `std` | auto-detected | Per-channel RGB normalization standard deviation |
+| `outputs` | — (no default output) | Ordered list of the named products the branch serves; a bare request serves all of them |
+| `name` | required per output | Reply key the product is served under |
+| `tensor` | auto-detected per output | Graph output tensor the product is read from |
+| `select` | the model's `pooling`, else the tensor's rank | Row reduction: `none`, `cls`, `mean`, `tokens`, or `map` |
+| `start` | `0` (or the model's register-token layout) | First token row of a `tokens` output |
+| `grid` | the preset's, else `config.json`'s `size/patch_size` | Patch edge of a `tokens` output |
+
 | preset | mean / std | rescale | resample | crop | layout |
 |---|---|---|---|---|---|
 | `clip` | `0.48145466, 0.4578275, 0.40821073` / `0.26862954, 0.26130258, 0.27577711` | 1/255 | bicubic | center | — |
@@ -496,6 +540,13 @@ A dispatch starts the window: requests that arrive while a run is in flight,
 and for the remainder of the window after it, share the next batch. When the
 run loop has been idle longer than the window, the first request is served
 immediately rather than waiting it out.
+| Field | Default | Description |
+|-------|---------|-------------|
+| `timeout` | `1` (ms) | Batching window; `0` disables batching and uses the worker pool |
+| `max_batch` | `32` | Requests per window |
+| `max_batch_tokens` | `16384` | Real tokens per window; `0` counts requests only |
+| `tokenize_workers` | `min(4, cores)` with batching on | Tokenizer goroutines |
+
 `EMB.MULTI` processes pairs with bounded concurrency (≤ the machine's `GOMAXPROCS`),
 so request storms can't spawn unbounded goroutines that starve inference.
 

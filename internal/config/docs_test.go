@@ -1,28 +1,152 @@
 package config
 
 import (
+	"bufio"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 )
 
-// TestConfigurationDocsListEveryKey keeps the reference table honest: every
-// YAML key the parser accepts must appear in the configuration docs, so a new
-// option cannot ship undocumented.
+// referenceTableHeaders are the headers of the reference tables that list
+// configuration keys: model options, script entries, and the per-section
+// "Setting / CLI flag" tables.
+var referenceTableHeaders = map[string]bool{
+	"| Field | Default | Description |":                        true,
+	"| Field | Description |":                                  true,
+	"| Setting / CLI flag | Default | Live update | Meaning |": true,
+}
+
+// TestConfigurationDocsListEveryKey keeps the reference tables honest in both
+// directions: every YAML key the parser accepts has a row, and every row names
+// a key the parser accepts. Prose and the full example do not satisfy the
+// check, so a key documented only in a paragraph is reported as missing.
 func TestConfigurationDocsListEveryKey(t *testing.T) {
 	path := filepath.Join("..", "..", "docs", "configuration.md")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("reading %s: %v", path, err)
 	}
-	docs := string(data)
+	documented := configDocTableKeys(string(data))
+
+	accepted := map[string]bool{}
 	for _, key := range configYAMLKeys(reflect.TypeOf(Config{})) {
-		if !strings.Contains(docs, "`"+key+"`") && !strings.Contains(docs, key+":") {
-			t.Errorf("docs/configuration.md does not document %q", key)
+		accepted[key] = true
+	}
+
+	var missing, stale []string
+	for key := range accepted {
+		if !documented[key] {
+			missing = append(missing, key)
 		}
 	}
+	for key := range documented {
+		if !accepted[key] {
+			stale = append(stale, key)
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(stale)
+	if len(missing) > 0 {
+		t.Errorf("docs/configuration.md reference tables do not document %q", missing)
+	}
+	if len(stale) > 0 {
+		t.Errorf("docs/configuration.md reference tables document keys the parser rejects: %q", stale)
+	}
+}
+
+// configDocTableKeys returns the keys the reference tables list: the first
+// column of a reference table, when it is one backticked token optionally
+// followed by a backticked CLI flag. A dotted key (`telemetry.endpoint`) is
+// compared by its leaf, which is the yaml tag inside the block.
+func configDocTableKeys(docs string) map[string]bool {
+	keys := map[string]bool{}
+	inTable := false
+	scanner := bufio.NewScanner(strings.NewReader(docs))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "|") {
+			inTable = false
+			continue
+		}
+		if referenceTableHeaders[strings.TrimSpace(line)] {
+			inTable = true
+			continue
+		}
+		if !inTable {
+			continue
+		}
+		cell, ok := firstTableCell(line)
+		if !ok {
+			continue
+		}
+		key, ok := tableKey(cell)
+		if !ok {
+			continue
+		}
+		if i := strings.LastIndexByte(key, '.'); i >= 0 {
+			key = key[i+1:]
+		}
+		keys[key] = true
+	}
+	return keys
+}
+
+// firstTableCell returns the trimmed text of a table row's first cell.
+func firstTableCell(line string) (string, bool) {
+	rest, ok := strings.CutPrefix(line, "|")
+	if !ok {
+		return "", false
+	}
+	cell, _, found := strings.Cut(rest, "|")
+	if !found {
+		return "", false
+	}
+	return strings.TrimSpace(cell), true
+}
+
+// tableKey extracts the key a first cell documents: `key` or `key` / `-flag`.
+// A cell naming anything else (a default, a preset value) is not a key row.
+func tableKey(cell string) (string, bool) {
+	token, ok := strings.CutPrefix(cell, "`")
+	if !ok {
+		return "", false
+	}
+	key, rest, ok := strings.Cut(token, "`")
+	if !ok || !isDocKey(key) {
+		return "", false
+	}
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return key, true
+	}
+	rest = strings.TrimPrefix(rest, "/ ")
+	flag, ok := strings.CutPrefix(rest, "`-")
+	if !ok {
+		return "", false
+	}
+	if _, tail, ok := strings.Cut(flag, "`"); ok && !strings.Contains(tail, "`") {
+		return key, true
+	}
+	return "", false
+}
+
+// isDocKey reports whether s looks like a configuration key rather than a
+// documented value: lowercase letters, digits, underscores, and dots.
+func isDocKey(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_', r == '.':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // configYAMLKeys walks the config structs (including nested and repeated ones)

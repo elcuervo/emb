@@ -306,21 +306,10 @@ jobs:
           go test -json ./internal/... ./website/repl/ | tee /tmp/emb-test.json
           elapsed=$((SECONDS - start))
 
-          skips=$(jq -s '[.[] | select(.Action == "skip")] | length' /tmp/emb-test.json)
-          echo "skipped tests: $skips"
-          unexpected=0
-          if [ "$skips" -gt 0 ]; then
-            while IFS=$'\t' read -r pkg test; do
-              [ -z "$pkg" ] && continue
-              if ! grep -qF "$pkg $test" .github/skip-allowlist.txt; then
-                echo "::error::unexpected skip: $pkg $test (install the fixture or add a reasoned entry to .github/skip-allowlist.txt)"
-                unexpected=1
-              fi
-            done < <(jq -r 'select(.Action == "skip") | "\(.Package)\t\(.Test // "")"' /tmp/emb-test.json | sort -u)
-          fi
-          if [ "$unexpected" -ne 0 ]; then
-            exit 1
-          fi
+          # Exact package+test allowlist match, with each covered entry printed
+          # beside its reason (scripts/check-skips.sh, exercised by its own
+          # fixtures).
+          scripts/check-skips.sh /tmp/emb-test.json .github/skip-allowlist.txt
 
           # The gate printed its per-assertion outcomes into the same stream,
           # one machine-readable summary per arm (`emb-smoke: arm=<arm>
