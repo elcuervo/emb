@@ -136,10 +136,17 @@ without one; `EMB_SKIP_VERIFY=1` installs without the check.
 The sandbox bridge and the DNS service are deployed by hand, so a release can
 be live while one of them still runs the previous revision. `just deploy-check`
 probes the bridge's `/api/status` (server version and preset SHA1s) and the DNS
-`/version`, and compares both with this repository. Exit 1 means stale — run
-`just sandbox-deploy` / `just dns-deploy` again; exit 2 means unreachable, which
-may be the network rather than the deployment. `just website-presets-live-check`
-runs the preset half alone.
+`/version`, and compares both with this repository. The expected preset set is
+the sandbox config's own `scripts:` list, so a preset the sandbox does not
+preload is not reported missing.
+
+Exit 1 means **stale** — the endpoint is the service, and a version or preset
+digest differs; run `just sandbox-deploy` / `just dns-deploy` again. Exit 2
+means **not the service** — unreachable, or a reply that is not the status JSON
+or a version string (a proxy error page, a wrong host); that may be the network
+rather than the deployment, and redeploying does not fix it. A status probe
+that reported `busy` is retried once before the run is decided.
+`just website-presets-live-check` runs the preset half alone.
 
 ## Troubleshooting
 

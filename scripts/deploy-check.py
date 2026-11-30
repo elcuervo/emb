@@ -3,19 +3,36 @@
 
 Exit codes: 0 current, 1 stale (a version or preset digest differs), 2
 unreachable or malformed. The distinction matters: a stale deploy is a
-deployment to repeat, an unreachable one may just be the network.
+deployment to repeat, an unreachable or wrong-document one may just be the
+network (or the wrong service answering).
+
+The expected preset set comes from `website/repl/sandbox.yaml`'s `scripts:`
+entries — the same config the bridge loads — so a preset the sandbox
+deliberately does not preload is not reported missing.
 """
 
 import argparse
 import hashlib
 import json
 import pathlib
+import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-PRESETS = ROOT / "website" / "repl" / "presets"
+REPL = ROOT / "website" / "repl"
+SANDBOX_CONFIG = REPL / "sandbox.yaml"
+
+
+
+class Unreachable(Exception):
+    """The endpoint did not answer at all."""
+
+
+class Malformed(Exception):
+    """The endpoint answered, but not with the document it publishes."""
 
 
 def fetch(url: str, timeout: float = 10.0) -> bytes:
@@ -25,10 +42,33 @@ def fetch(url: str, timeout: float = 10.0) -> bytes:
 
 
 def local_presets() -> set[str]:
-    return {
-        hashlib.sha1(path.read_bytes()).hexdigest()
-        for path in PRESETS.glob("*.lua")
-    }
+    return {hashlib.sha1(path.read_bytes()).hexdigest() for path in configured_presets()}
+
+
+def _bridge_status(url: str) -> dict:
+    try:
+        payload = fetch(url)
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        raise Unreachable(f"{url}: {err}") from err
+    try:
+        status = json.loads(payload)
+    except ValueError as err:
+        raise Malformed(f"{url} did not return JSON") from err
+    if not isinstance(status, dict) or not isinstance(status.get("presets"), list):
+        raise Malformed(f"{url} did not return a status document")
+    return status
+
+
+def bridge_status(url: str, need_version: bool) -> dict:
+    status = _bridge_status(url)
+    if need_version and not status.get("version"):
+        time.sleep(STATUS_RETRY_DELAY)
+        status = _bridge_status(url)
+    return status
+
+
+def digests(status: dict) -> set[str]:
+    return {entry.get("sha") for entry in status["presets"] if isinstance(entry, dict)}
 
 
 def main() -> int:
@@ -40,49 +80,52 @@ def main() -> int:
     args = parser.parse_args()
 
     version = (ROOT / "VERSION").read_text().strip()
-    bridge_status = f"{args.bridge.rstrip('/')}/api/status"
+    bridge_status_url = f"{args.bridge.rstrip('/')}/api/status"
     try:
-        status = json.loads(fetch(bridge_status))
-    except (urllib.error.URLError, TimeoutError, OSError) as err:
-        print(f"unreachable: {bridge_status}: {err}")
+        status = bridge_status(bridge_status_url, need_version=not args.presets_only)
+    except Unreachable as err:
+        print(f"unreachable: {err}")
         return 2
-    except ValueError:
-        print(f"stale: {bridge_status} did not return JSON")
-        return 1
+    except Malformed as err:
+        print(f"malformed: {err}")
+        return 2
 
     local = local_presets()
-    live = {entry.get("sha") for entry in status.get("presets", [])}
+    live = digests(status)
     if missing := local - live:
-        print(f"stale: bridge is missing {len(missing)} preset(s) from this repository")
+        print(f"stale: bridge is missing {len(missing)} preset(s) from the sandbox config")
         return 1
     if extra := live - local:
-        print(f"stale: bridge serves {len(extra)} preset(s) absent from this repository")
+        print(f"stale: bridge serves {len(extra)} preset(s) absent from the sandbox config")
         return 1
 
     if args.presets_only:
-        print(f"ok: bridge serves the {len(local)} repository presets")
+        print(f"ok: bridge serves the {len(local)} configured presets")
         return 0
 
-    if live_version := status.get("version"):
-        if live_version != version:
-            print(f"stale: bridge reports {live_version}, repository is {version}")
-            return 1
-    else:
-        print(f"stale: bridge did not report a version ({status.get('version_error', 'unknown')})")
+    live_version = status.get("version")
+    if not live_version:
+        print(f"malformed: {bridge_status_url} reported no version ({status.get('version_error', 'unknown')})")
+        return 2
+    if live_version != version:
+        print(f"stale: bridge reports {live_version}, repository is {version}")
         return 1
 
     if not args.skip_dns:
         dns_url = f"{args.dns.rstrip('/')}/version"
         try:
-            dns_version = fetch(dns_url).decode().strip()
+            dns_version = fetch(dns_url).decode("utf-8", "replace").strip()
         except (urllib.error.URLError, TimeoutError, OSError) as err:
             print(f"unreachable: {dns_url}: {err}")
+            return 2
+        if not DNS_VERSION.match(dns_version):
+            print(f"malformed: {dns_url} did not return a version")
             return 2
         if dns_version != version:
             print(f"stale: DNS reports {dns_version}, repository is {version}")
             return 1
 
-    print(f"ok: bridge and DNS serve {version} with the {len(local)} repository presets")
+    print(f"ok: bridge and DNS serve {version} with the {len(local)} configured presets")
     return 0
 
 

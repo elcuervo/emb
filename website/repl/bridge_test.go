@@ -1469,6 +1469,102 @@ func TestStatusReportsMissingVersionLine(t *testing.T) {
 	}
 }
 
+// TestStatusProbeAnswersBusyWhileTheConnectionIsHeld pins the probe's bound:
+// it takes the serialized connection only when free, so a status request
+// arrives while an exec command is running it answers busy instead of waiting
+// out that command's deadline.
+func TestStatusProbeAnswersBusyWhileTheConnectionIsHeld(t *testing.T) {
+	fake := startFakeEmb(t)
+	b := newTestBridge(t, fake.addr(), presets{}, testLimits())
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	b.mu.Lock()
+	start := time.Now()
+	resp, err := http.Get(srv.URL + "/api/status")
+	held := time.Since(start)
+	b.mu.Unlock()
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Version      string `json:"version"`
+		VersionError string `json:"version_error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !strings.Contains(body.VersionError, "busy") {
+		t.Fatalf("version_error = %q, want a busy answer", body.VersionError)
+	}
+	if body.Version != "" {
+		t.Fatalf("version = %q while the connection was held", body.Version)
+	}
+	if held > time.Second {
+		t.Fatalf("status probe waited %v behind the held connection", held)
+	}
+}
+
+// TestStatusProbeSharesTheClientAllowance pins that the read-only probe pays
+// the same per-client bucket as an admitted command: a burst is refused for the
+// cooling period, while another client is still served on both surfaces.
+func TestStatusProbeSharesTheClientAllowance(t *testing.T) {
+	l := testLimits()
+	l.PerClientRate = 0.001
+	l.PerClientBurst = 2
+	b := newTestBridge(t, startFakeEmb(t).addr(), presets{}, l)
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	status := func(ip string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/api/status", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Fly-Client-IP", ip)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	exec := func(ip string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/exec", strings.NewReader(`{"args":["PING"],"proto":2}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Fly-Client-IP", ip)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("exec: %v", err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	for i := range 2 {
+		if got := status("198.51.100.1"); got != http.StatusOK {
+			t.Fatalf("status %d = %d, want 200", i+1, got)
+		}
+	}
+	if got := status("198.51.100.1"); got != http.StatusTooManyRequests {
+		t.Fatalf("burst status = %d, want 429", got)
+	}
+	if got := exec("198.51.100.1"); got != http.StatusTooManyRequests {
+		t.Fatalf("exec from the refused client = %d, want the same cooling period", got)
+	}
+	if got := status("203.0.113.9"); got != http.StatusOK {
+		t.Fatalf("another client's status = %d, want 200", got)
+	}
+	if got := exec("203.0.113.9"); got != http.StatusOK {
+		t.Fatalf("another client's exec = %d, want 200", got)
+	}
+}
+
 func TestStatusHonorsCORS(t *testing.T) {
 	b := newTestBridge(t, "127.0.0.1:1", presets{}, testLimits())
 	srv := httptest.NewServer(b.Handler())

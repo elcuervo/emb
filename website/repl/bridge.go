@@ -237,8 +237,18 @@ func (b *Bridge) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if !b.allowCORS(w, r) {
 		return
 	}
+	// The probe pays the same per-client and global bounds as an admitted
+	// command, so polling it is not a free side channel into the sandbox.
+	if err := b.lim.rate(b.clientKey(r), b.now()); err != nil {
+		writeJSON(w, statusFor(codeCapacity), capacityEnvelope(err))
+		return
+	}
+	if err := b.lim.charge(1, b.now()); err != nil {
+		writeJSON(w, statusFor(codeCapacity), capacityEnvelope(err))
+		return
+	}
 	payload := map[string]any{"presets": b.presetList()}
-	if version, err := b.serverVersion(); err != nil {
+	if version, err := b.statusVersion(); err != nil {
 		payload["version_error"] = err.Error()
 	} else {
 		payload["version"] = version
@@ -262,9 +272,19 @@ func (b *Bridge) presetList() []presetInfo {
 	return list
 }
 
-// serverVersion reads the deployed server's emb_version from its INFO reply.
-func (b *Bridge) serverVersion() (string, error) {
-	rep, _, err := b.roundTrip([]string{"INFO"}, 2)
+// statusProbeTimeout bounds the deployment probe: it answers (busy or a
+// version) without waiting out an admitted command's own deadline.
+const statusProbeTimeout = 2 * time.Second
+
+// statusVersion reads the deployed server's emb_version from its INFO reply
+// without queueing behind a running command: when the serialized connection is
+// in use the probe answers busy instead of holding for the command's deadline.
+func (b *Bridge) statusVersion() (string, error) {
+	if !b.mu.TryLock() {
+		return "", fmt.Errorf("busy: another command holds the upstream connection")
+	}
+	defer b.mu.Unlock()
+	rep, _, err := b.send([]string{"INFO"}, 2, statusProbeTimeout)
 	if err != nil {
 		return "", err
 	}
@@ -423,13 +443,13 @@ func (b *Bridge) roundTrip(args []string, proto int) (resp.Reply, time.Duration,
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	rep, elapsed, err := b.send(args, proto)
+	rep, elapsed, err := b.send(args, proto, b.limits.Timeout)
 	if err == nil {
 		return rep, elapsed, nil
 	}
 	var be *bridgeError
 	if errors.As(err, &be) && be.code == codeUnavailable {
-		if rep, elapsed, retryErr := b.send(args, proto); retryErr == nil {
+		if rep, elapsed, retryErr := b.send(args, proto, b.limits.Timeout); retryErr == nil {
 			return rep, elapsed, nil
 		}
 	}
@@ -440,20 +460,20 @@ func (b *Bridge) roundTrip(args []string, proto int) (resp.Reply, time.Duration,
 // time it returns brackets the command itself — the write through the reply
 // read, after negotiation — so the value is the server's answer time, not the
 // connection's setup or the client's round trip.
-func (b *Bridge) send(args []string, proto int) (resp.Reply, time.Duration, error) {
+func (b *Bridge) send(args []string, proto int, timeout time.Duration) (resp.Reply, time.Duration, error) {
 	if _, err := b.client.EnsureConn(); err != nil {
 		if b.everOK.Load() {
 			return resp.Reply{}, 0, &bridgeError{codeUnavailable, "the sandbox server is unavailable; the machine is being replaced"}
 		}
 		return resp.Reply{}, 0, &bridgeError{codeStarting, "the sandbox is starting; retry in a moment"}
 	}
-	b.client.SetTimeout(b.limits.Timeout)
-	_ = b.client.SetDeadline(b.now().Add(b.limits.Timeout))
+	b.client.SetTimeout(timeout)
+	_ = b.client.SetDeadline(b.now().Add(timeout))
 	if err := b.client.Hello(proto); err != nil {
 		_ = b.client.Close()
 		return resp.Reply{}, 0, &bridgeError{codeUnavailable, "could not negotiate the protocol version: " + err.Error()}
 	}
-	_ = b.client.SetDeadline(b.now().Add(b.limits.Timeout))
+	_ = b.client.SetDeadline(b.now().Add(timeout))
 	started := b.now()
 	if err := b.client.WriteArgv(args...); err != nil {
 		_ = b.client.Close()
