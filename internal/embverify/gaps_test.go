@@ -125,18 +125,20 @@ func resettingServer(t *testing.T, allow <-chan struct{}, closed chan<- struct{}
 }
 
 func TestEmbedderSurfacesWriteFailures(t *testing.T) {
-	// A write larger than the socket buffer blocks on a peer that never reads,
-	// and the per-request deadline turns that block into an error.
-	addr := silentServer(t)
-	e, c := connectedEmbedder(t, addr)
-	c.SetTimeout(50 * time.Millisecond)
-	if _, err := e.RawEmbed("m", strings.Repeat("x", 4<<20)); err == nil {
-		t.Fatal("a blocked write past its deadline did not fail")
+	// An already-expired deadline fails the bulk write inside WriteArgv on
+	// every platform, rather than depending on the socket buffer being too
+	// small to swallow it (that size differs by OS, and Linux buffered the
+	// whole payload, leaving only Flush to fail).
+	bulk := strings.Repeat("x", 4<<20)
+	e, c := connectedEmbedder(t, silentServer(t))
+	c.SetTimeout(time.Nanosecond)
+	if _, err := e.RawEmbed("m", bulk); err == nil {
+		t.Fatal("a bulk write past its deadline did not fail")
 	}
 
 	e, c = connectedEmbedder(t, silentServer(t))
-	c.SetTimeout(50 * time.Millisecond)
-	if _, err := e.RawMultiEmbed([]Pair{{Model: "m", Text: strings.Repeat("x", 4<<20)}}); err == nil {
+	c.SetTimeout(time.Nanosecond)
+	if _, err := e.RawMultiEmbed([]Pair{{Model: "m", Text: bulk}}); err == nil {
 		t.Fatal("a blocked multi write past its deadline did not fail")
 	}
 }

@@ -523,6 +523,23 @@ func TestAutoTuneWorkersWithoutAMemoryReading(t *testing.T) {
 	}
 }
 
+func TestAutoTuneWorkersHonorsTheCap(t *testing.T) {
+	origMem := systemMemory
+	t.Cleanup(func() { systemMemory = origMem })
+	systemMemory = func() uint64 { return 0 }
+
+	prevRoot := cgroupRoot
+	cgroupRoot = t.TempDir()
+	t.Cleanup(func() { cgroupRoot = prevRoot })
+	if err := os.WriteFile(filepath.Join(cgroupRoot, "cpu.max"), []byte("800000 100000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := autoTuneWorkers(filepath.Join(t.TempDir(), "absent.onnx"), 3); got != 3 {
+		t.Fatalf("autoTuneWorkers(..., 3) = %d, want the 3-worker cap below the 8-core allowance", got)
+	}
+}
+
 func TestSharedTokenizerReportsConstructionFailure(t *testing.T) {
 	covSwapSeams(t)
 	want := errors.New("tokenizer unavailable")

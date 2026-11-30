@@ -717,6 +717,23 @@ func TestResolveImageOutputsPairing(t *testing.T) {
 	}
 }
 
+// TestLogImagePlanNamesTokenOutputs proves a tokens output logs its start and
+// grid, not just the pooled form, so a DINOv3-style family default is visible
+// at load.
+func TestLogImagePlanNamesTokenOutputs(t *testing.T) {
+	logged := covCaptureLog(t)
+	logImagePlan("m", imageproc.Plan{Input: "pixel_values", Size: 2, Mean: [3]float64{0.5, 0.5, 0.5}, Std: [3]float64{0.5, 0.5, 0.5}}, []ImageOutput{
+		{Name: "patches", Tensor: "last_hidden_state", Select: "tokens", Start: 1, Grid: 2, Rows: 4, Dim: 8},
+		{Name: "embedding", Tensor: "pooler_output", Select: "cls", Rows: 1, Dim: 8},
+	}, imagePlanSources{})
+	got := logged.String()
+	for _, want := range []string{"select=tokens", "start=1", "grid=2x2", "select=cls"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("log = %q, want %q", got, want)
+		}
+	}
+}
+
 // TestImageResourcesTokenGridValidation covers the run-time row check: a token
 // tensor whose row count disagrees with the configured start and grid is refused
 // naming both counts, and no partial grid is returned.
