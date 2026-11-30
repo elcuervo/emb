@@ -641,6 +641,7 @@ func (s *Server) listen() (net.Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listening on %s: %w", s.addr, err)
 	}
+	s.boundAddr.Store(ln.Addr().String())
 	gate := newGateListener(ln)
 	s.gate.Store(gate)
 	if s.tlsConfig != nil {
