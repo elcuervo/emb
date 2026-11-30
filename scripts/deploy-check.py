@@ -25,6 +25,13 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 REPL = ROOT / "website" / "repl"
 SANDBOX_CONFIG = REPL / "sandbox.yaml"
 
+# A `scripts:` item is either a bare path or a `path:` mapping.
+SCRIPT_ITEM = re.compile(r"^\s*-\s+(?:path:\s*)?([\w./-]+\.lua)\s*$", re.MULTILINE)
+# The DNS service answers a bare version; anything else is the wrong document.
+DNS_VERSION = re.compile(r"^v?\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$")
+# A probe that shared the upstream connection with a command answers busy, so
+# one retry keeps the verification from being decided by a visitor.
+STATUS_RETRY_DELAY = 0.5
 
 
 class Unreachable(Exception):
@@ -39,6 +46,23 @@ def fetch(url: str, timeout: float = 10.0) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": "emb-deploy-check"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read()
+
+
+def configured_presets() -> list[pathlib.Path]:
+    """The preset files the sandbox config preloads, in config order."""
+    label = SANDBOX_CONFIG.relative_to(ROOT) if SANDBOX_CONFIG.is_relative_to(ROOT) else SANDBOX_CONFIG
+    listed = SCRIPT_ITEM.findall(SANDBOX_CONFIG.read_text(encoding="utf-8"))
+    if not listed:
+        raise SystemExit(f"{label} lists no scripts:")
+    paths = []
+    for rel in listed:
+        path = REPL / rel
+        if not rel.startswith("presets/") or not path.is_file():
+            raise SystemExit(
+                f"{label} lists {rel}, which is not a preset file under website/repl/presets/"
+            )
+        paths.append(path)
+    return paths
 
 
 def local_presets() -> set[str]:
