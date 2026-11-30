@@ -420,9 +420,24 @@ jobs:
         id: meta
         with:
           images: ${{ env.DOCKER_USER }}/emb
+          # match sets version.latest for any tag ref, so disable the flavor's
+          # auto-latest and add `latest` only for a stable tag.
+          flavor: |
+            latest=false
           tags: |
-            type=semver,pattern={{version}}
+            type=match,pattern=v(.*),group=1
             type=raw,value=latest,enable=${{ env.PRERELEASE != 'true' }}
+
+      - name: Require a derived tag
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          TAG_NAME: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          if [ -z "$TAGS" ]; then
+            echo "::error::no image tag derived from ${TAG_NAME}"
+            exit 1
+          fi
+          printf 'image tags:\n%s\n' "$TAGS"
 
       - uses: docker/build-push-action@v6
         with:
@@ -501,7 +516,7 @@ jobs:
         run: pkill -f "emb-test/emb" 2>/dev/null || true
 
   release-emb:
-    needs: [docker]
+    needs: [docker, verify-artifacts]
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
@@ -531,14 +546,15 @@ jobs:
         run: |
           VERSION=$(cat "${{ github.workspace }}/VERSION")
           cd "${{ github.workspace }}/gems/emb"
-          if gem list -r emb --exact --all | grep -qw "$VERSION"; then
+          published=$(gem list -r emb --exact --all | sed -n 's/^emb (\(.*\))$/\1/p' | tr ',' '\n' | tr -d ' ')
+          if printf '%s\n' "$published" | grep -qxF "$VERSION"; then
             echo "emb $VERSION already published; skipping"
           else
             gem push emb-*.gem
           fi
 
   release-emb-server:
-    needs: [docker]
+    needs: [docker, verify-artifacts]
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
@@ -631,7 +647,8 @@ jobs:
         run: |
           VERSION=$(cat "${{ github.workspace }}/VERSION")
           cd "${{ github.workspace }}/gems/emb-server"
-          if gem list -r emb-server --exact --all | grep -qw "$VERSION"; then
+          published=$(gem list -r emb-server --exact --all | sed -n 's/^emb-server (\(.*\))$/\1/p' | tr ',' '\n' | tr -d ' ')
+          if printf '%s\n' "$published" | grep -qxF "$VERSION"; then
             echo "emb-server $VERSION already published; skipping"
           else
             gem push emb-server-*.gem

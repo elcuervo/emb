@@ -119,11 +119,14 @@ minilm fixture and requires `INFO` to report `emb_version:<tag>`.
 Verify a downloaded artifact by hand:
 
 ```bash
-gh release download v0.5.0 --pattern 'emb_*_linux_amd64.tar.gz' --pattern SHA256SUMS
+gh release download v0.5.0.pre1 --pattern 'emb_*_linux_amd64.tar.gz' --pattern SHA256SUMS
 sha256sum -c SHA256SUMS
-tar xzf emb_0.5.0_linux_amd64.tar.gz -C /tmp/emb-check
-/tmp/emb-check/emb -version            # prints 0.5.0
+tar xzf emb_0.5.0.pre1_linux_amd64.tar.gz -C /tmp/emb-check
+/tmp/emb-check/emb -version            # prints 0.5.0.pre1
 ```
+
+Replace `0.5.0.pre1` with the tag being verified; the asset name is the tag
+without its leading `v`.
 
 `install.sh` verifies the manifest before extraction and refuses a release
 without one; `EMB_SKIP_VERIFY=1` installs without the check.

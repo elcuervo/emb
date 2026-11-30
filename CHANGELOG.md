@@ -1,9 +1,9 @@
 # Changelog
 
 All notable changes to `emb` are documented here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
-semantic versioning. The client gem's changelog is
-[gems/emb/CHANGELOG.md](gems/emb/CHANGELOG.md).
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Releases are tagged
+`vMAJOR.MINOR.PATCH`, with a `.preN` suffix for a prerelease. The client gem's
+changelog is [gems/emb/CHANGELOG.md](gems/emb/CHANGELOG.md).
 
 ## [0.5.0.pre1] - 2026-11-30
 
@@ -30,7 +30,10 @@ semantic versioning. The client gem's changelog is
   build fails a pull request instead of a release.
 - The reference documentation lists every accepted configuration key, and a
   check fails when a key is added without a documented entry.
+- A prerelease tag publishes its version image without moving `latest`, and
+  gem publication compares exact versions, so a prerelease no longer masks the
+  stable release.
 
-## [0.4.3.pre4]
+## [0.4.3.pre6]
 
 See the archived change history and `git log` for earlier releases.
