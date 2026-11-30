@@ -841,6 +841,38 @@ func TestWorkCeilingIsDistinctFromRate(t *testing.T) {
 	}
 }
 
+// TestStatusProbePaysTheWorkCeiling proves the read-only deployment probe is
+// charged like a command: once the window is spent, polling it is refused
+// instead of being a free side channel into the sandbox.
+func TestStatusProbePaysTheWorkCeiling(t *testing.T) {
+	l := testLimits()
+	l.WorkCeiling = 1
+	b := newTestBridge(t, "127.0.0.1:1", presets{}, l)
+	now := time.Now()
+	b.now = func() time.Time { return now }
+	if err := b.lim.charge(1, now); err != nil {
+		t.Fatalf("pre-charge refused: %v", err)
+	}
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", resp.StatusCode)
+	}
+	var env Envelope
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if env.Code != codeCapacity {
+		t.Fatalf("code = %q, want %q", env.Code, codeCapacity)
+	}
+}
+
 func TestConcurrencyBoundRefusesIndependently(t *testing.T) {
 	l := testLimits()
 	l.MaxConcurrent = 1

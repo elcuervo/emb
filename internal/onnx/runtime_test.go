@@ -347,6 +347,26 @@ func TestInitEnvironment(t *testing.T) {
 	}
 }
 
+// TestInitEnvironmentRejectsUnusableLibDir pins the -ort-lib failure: a
+// directory holding no runtime must fail before any path is set or loaded.
+func TestInitEnvironmentRejectsUnusableLibDir(t *testing.T) {
+	const dir = "/opt/ort/lib"
+	orig := statPath
+	t.Cleanup(func() { statPath = orig })
+	statPath = func(p string) (os.FileInfo, error) {
+		if p == dir {
+			return fakeFileInfo{dir: true}, nil
+		}
+		return nil, errors.New("not found")
+	}
+	err := initEnvironment(dir, "linux", "",
+		func(string) { t.Error("setPath called for an unusable directory") },
+		func() error { t.Error("init called for an unusable directory"); return nil })
+	if err == nil {
+		t.Fatal("initEnvironment accepted a directory with no runtime")
+	}
+}
+
 func TestNewRuntimeSessionFromBytesErrors(t *testing.T) {
 	boom := errors.New("boom")
 	ensureORT(t)

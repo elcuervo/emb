@@ -186,9 +186,6 @@ func boundedFormat(ls *lua.LState, b *memoryBudget) int {
 func formatCost(format string, args []any) int64 {
 	var total int64
 	add := func(n int64) {
-		if n <= 0 {
-			return
-		}
 		if total > (1<<62)-n {
 			total = 1 << 62
 			return

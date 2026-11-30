@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	lua "github.com/yuin/gopher-lua"
 )
 
 func TestMemoryBudgetRejectsLargeString(t *testing.T) {
@@ -114,6 +116,7 @@ func TestTableConcatMatchesStockSemantics(t *testing.T) {
 		{`return table.concat({"a","b","c"}, "-", 2, 3)`, "b-c"},
 		{`return table.concat({"a","b","c"}, "-", 2)`, "b-c"},
 		{`return table.concat({"a","b"}, "-", 2, 1)`, ""},
+		{`return table.concat({"a","b"}, "-", 5)`, ""},
 		{`return table.concat({"a","b"})`, "ab"},
 	} {
 		v, err := Eval(tc.src, nil, nil, EvalOptions{})
@@ -123,5 +126,48 @@ func TestTableConcatMatchesStockSemantics(t *testing.T) {
 	}
 	if _, err := Eval(`return table.concat({{}})`, nil, nil, EvalOptions{}); err == nil || !strings.Contains(err.Error(), "invalid value (table)") {
 		t.Fatalf("table element = %v, want the stock invalid-value error", err)
+	}
+}
+
+// TestFormatOpBudget pins the op bound: when the budget is already spent, the
+// call is refused before Sprintf runs.
+func TestFormatOpBudget(t *testing.T) {
+	_, err := Eval(`return string.format("%s", string.format("%s", "x"))`, nil, nil, EvalOptions{MaxOps: 1})
+	if !errors.Is(err, ErrMemoryBudget) {
+		t.Fatalf("format past the op budget = %v, want ErrMemoryBudget", err)
+	}
+}
+
+// TestFormatCostCoversDirectives pins the cost of the directives Sprintf can be
+// asked for, including the star width/precision arguments and a width too large
+// to parse, which pins the total at the ceiling instead of wrapping.
+func TestFormatCostCoversDirectives(t *testing.T) {
+	cases := []struct {
+		name   string
+		format string
+		args   []any
+		want   int64
+	}{
+		{"verb", "%d", nil, 24},
+		{"flags", "%+05d", []any{lua.LNumber(1)}, 24},
+		{"precision", "%.3f", []any{lua.LNumber(1)}, 323},
+		{"star precision", "%.*f", []any{lua.LNumber(3), lua.LNumber(1)}, 323},
+		{"length modifier", "%ld", []any{lua.LNumber(1)}, 24},
+		{"star width past the arguments", "%*d", nil, 24},
+		{"star width not a number", "%*d", []any{"x"}, 24},
+		{"star width negative", "%*d", []any{lua.LNumber(-4)}, 24},
+		{"overflowing width pins the ceiling", "%99999999999999999999d%d", nil, 1 << 62},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatCost(tc.format, tc.args); got != tc.want {
+				t.Fatalf("formatCost(%q) = %d, want %d", tc.format, got, tc.want)
+			}
+		})
+	}
+	for _, s := range []string{"x", "-1", "99999999999999999999"} {
+		if got := parseDigits(s); got != 1<<62 {
+			t.Fatalf("parseDigits(%q) = %d, want the oversize sentinel", s, got)
+		}
 	}
 }
