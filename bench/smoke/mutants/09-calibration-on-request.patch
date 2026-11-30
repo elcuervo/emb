@@ -1,20 +1,24 @@
 # assertion: calibration-off-request-path
 # Planted regression for `bench/smoke/verify-gate.sh`; apply with `git apply`.
+diff --git a/internal/registry/registry.go b/internal/registry/registry.go
 --- a/internal/registry/registry.go
 +++ b/internal/registry/registry.go
-@@ -1340,13 +1340,8 @@
- 	// requests spawns one background load instead of one goroutine (each holding
- 	// the read lock) per request. The read lock is held for the load's duration
- 	// so a concurrent Close waits for it instead of closing resources under it.
+@@ -1394,16 +1394,8 @@ func (r *Registry) ResolveReady(name string) (*ModelEntry, error) {
+ 	// load returns without opening a session. Holding the lock for the load's
+ 	// duration (the goroutine's own RLock) is what makes Close wait for it
+ 	// instead of closing resources under it.
 -	entry.loadKick.Do(func() {
--		go func() {
+-		spawnBackgroundLoad(func() {
 -			r.mu.RLock()
 -			defer r.mu.RUnlock()
+-			if r.models[name] != entry {
+-				return
+-			}
 -			entry.once.Do(entry.startLoad)
--		}()
+-		})
 -	})
 +	// (mutant) the request waits for the load, calibration included.
 +	entry.once.Do(entry.startLoad)
+ 	r.mu.RUnlock()
  
  	if entry.layoutDecided() {
- 		return entry, nil
