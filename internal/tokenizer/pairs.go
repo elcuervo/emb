@@ -23,15 +23,19 @@ func (t *RefTokenizer) EncodeOffsets(text string, maxLength int) ([]int64, []int
 // without), so offsets are relative to each part and slice it directly. The
 // combined sequence is capped at maxLength by truncating the second part
 // first, then the first; sep is the 1-based position of the inter-part [SEP].
+// pairTrimByMask is a seam so tests can force an encoding whose mask, ids and
+// offsets disagree (the C bindings always emit them in lockstep).
+var pairTrimByMask = trimByMask
+
 func (t *RefTokenizer) EncodePairOffsets(first, second string, maxLength int) ([]int64, []int64, [][2]int, int, error) {
 	encA := t.tk.EncodeWithOptions(first, true, tokenizers.WithReturnOffsets(), tokenizers.WithReturnAttentionMask())
 	encB := t.tk.EncodeWithOptions(second, false, tokenizers.WithReturnOffsets(), tokenizers.WithReturnAttentionMask())
 
-	idsA, offA, err := trimByMask(&encA)
+	idsA, offA, err := pairTrimByMask(&encA)
 	if err != nil {
 		return nil, nil, nil, 0, err
 	}
-	idsB, offB, err := trimByMask(&encB)
+	idsB, offB, err := pairTrimByMask(&encB)
 	if err != nil {
 		return nil, nil, nil, 0, err
 	}

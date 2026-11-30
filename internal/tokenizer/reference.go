@@ -16,6 +16,20 @@ type RefTokenizer struct {
 	padOutput bool
 }
 
+// Discovery/encoding seams: the CGo surface has no token_to_id binding and
+// always emits ids and offsets in lockstep, so tests drive the single-token
+// probe and force a mismatched encoding directly.
+var (
+	addedTokensFor = addedTokensByContent
+	encodeProbe    = func(tk *tokenizers.Tokenizer, s string) []uint32 {
+		ids, _ := tk.Encode(s, false)
+		return ids
+	}
+	encodePretokenizedRaw = func(tk *tokenizers.Tokenizer, text string) tokenizers.Encoding {
+		return tk.EncodeWithOptions(text, false, tokenizers.WithReturnOffsets(), tokenizers.WithReturnAttentionMask())
+	}
+)
+
 func NewTokenizer(path string, padOutput bool) (*RefTokenizer, error) {
 	tk, err := tokenizers.FromFile(path)
 	if err != nil {
@@ -108,7 +122,7 @@ func (t *RefTokenizer) EncodePlain(text string, maxLength int) ([]int64, error) 
 func (t *RefTokenizer) SpecialTokenIDs() (SpecialTokenIDs, error) {
 	var out SpecialTokenIDs
 	dir := filepath.Dir(t.path)
-	byContent := addedTokensByContent(t.path)
+	byContent := addedTokensFor(t.path)
 	resolve := func(kind string, candidates []string) (int64, string, error) {
 		names := specialNames(dir, kind)
 		if len(names) > 0 {
@@ -120,7 +134,7 @@ func (t *RefTokenizer) SpecialTokenIDs() (SpecialTokenIDs, error) {
 			}
 		}
 		for _, name := range candidates {
-			ids, _ := t.tk.Encode(name, false)
+			ids := encodeProbe(t.tk, name)
 			if len(ids) == 1 {
 				return int64(ids[0]), name, nil
 			}
@@ -219,7 +233,7 @@ func specialNames(dir, kind string) []string {
 // scripted input construction expects.
 func (t *RefTokenizer) EncodePretokenized(words []string, maxLength int) ([]int64, []int64, error) {
 	joined, wStart, wEnd := joinWords(words)
-	enc := t.tk.EncodeWithOptions(joined, false, tokenizers.WithReturnOffsets(), tokenizers.WithReturnAttentionMask())
+	enc := encodePretokenizedRaw(t.tk, joined)
 	if len(enc.IDs) != len(enc.Offsets) {
 		return nil, nil, fmt.Errorf("tokenizer returned %d ids and %d offsets", len(enc.IDs), len(enc.Offsets))
 	}

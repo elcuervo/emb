@@ -2,11 +2,13 @@ package registry
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -79,7 +81,6 @@ type ModelEntry struct {
 	loadKick    sync.Once
 	cfg         config.ModelConfig
 	poolReady   atomic.Bool
-	loaded      atomic.Bool
 	loadErr     error
 	loadStarted atomic.Bool
 	loadDone    atomic.Bool
@@ -249,13 +250,14 @@ type ScriptResources struct {
 }
 
 // RunNamed runs an inference on the first session that is free. Waiting calls
-// are served in arrival order by the pool.
-func (r *ScriptResources) RunNamed(inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, error) {
+// are served in arrival order by the pool. ctx bounds the wait at the CPU gate;
+// a run admitted before the deadline completes.
+func (r *ScriptResources) RunNamed(ctx context.Context, inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, error) {
 	waitStart := time.Now()
 	sess := r.pool.Acquire()
 	r.dispatchWaitUs.Add(time.Since(waitStart).Microseconds())
 	runStart := time.Now()
-	out, waited, err := runNamedAdmitted(sess, inputs)
+	out, waited, err := runNamedAdmitted(ctx, sess, inputs)
 	// The wait at the CPU gate is not run time, and a run admission never
 	// admitted is not a run. The wait stays visible in the gate's own pressure.
 	if !permit.IsAdmissionError(err) {
@@ -459,9 +461,6 @@ func (e *ModelEntry) configuredScriptSessions() int {
 			n = effectiveEmbeddingSessions(&e.cfg)
 		}
 	}
-	if n < 1 {
-		n = 1
-	}
 	return n
 }
 
@@ -485,11 +484,7 @@ func (e *ModelEntry) threadUses() []threadUse {
 		uses = append(uses, threadUse{"script", n, st})
 	}
 	if e.cfg.Image != nil {
-		n := autoTuneWorkers(e.cfg.ONNX, 0)
-		if n < 1 {
-			n = 1
-		}
-		uses = append(uses, threadUse{"image", n, th})
+		uses = append(uses, threadUse{"image", autoTuneWorkers(e.cfg.ONNX, 0), th})
 	}
 	return uses
 }
@@ -607,12 +602,16 @@ func effectiveEmbeddingSessions(cfg *config.ModelConfig) int {
 	if cfg.Workers > 0 {
 		return cfg.Workers
 	}
-	n := autoTuneWorkers(cfg.ONNX, 0)
-	if n < 1 {
-		n = 1
-	}
-	return n
+	return autoTuneWorkers(cfg.ONNX, 0)
 }
+
+// modelGraphInputs and modelGraphOutputs read graph metadata through onnx. They
+// are package vars so a metadata read that fails after the other succeeded (and
+// a readable graph whose bytes cannot be read) stay testable.
+var (
+	modelGraphInputs  = onnx.GetInputNames
+	modelGraphOutputs = onnx.GetOutputInfo
+)
 
 // newRuntimeSession creates one inference session from weights bytes. It is a
 // package var so tests can inject counting/batch-sensitive fakes and prove
@@ -650,7 +649,7 @@ func (e *ModelEntry) setLayout(out layoutOutcome) {
 }
 
 func (e *ModelEntry) ensurePool() error {
-	if e.loaded.Load() {
+	if e.poolReady.Load() {
 		return nil
 	}
 
@@ -673,7 +672,7 @@ func (e *ModelEntry) ensurePool() error {
 		}
 	}
 
-	outInfo, err := onnx.GetOutputInfo(cfg.ONNX)
+	outInfo, err := modelGraphOutputs(cfg.ONNX)
 	if err != nil {
 		return fmt.Errorf("reading output info for %q: %w", e.Name, err)
 	}
@@ -701,7 +700,7 @@ func (e *ModelEntry) ensurePool() error {
 		out = outInfo[name]
 	}
 
-	inputNames, err := onnx.GetInputNames(cfg.ONNX)
+	inputNames, err := modelGraphInputs(cfg.ONNX)
 	if err != nil {
 		return fmt.Errorf("reading input names for %q: %w", e.Name, err)
 	}
@@ -864,7 +863,6 @@ func (e *ModelEntry) ensurePool() error {
 
 	e.Pool = pool
 	e.poolReady.Store(true)
-	e.loaded.Store(true)
 	workers := numWorkers
 	batchInfo := ""
 	if timeoutMS > 0 {
@@ -928,11 +926,11 @@ func (e *ModelEntry) openScriptResources() (*ScriptResources, error) {
 		return nil, fmt.Errorf("loading tokenizer for %q: %w", e.Name, err)
 	}
 
-	inputNames, err := onnx.GetInputNames(cfg.ONNX)
+	inputNames, err := modelGraphInputs(cfg.ONNX)
 	if err != nil {
 		return nil, fmt.Errorf("reading input names for %q: %w", e.Name, err)
 	}
-	outInfo, err := onnx.GetOutputInfo(cfg.ONNX)
+	outInfo, err := modelGraphOutputs(cfg.ONNX)
 	if err != nil {
 		return nil, fmt.Errorf("reading output info for %q: %w", e.Name, err)
 	}
@@ -988,9 +986,6 @@ func (e *ModelEntry) openScriptResources() (*ScriptResources, error) {
 		} else {
 			numSessions = effectiveEmbeddingSessions(&cfg)
 		}
-	}
-	if numSessions < 1 {
-		numSessions = 1
 	}
 	if tuned := int(e.tunedWorkers.Load()); e.cpuPolicy && cfg.ScriptWorkers <= 0 && tuned > 0 {
 		numSessions = tuned
@@ -1058,6 +1053,10 @@ func (e *ModelEntry) openScriptResources() (*ScriptResources, error) {
 
 // idleSessions was replaced by permit.Pool, which can be resized at runtime.
 
+// newHubClient builds the Hugging Face client a download uses. It is a package
+// var so tests can serve downloads from a local server.
+var newHubClient = hfhub.New
+
 func downloadModel(cfg *config.ModelConfig, name string) error {
 	dir := filepath.Dir(cfg.ONNX)
 	if cfg.ONNX == "" {
@@ -1067,19 +1066,24 @@ func downloadModel(cfg *config.ModelConfig, name string) error {
 	}
 	if _, err := os.Stat(cfg.ONNX); err == nil {
 		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("checking %s: %w", cfg.ONNX, err)
 	}
 	// With quantize enabled the download writes the pre-quantized member next to
 	// the configured fp32 path, which is never created. Without this the model
 	// would re-download on every boot.
 	if cfg.Quantize != "off" {
 		for _, q := range hfhub.QuantizedWeightNames {
-			if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(q))); err == nil {
+			cand := filepath.Join(dir, filepath.FromSlash(q))
+			if _, err := os.Stat(cand); err == nil {
 				return nil
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("checking %s: %w", cand, err)
 			}
 		}
 	}
 	log.Printf("  downloading %s from %s...", name, cfg.ModelRepo)
-	client := hfhub.New()
+	client := newHubClient()
 	// A model may name an exact file and a separate tokenizer repo. CLAP and
 	// X-CLIP both ship weights the conventional picker cannot find, and X-CLIP's
 	// export carries no tokenizer at all.
@@ -1096,10 +1100,12 @@ func downloadModel(cfg *config.ModelConfig, name string) error {
 		// dual-encoder model that names a tokenizer must get it or every text
 		// command fails after a load that looked successful.
 		if cfg.Tokenizer != "" {
-			if _, err := os.Stat(cfg.Tokenizer); err != nil {
+			if _, err := os.Stat(cfg.Tokenizer); errors.Is(err, fs.ErrNotExist) {
 				if _, err := client.Download(tokenizerRepo, "tokenizer.json", dir); err != nil {
 					return fmt.Errorf("downloading tokenizer from %s: %w", tokenizerRepo, err)
 				}
+			} else if err != nil {
+				return fmt.Errorf("checking %s: %w", cfg.Tokenizer, err)
 			}
 		}
 		log.Printf("  downloaded %s to %s", name, dir)
@@ -1170,7 +1176,7 @@ func resolveModelConfig(cfg *config.ModelConfig, name string) error {
 		}
 	}
 	if cfg.OutputTensor == "" || cfg.Pooling == "" {
-		outInfo, err := onnx.GetOutputInfo(cfg.ONNX)
+		outInfo, err := modelGraphOutputs(cfg.ONNX)
 		if err == nil {
 			tensorName, rank := selectOutputTensor(outInfo)
 			if cfg.OutputTensor == "" {
@@ -1278,9 +1284,8 @@ func loadModel(cfg config.ModelConfig, name string, preload bool) (*ModelEntry, 
 		return nil, err
 	}
 
-	if err := resolveModelConfig(&cfg, name); err != nil {
-		return nil, err
-	}
+	// resolveModelConfig fills metadata from the graph; it never fails.
+	_ = resolveModelConfig(&cfg, name)
 
 	if cfg.Quantize == "on" || cfg.Quantize == "auto" {
 		// Name the weights in use, so an int8 mount that fell back to fp32 is a log
@@ -1352,6 +1357,14 @@ func (e *ModelEntry) Preload() error {
 // the request path, and the caller gets an explicit answer it can retry.
 var ErrNotReady = errors.New("not ready")
 
+// ErrModelNotFound reports a lookup for a model that is not registered.
+var ErrModelNotFound = errors.New("model not found")
+
+// spawnBackgroundLoad runs a lazy initialization off the request path. It is a
+// package var so tests can run that goroutine deterministically (before, during
+// or after a Close).
+var spawnBackgroundLoad = func(f func()) { go f() }
+
 // ResolveReady returns a model entry whose embedding layout is decided, without
 // ever initializing one on the caller's path. An undecided model is started in
 // the background (once, idempotent) and reported as not ready, so no request
@@ -1363,27 +1376,35 @@ func (r *Registry) ResolveReady(name string) (*ModelEntry, error) {
 	entry, ok := r.models[name]
 	if !ok {
 		r.mu.RUnlock()
-		return nil, fmt.Errorf("model '%s' not found", name)
+		return nil, fmt.Errorf("%w: %q", ErrModelNotFound, name)
 	}
 	if entry.layoutDecided() {
 		r.mu.RUnlock()
 		return entry, nil
 	}
-	r.mu.RUnlock()
 
 	// Start the load off the request path. once makes it single-flight, so
 	// concurrent requests cannot each start a load or wait on one another;
 	// loadKick makes the *goroutine* single-flight too, so a storm of not-ready
-	// requests spawns one background load instead of one goroutine (each holding
-	// the read lock) per request. The read lock is held for the load's duration
-	// so a concurrent Close waits for it instead of closing resources under it.
+	// requests spawns one background load instead of one goroutine per request.
+	// The read lock stays held across the spawn, so a Close already waiting
+	// cannot clear the map before the load is registered. The goroutine then
+	// takes the read lock itself and re-checks that its entry is still the
+	// registered one: a registry closed in between no longer holds it, and the
+	// load returns without opening a session. Holding the lock for the load's
+	// duration (the goroutine's own RLock) is what makes Close wait for it
+	// instead of closing resources under it.
 	entry.loadKick.Do(func() {
-		go func() {
+		spawnBackgroundLoad(func() {
 			r.mu.RLock()
 			defer r.mu.RUnlock()
+			if r.models[name] != entry {
+				return
+			}
 			entry.once.Do(entry.startLoad)
-		}()
+		})
 	})
+	r.mu.RUnlock()
 
 	if entry.layoutDecided() {
 		return entry, nil
@@ -1422,9 +1443,10 @@ func (e *ModelEntry) LoadError() error {
 }
 
 // Status is the model's readiness answer, exported by EMB.MODELS: "ready" once
-// its embedding layout is decided, "failed: <reason>" once a load has failed,
-// "loading" while initialization runs, "uninitialized" for a lazy model that has
-// not been asked for anything yet. It reads published state only and never
+// its embedding layout is decided, "failed" once a load has failed, "loading"
+// while initialization runs, "uninitialized" for a lazy model that has not been
+// asked for anything yet. A failure reports no reason: the chain names host
+// paths and is logged at load time. It reads published state only and never
 // starts an initialization.
 func (e *ModelEntry) Status() string {
 	switch {
@@ -1432,7 +1454,7 @@ func (e *ModelEntry) Status() string {
 		return "ready"
 	case e.loadDone.Load():
 		if e.loadErr != nil {
-			return "failed: " + e.loadErr.Error()
+			return "failed"
 		}
 		return "ready"
 	case e.loadStarted.Load():
@@ -1484,7 +1506,7 @@ func (r *Registry) Resolve(name string) (*ModelEntry, error) {
 	defer r.mu.RUnlock()
 	entry, ok := r.models[name]
 	if !ok {
-		return nil, fmt.Errorf("model '%s' not found", name)
+		return nil, fmt.Errorf("%w: %q", ErrModelNotFound, name)
 	}
 	return entry, nil
 }
@@ -1546,18 +1568,6 @@ func (r *Registry) Add(name string, entry *ModelEntry) {
 	r.models[name] = entry
 }
 
-func (r *Registry) ModelsLoaded() (loaded, total int) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	total = len(r.models)
-	for _, entry := range r.models {
-		if entry.loaded.Load() {
-			loaded++
-		}
-	}
-	return loaded, total
-}
-
 func (r *Registry) SetModelCount(n int) {
 	r.totalModels.Store(int64(n))
 }
@@ -1601,7 +1611,7 @@ func (r *Registry) FingerprintState() map[string]ModelFingerprint {
 	result := make(map[string]ModelFingerprint, len(models))
 	for _, entry := range models {
 		st := ModelFingerprint{Dim: entry.Dim}
-		if entry.loaded.Load() {
+		if entry.LoadedPool() != nil {
 			fp, err := entry.Fingerprint()
 			if err != nil {
 				log.Printf("snapshot: skipping loaded model %q fingerprint: %v", entry.Name, err)

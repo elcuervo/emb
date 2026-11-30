@@ -74,6 +74,11 @@ def main() -> int:
     parser.add_argument("--output", default=DEFAULT_OUTPUT, help="artifact path")
     parser.add_argument("--model", default=MODEL, help="sentence-transformers model")
     parser.add_argument(
+        "--served-model",
+        default="minilm",
+        help="emb server model name recorded in the artifact and checked by emb-verify",
+    )
+    parser.add_argument(
         "--refresh",
         action="store_true",
         help="overwrite an existing artifact instead of leaving it in place",
@@ -93,7 +98,8 @@ def main() -> int:
 
     rows = [row.tolist() for row in embeddings]
     data = {
-        "model": args.model,
+        "model": args.served_model,
+        "source_model": args.model,
         "dim": int(embeddings.shape[1]),
         "sentences": TEST_SENTENCES,
         "embeddings": rows,

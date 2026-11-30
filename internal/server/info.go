@@ -50,6 +50,9 @@ type infoSnapshot struct {
 	netOut uint64
 	// shutdownInMillis is the grace deadline minus now; -1 when no grace runs.
 	shutdownInMillis int64
+	// hidePaths drops the two filesystem-path fields from the Cache section:
+	// INFO is auth-exempt, so an unauthenticated probe must not read them.
+	hidePaths bool
 }
 
 // resourceStats is one snapshot of the process resource samplers, gathered
@@ -303,7 +306,9 @@ func buildInfoSections(which []string, snap infoSnapshot) string {
 		fmt.Fprintf(&b, "cache_flushes:%d\r\n", flushes)
 		fmt.Fprintf(&b, "cache_flushed_entries:%d\r\n", flushedEntries)
 		fmt.Fprintf(&b, "cache_last_flush_duration_usec:%d\r\n", flushDuration.Microseconds())
-		fmt.Fprintf(&b, "cache_snapshot_file:%s\r\n", snap.cacheFile)
+		if !snap.hidePaths {
+			fmt.Fprintf(&b, "cache_snapshot_file:%s\r\n", snap.cacheFile)
+		}
 		fmt.Fprintf(&b, "cache_snapshot_interval:%s\r\n", snap.cacheSave)
 		fmt.Fprintf(&b, "cache_snapshot_rate_limit:%s\r\n", snap.cacheSaveRate)
 		status := SnapshotStatus{}
@@ -330,7 +335,11 @@ func buildInfoSections(which []string, snap infoSnapshot) string {
 		fmt.Fprintf(&b, "cache_restore_skipped_fingerprint:%d\r\n", status.SkippedFingerprint)
 		fmt.Fprintf(&b, "cache_restore_skipped_memory:%d\r\n", status.SkippedMemory)
 		fmt.Fprintf(&b, "cache_restore_quarantined:%d\r\n", status.QuarantinedEntries)
-		fmt.Fprintf(&b, "cache_restore_error:%s\r\n\r\n", status.RestoreError)
+		if snap.hidePaths {
+			b.WriteString("\r\n")
+		} else {
+			fmt.Fprintf(&b, "cache_restore_error:%s\r\n\r\n", status.RestoreError)
+		}
 	}
 	if selected["keyspace"] {
 		b.WriteString("# Keyspace\r\n")
@@ -378,5 +387,11 @@ func (s *Server) handleInfo(conn redcon.Conn, cmd redcon.Command) {
 	for _, a := range cmd.Args[1:] {
 		which = append(which, string(a))
 	}
-	conn.WriteBulkString(buildInfoSections(which, s.infoSnapshot()))
+	snap := s.infoSnapshot()
+	// INFO is auth-exempt so a probe can read liveness before AUTH, so the
+	// filesystem paths it would disclose stay behind a successful AUTH. On a
+	// passwordless listener no connection ever authenticates and the fields
+	// stay omitted.
+	snap.hidePaths = !isAuthenticated(conn)
+	conn.WriteBulkString(buildInfoSections(which, snap))
 }

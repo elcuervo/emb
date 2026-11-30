@@ -291,8 +291,9 @@ starts its layout in the background when its first request arrives
 (single-flight, so concurrent refusals start no second load), and requests that
 arrive while its layout is undecided are answered `ERR not ready: model "x" is
 initializing` rather than waiting for calibration. `EMB.MODELS` reports each
-model's state (`ready`, `loading`, `uninitialized`, or `failed: <reason>`), so a
-lazy path is observable instead of just slow. For a model on a serving path, set
+model's state (`ready`, `loading`, `uninitialized`, or `failed`; a failure's
+reason stays in the server log), so a lazy path is observable instead of just
+slow. For a model on a serving path, set
 `preload: true`: readiness then waits for the layout at boot instead of the
 first requests after a cold start being refused.
 
@@ -606,6 +607,12 @@ rejects those commands with an explicit error rather than letting an
 unauthenticated client point snapshot writes at an arbitrary path. Bind
 `localhost` for a password-free deployment, or set `password` (and `AUTH`)
 when serving non-loopback clients.
+
+The same gate covers `CONFIG SET` for the request caps
+`max_command_bytes`, `max_image_pixels`, `max_images`, `max_texts`, and
+`max_pairs`: an exposed, unauthenticated client cannot change or clear its own
+guards, while a loopback or authenticated client can still set them, including
+`0` for unlimited.
 
 ## Shutdown
 

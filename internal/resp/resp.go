@@ -151,6 +151,9 @@ func (c *Client) Hello(version int) error {
 // forever.
 const DefaultTimeout = 10 * time.Second
 
+// dialTimeout is a seam so tests can inject connections whose I/O fails.
+var dialTimeout = net.DialTimeout
+
 // Dial connects (plain TCP or TLS), authenticates if a password is set, and
 // waits for the AUTH reply when applicable.
 func (c *Client) Dial() error {
@@ -158,7 +161,7 @@ func (c *Client) Dial() error {
 		_ = c.Close()
 	}
 	timeout := c.Timeout()
-	nc, err := net.DialTimeout("tcp", c.addr, 5*time.Second)
+	nc, err := dialTimeout("tcp", c.addr, 5*time.Second)
 	if err != nil {
 		return fmt.Errorf("connect %s: %w", c.addr, err)
 	}

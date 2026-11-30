@@ -65,6 +65,12 @@ func NewRuntimeSessionFromBytes(data []byte, modelPath string, inputNames, outpu
 // directory is supplied here.
 const externalInitializersFolderKey = "session.model_external_initializers_file_folder_path"
 
+// addSessionConfigEntry is a seam so the folder-entry failure is testable
+// without a broken ORT session.
+var addSessionConfigEntry = func(opts *ort.SessionOptions, key, value string) error {
+	return opts.AddSessionConfigEntry(key, value)
+}
+
 // applyExternalInitializersFolder points opts at modelPath's directory when a
 // model path is known. An empty path (inline test bytes) leaves opts untouched.
 func applyExternalInitializersFolder(opts *ort.SessionOptions, modelPath string) error {
@@ -72,7 +78,7 @@ func applyExternalInitializersFolder(opts *ort.SessionOptions, modelPath string)
 		return nil
 	}
 	dir := filepath.Dir(modelPath)
-	if err := opts.AddSessionConfigEntry(externalInitializersFolderKey, dir); err != nil {
+	if err := addSessionConfigEntry(opts, externalInitializersFolderKey, dir); err != nil {
 		return fmt.Errorf("setting external initializers folder %q for %q: %w", dir, modelPath, err)
 	}
 	return nil
@@ -88,8 +94,11 @@ func sessionCreateError(modelPath string, err error) error {
 		modelPath, filepath.Dir(modelPath), err)
 }
 
+// newSessionOptionsRaw is a seam so the options-creation failure is testable.
+var newSessionOptionsRaw = ort.NewSessionOptions
+
 func newSessionOptions(intraOpThreads, interOpThreads int, execMode int, allowSpinning bool) (*ort.SessionOptions, error) {
-	opts, err := ort.NewSessionOptions()
+	opts, err := newSessionOptionsRaw()
 	if err != nil {
 		return nil, fmt.Errorf("creating session options: %w", err)
 	}
@@ -146,8 +155,12 @@ func newRuntimeSession(session *ort.DynamicAdvancedSession, inputNames []string,
 // testable without exhausting host memory.
 var newEmptyTensor = ort.NewEmptyTensor[float32]
 
+// newInt64Tensor is the input-tensor constructor, injectable so each input's
+// creation failure is testable without exhausting host memory.
+var newInt64Tensor = ort.NewTensor[int64]
+
 func (s *RuntimeSession) Run(inputIDs, attnMask []int64, batchSize, seqLen, dim int) ([]float32, error) {
-	inputTensor, err := ort.NewTensor(ort.NewShape(int64(batchSize), int64(seqLen)), inputIDs)
+	inputTensor, err := newInt64Tensor(ort.NewShape(int64(batchSize), int64(seqLen)), inputIDs)
 	if err != nil {
 		return nil, fmt.Errorf("creating input_ids tensor: %w", err)
 	}
@@ -155,7 +168,7 @@ func (s *RuntimeSession) Run(inputIDs, attnMask []int64, batchSize, seqLen, dim 
 
 	inputs := []ort.Value{inputTensor}
 	if s.hasAttnMask {
-		attnTensor, err := ort.NewTensor(ort.NewShape(int64(batchSize), int64(seqLen)), attnMask)
+		attnTensor, err := newInt64Tensor(ort.NewShape(int64(batchSize), int64(seqLen)), attnMask)
 		if err != nil {
 			return nil, fmt.Errorf("creating attention_mask tensor: %w", err)
 		}
@@ -163,7 +176,7 @@ func (s *RuntimeSession) Run(inputIDs, attnMask []int64, batchSize, seqLen, dim 
 		inputs = append(inputs, attnTensor)
 	}
 	if s.hasTokenType {
-		ttTensor, err := ort.NewTensor(ort.NewShape(int64(batchSize), int64(seqLen)), make([]int64, batchSize*seqLen))
+		ttTensor, err := newInt64Tensor(ort.NewShape(int64(batchSize), int64(seqLen)), make([]int64, batchSize*seqLen))
 		if err != nil {
 			return nil, fmt.Errorf("creating token_type_ids tensor: %w", err)
 		}
@@ -220,40 +233,68 @@ func (s *RuntimeSession) Close() error {
 	return s.session.Destroy()
 }
 
-func InitEnvironment(libPath string) error {
+// libraryCandidates lists the shared-library paths probed, in order, for one
+// OS. It is pure so both platforms' lists are testable on any host.
+func libraryCandidates(goos, exeDir string) []string {
+	var names []string
+	switch goos {
+	case "darwin":
+		names = []string{"onnxruntime.dylib", "libonnxruntime.dylib", "libonnxruntime.1.dylib"}
+	case "linux":
+		names = []string{"onnxruntime.so", "libonnxruntime.so", "libonnxruntime.so.1"}
+	default:
+		return nil
+	}
+	cands := append([]string(nil), names...)
+	if goos == "darwin" && exeDir != "" {
+		for _, name := range names {
+			cands = append(cands, filepath.Join(exeDir, name))
+		}
+	}
+	return cands
+}
+
+// initFirst probes candidates in order and returns the last error when none
+// loads.
+func initFirst(candidates []string, init func(string) error) error {
+	var last error
+	for _, p := range candidates {
+		if err := init(p); err != nil {
+			last = err
+			continue
+		}
+		return nil
+	}
+	return last
+}
+
+// initEnvironment is InitEnvironment with the platform and the ORT calls
+// injected, so every branch runs without loading a real shared library.
+func initEnvironment(libPath, goos, exeDir string, setPath func(string), init func() error) error {
 	if libPath != "" {
-		ort.SetSharedLibraryPath(libPath)
-		return ort.InitializeEnvironment()
+		setPath(libPath)
+		return init()
 	}
-	if runtime.GOOS == "darwin" {
-		names := []string{"onnxruntime.dylib", "libonnxruntime.dylib", "libonnxruntime.1.dylib"}
-		for _, lib := range names {
-			ort.SetSharedLibraryPath(lib)
-			if err := ort.InitializeEnvironment(); err == nil {
-				return nil
-			}
-		}
-		if exe, err := os.Executable(); err == nil {
-			dir := filepath.Dir(exe)
-			for _, lib := range names {
-				p := filepath.Join(dir, lib)
-				ort.SetSharedLibraryPath(p)
-				if err := ort.InitializeEnvironment(); err == nil {
-					return nil
-				}
-			}
-		}
+	candidates := libraryCandidates(goos, exeDir)
+	if len(candidates) == 0 {
+		return init()
 	}
-	if runtime.GOOS == "linux" {
-		for _, lib := range []string{"onnxruntime.so", "libonnxruntime.so", "libonnxruntime.so.1"} {
-			ort.SetSharedLibraryPath(lib)
-			err := ort.InitializeEnvironment()
-			if err == nil {
-				return nil
-			}
-		}
+	if err := initFirst(candidates, func(p string) error {
+		setPath(p)
+		return init()
+	}); err == nil {
+		return nil
 	}
-	return ort.InitializeEnvironment()
+	return init()
+}
+
+func InitEnvironment(libPath string) error {
+	exeDir := ""
+	if exe, _ := os.Executable(); exe != "" {
+		exeDir = filepath.Dir(exe)
+	}
+	return initEnvironment(libPath, runtime.GOOS, exeDir, ort.SetSharedLibraryPath,
+		func() error { return ort.InitializeEnvironment() })
 }
 
 func DestroyEnvironment() error {

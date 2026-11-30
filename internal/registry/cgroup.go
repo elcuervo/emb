@@ -12,6 +12,14 @@ import (
 // point it at fixture files; production always uses the real mount.
 var cgroupRoot = "/sys/fs/cgroup"
 
+// procStatPath is the host CPU accounting file. It is a package var so tests
+// can read a fixture instead of the host's /proc/stat.
+var procStatPath = "/proc/stat"
+
+// systemMemory reports the host's total memory. It is a package var (wrapping
+// TotalSystemMemory) so tests can drive a host whose memory cannot be read.
+var systemMemory = TotalSystemMemory
+
 // EffectiveMemoryLimit returns the process's container memory limit in bytes,
 // falling back to the host's total physical memory when no cgroup limit is
 // set. Containers report host memory through the ordinary OS interfaces, so
@@ -21,7 +29,7 @@ func EffectiveMemoryLimit() uint64 {
 	if v := readCgroupMemoryLimit(cgroupRoot); v > 0 {
 		return v
 	}
-	return TotalSystemMemory()
+	return systemMemory()
 }
 
 // EffectiveNumCPU returns the process's effective CPU allowance, using the
@@ -180,7 +188,7 @@ func ReadCPUThrottle() CPUThrottle {
 		out.Known = true
 		break
 	}
-	if data, err := os.ReadFile("/proc/stat"); err == nil {
+	if data, err := os.ReadFile(procStatPath); err == nil {
 		if steal, ok := parseProcStatSteal(string(data)); ok {
 			out.StealUs = steal
 			out.Known = true

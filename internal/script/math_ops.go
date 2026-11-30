@@ -152,9 +152,6 @@ func mathShape3(fn string, shape []int64, n int) (batch, seq, dim int, err error
 	if elems := b * s * d; elems != int64(n) {
 		return 0, 0, 0, fmt.Errorf("%s: shape %v needs %d elements, got %d", fn, shape, elems, n)
 	}
-	if b > math.MaxInt || s > math.MaxInt || d > math.MaxInt {
-		return 0, 0, 0, fmt.Errorf("%s: shape %v is too large", fn, shape)
-	}
 	return int(b), int(s), int(d), nil
 }
 

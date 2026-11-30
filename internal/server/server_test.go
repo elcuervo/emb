@@ -537,6 +537,24 @@ func TestCommandsWorkAfterAuth(t *testing.T) {
 	c.Close()
 }
 
+// startTestServer binds srv synchronously and reports the serve error once at
+// cleanup. Binding before returning replaces the racy go ListenAndServe() plus
+// sleep readiness (and avoids probe connections that would disturb the
+// connection accounting).
+func startTestServer(t testing.TB, srv *Server) {
+	t.Helper()
+	done, err := srv.Start()
+	if err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	t.Cleanup(func() {
+		srv.Close()
+		if err := <-done; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	})
+}
+
 func serveTestWithAuth(t *testing.T, password string) string {
 	t.Helper()
 	reg := registry.New()
@@ -552,9 +570,7 @@ func serveTestWithAuth(t *testing.T, password string) string {
 
 	addr := getFreeAddr()
 	srv := New(addr, reg, password, "", nil)
-	go srv.ListenAndServe()
-	t.Cleanup(func() { srv.Close() })
-	time.Sleep(50 * time.Millisecond)
+	startTestServer(t, srv)
 	return addr
 }
 
@@ -577,9 +593,7 @@ func serveTestWithServer(t *testing.T) (string, *Server) {
 
 	addr := getFreeAddr()
 	srv := New(addr, reg, "", "", nil)
-	go srv.ListenAndServe()
-	t.Cleanup(func() { srv.Close() })
-	time.Sleep(50 * time.Millisecond)
+	startTestServer(t, srv)
 	return addr, srv
 }
 
@@ -597,9 +611,7 @@ func serveWithPool(t *testing.T, factory func() (onnx.Session, error), numWorker
 
 	addr := getFreeAddr()
 	srv := New(addr, reg, "", "", nil, opts...)
-	go srv.ListenAndServe()
-	t.Cleanup(func() { srv.Close() })
-	time.Sleep(50 * time.Millisecond)
+	startTestServer(t, srv)
 	return addr, srv
 }
 
@@ -618,9 +630,7 @@ func serveTestWithOptions(t *testing.T, opts ...Option) (string, *Server) {
 
 	addr := getFreeAddr()
 	srv := New(addr, reg, "", "", nil, opts...)
-	go srv.ListenAndServe()
-	t.Cleanup(func() { srv.Close() })
-	time.Sleep(50 * time.Millisecond)
+	startTestServer(t, srv)
 	return addr, srv
 }
 
@@ -630,9 +640,7 @@ func serveTestEmpty(t *testing.T) string {
 
 	addr := getFreeAddr()
 	srv := New(addr, reg, "", "", nil)
-	go srv.ListenAndServe()
-	t.Cleanup(func() { srv.Close() })
-	time.Sleep(50 * time.Millisecond)
+	startTestServer(t, srv)
 	return addr
 }
 
@@ -706,9 +714,7 @@ func serveTestWithCacheOptions(t testing.TB, cacheConfig string, opts ...Option)
 
 	addr := getFreeAddr()
 	srv := New(addr, reg, "", cacheConfig, nil, opts...)
-	go srv.ListenAndServe()
-	t.Cleanup(func() { srv.Close() })
-	time.Sleep(50 * time.Millisecond)
+	startTestServer(t, srv)
 	return addr, srv
 }
 
@@ -724,12 +730,7 @@ func dial(t *testing.T, addr string) net.Conn {
 
 func readRESP(t *testing.T, c net.Conn) string {
 	t.Helper()
-	buf := make([]byte, 4096)
-	n, err := c.Read(buf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(buf[:n])
+	return readRESPComplete(t, c)
 }
 
 func getFreeAddr() string {
@@ -1120,9 +1121,7 @@ func TestTLSEmptyConfigNew(t *testing.T) {
 
 	addr := getFreeAddr()
 	srv := New(addr, reg, "", "", nil)
-	go srv.ListenAndServe()
-	t.Cleanup(func() { srv.Close() })
-	time.Sleep(50 * time.Millisecond)
+	startTestServer(t, srv)
 
 	c := dial(t, addr)
 	c.Write([]byte("*1\r\n$4\r\nPING\r\n"))
@@ -1153,9 +1152,7 @@ func TestTLSConnection(t *testing.T) {
 
 	addr := getFreeAddr()
 	srv := New(addr, reg, "", "", tlsCfg)
-	go srv.ListenAndServe()
-	t.Cleanup(func() { srv.Close() })
-	time.Sleep(50 * time.Millisecond)
+	startTestServer(t, srv)
 
 	conn, err := tls.Dial("tcp", addr, &tls.Config{
 		InsecureSkipVerify: true,
@@ -1307,9 +1304,7 @@ func BenchmarkRESP(b *testing.B) {
 	}
 	reg.Add("test", &registry.ModelEntry{Pool: pool, Dim: 4, Name: "test"})
 	srv := New(addr, reg, "", "", nil)
-	go srv.ListenAndServe()
-	b.Cleanup(func() { srv.Close() })
-	time.Sleep(50 * time.Millisecond)
+	startTestServer(b, srv)
 
 	cmd := []byte("*3\r\n$3\r\nEMB\r\n$4\r\ntest\r\n$5\r\nhello\r\n")
 	conn, err := net.Dial("tcp", addr)
@@ -1704,6 +1699,32 @@ func TestMaxPairsTruncatesOverCap(t *testing.T) {
 	c.Close()
 }
 
+func TestMaxPairsTruncatesOverCapValues(t *testing.T) {
+	addr, _ := serveWithPool(t, func() (onnx.Session, error) { return &mockSession{}, nil }, 4, 1, 32, WithMaxPairs(2))
+	c := dial(t, addr)
+	defer c.Close()
+
+	args := append([]string{"EMB.MULTI", "VALUES"}, buildMultiArgs(4, "hello")[1:]...)
+	c.Write(respCommand(args...))
+	arr := parseRESP(t, readRESP(t, c)).val.([]respToken)
+	if len(arr) != 4 {
+		t.Fatalf("expected 4 pair slots (2 envelopes + 2 nulls), got %d", len(arr))
+	}
+	for i := range 2 {
+		if arr[i].kind != "array" {
+			t.Fatalf("pair %d: expected a VALUES envelope, got %+v", i, arr[i])
+		}
+		if env := arr[i].val.([]respToken); len(env) != 8 || env[0].val != "model" {
+			t.Fatalf("pair %d: expected an 8-element model envelope, got %+v", i, env)
+		}
+	}
+	for i := 2; i < 4; i++ {
+		if arr[i].kind != "bulk" || arr[i].val != nil {
+			t.Fatalf("overflow pair %d should be a null tail slot, got %+v", i, arr[i])
+		}
+	}
+}
+
 func TestMaxTextsTruncatesOverCap(t *testing.T) {
 	addr, _ := serveWithPool(t, func() (onnx.Session, error) { return &mockSession{}, nil }, 4, 1, 32, WithMaxTexts(2))
 	c := dial(t, addr)
@@ -1845,8 +1866,9 @@ func TestConfigRuntimeMaxPairs(t *testing.T) {
 const readRespDeadline = 30 * time.Second
 
 // readRESPComplete reads bytes until the buffer holds one complete top-level
-// RESP value (a 2000-element array reply is ~1MB, far beyond readRESP's single
-// 4KB read). Returns the raw reply; the caller parses it.
+// RESP value (a 2000-element array reply is ~1MB, far beyond a single read).
+// It backs readRESP and the large-reply callers alike. Returns the raw reply;
+// the caller parses it.
 func readRESPComplete(t *testing.T, c net.Conn) string {
 	t.Helper()
 	if err := c.SetReadDeadline(time.Now().Add(readRespDeadline)); err != nil {
@@ -1873,15 +1895,17 @@ func readRESPComplete(t *testing.T, c net.Conn) string {
 }
 
 // respValueLen reports whether s starts with one complete top-level RESP value
-// and, if so, its length. Understands arrays of bulk/null strings (what these
-// tests send) plus integers/status; scalar values report len(s)==consumed.
+// and, if so, its length. Understands arrays/maps/sets of any valid element
+// (bulk or null strings, integers, doubles, booleans, RESP3 nulls, nested
+// aggregates) plus scalar replies; scalar values report len(s)==consumed.
 func respValueLen(s []byte) (int, bool) {
 	if len(s) == 0 {
 		return 0, false
 	}
 	switch s[0] {
-	case '*', '%':
-		// An array carries n values; a RESP3 map carries n key/value pairs.
+	case '*', '%', '~':
+		// An array carries n values, a RESP3 map n key/value pairs, and a set
+		// n members.
 		i := bytes.IndexByte(s, '\r')
 		if i < 0 {
 			return 0, false
@@ -1894,44 +1918,14 @@ func respValueLen(s []byte) (int, bool) {
 			n *= 2
 		}
 		p := i + 2
-		for k := 0; k < n; k++ {
-			if p >= len(s) {
+		for range n {
+			// Delegating recursion frames every element type the same way, so
+			// nested maps/arrays (e.g. RESP3 VALUES envelopes) stay framed.
+			elem, ok := respValueLen(s[p:])
+			if !ok {
 				return 0, false
 			}
-			switch s[p] {
-			case '$':
-				j := bytes.IndexByte(s[p:], '\r')
-				if j < 0 {
-					return 0, false
-				}
-				l, err := strconv.Atoi(string(s[p+1 : p+j]))
-				if err != nil {
-					return 0, false
-				}
-				p += j + 2
-				if l >= 0 {
-					if p+l+2 > len(s) {
-						return 0, false
-					}
-					p += l + 2
-				}
-			case ':':
-				j := bytes.IndexByte(s[p:], '\r')
-				if j < 0 {
-					return 0, false
-				}
-				p += j + 2
-			case '*':
-				// Nested array (e.g. hash replies whose values are arrays):
-				// parse recursively from the element start.
-				elem, ok := respValueLen(s[p:])
-				if !ok {
-					return 0, false
-				}
-				p += elem
-			default:
-				return 0, false
-			}
+			p += elem
 		}
 		return p, true
 	case '$':
@@ -1951,7 +1945,9 @@ func respValueLen(s []byte) (int, bool) {
 			consumed += l + 2
 		}
 		return consumed, true
-	case '+', '-':
+	case '+', '-', '_', ',', '#':
+		// Simple strings, errors, RESP3 nulls (`_`), doubles (`,`) and booleans
+		// (`#`) all end at the first CRLF.
 		j := bytes.IndexByte(s, '\r')
 		if j < 0 {
 			return 0, false
@@ -1993,9 +1989,7 @@ func TestEmbTruncatesInputToPerModelMaxLength(t *testing.T) {
 
 	addr := getFreeAddr()
 	srv := New(addr, reg, "", "", nil)
-	go srv.ListenAndServe()
-	t.Cleanup(func() { srv.Close() })
-	time.Sleep(50 * time.Millisecond)
+	startTestServer(t, srv)
 
 	overlong := strings.Repeat("x", 512) // 1+512+1 = 514 ids → must truncate per model
 	short := "hi"                        // 1+2+1 = 4 ids → never truncated
@@ -2029,4 +2023,31 @@ func modelTokens(t *testing.T, addr, model string) int {
 	}
 	t.Fatalf("no tokens field in EMB.INFO %s", model)
 	return 0
+}
+
+// TestNewBadCacheConfigFatalMessage proves a bad cache config reaches the
+// process-fatal seam with the operator-facing message instead of being
+// swallowed: the seam is replaced so the test does not exit.
+func TestNewBadCacheConfigFatalMessage(t *testing.T) {
+	real := fatalf
+	t.Cleanup(func() { fatalf = real })
+
+	var msg string
+	fatalf = func(format string, args ...any) {
+		msg = fmt.Sprintf(format, args...)
+		panic("fatal")
+	}
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("New returned without reaching the fatal seam")
+			}
+		}()
+		_ = New(":0", registry.New(), "", "bogus-cache-size", nil)
+	}()
+
+	if !strings.Contains(msg, "parsing cache config") || !strings.Contains(msg, "bogus-cache-size") {
+		t.Fatalf("fatal message = %q, want the cache config error", msg)
+	}
 }

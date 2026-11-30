@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 	"os"
@@ -343,7 +344,7 @@ func TestImageResourcesEmbedSingleRunBatched(t *testing.T) {
 	elem := plan.ElementCount()
 	a := make([]float32, elem)
 	b := make([]float32, elem)
-	got, _, err := res.Embed([][]float32{a, b}, outputs)
+	got, _, err := res.Embed(context.Background(), [][]float32{a, b}, outputs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +378,7 @@ func TestImageResourcesMeanPoolNormalizes(t *testing.T) {
 	}
 	outputs := []ImageOutput{{Name: "embedding", Tensor: "last_hidden_state", Select: "mean", Rows: 1, Dim: 2}}
 	res := &ImageResources{Sessions: []onnx.NamedSession{fake}, Plan: plan, Outputs: outputs, Normalize: true}
-	got, _, err := res.Embed([][]float32{make([]float32, plan.ElementCount())}, outputs)
+	got, _, err := res.Embed(context.Background(), [][]float32{make([]float32, plan.ElementCount())}, outputs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -716,6 +717,23 @@ func TestResolveImageOutputsPairing(t *testing.T) {
 	}
 }
 
+// TestLogImagePlanNamesTokenOutputs proves a tokens output logs its start and
+// grid, not just the pooled form, so a DINOv3-style family default is visible
+// at load.
+func TestLogImagePlanNamesTokenOutputs(t *testing.T) {
+	logged := covCaptureLog(t)
+	logImagePlan("m", imageproc.Plan{Input: "pixel_values", Size: 2, Mean: [3]float64{0.5, 0.5, 0.5}, Std: [3]float64{0.5, 0.5, 0.5}}, []ImageOutput{
+		{Name: "patches", Tensor: "last_hidden_state", Select: "tokens", Start: 1, Grid: 2, Rows: 4, Dim: 8},
+		{Name: "embedding", Tensor: "pooler_output", Select: "cls", Rows: 1, Dim: 8},
+	}, imagePlanSources{})
+	got := logged.String()
+	for _, want := range []string{"select=tokens", "start=1", "grid=2x2", "select=cls"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("log = %q, want %q", got, want)
+		}
+	}
+}
+
 // TestImageResourcesTokenGridValidation covers the run-time row check: a token
 // tensor whose row count disagrees with the configured start and grid is refused
 // naming both counts, and no partial grid is returned.
@@ -733,7 +751,7 @@ func TestImageResourcesTokenGridValidation(t *testing.T) {
 		},
 	}}
 	res := &ImageResources{Sessions: []onnx.NamedSession{ok}, Plan: plan, Outputs: outputs, Normalize: false}
-	got, _, err := res.Embed([][]float32{make([]float32, plan.ElementCount())}, outputs)
+	got, _, err := res.Embed(context.Background(), [][]float32{make([]float32, plan.ElementCount())}, outputs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -751,7 +769,7 @@ func TestImageResourcesTokenGridValidation(t *testing.T) {
 		},
 	}}
 	res = &ImageResources{Sessions: []onnx.NamedSession{short}, Plan: plan, Outputs: outputs}
-	_, _, err = res.Embed([][]float32{make([]float32, plan.ElementCount())}, outputs)
+	_, _, err = res.Embed(context.Background(), [][]float32{make([]float32, plan.ElementCount())}, outputs)
 	if err == nil {
 		t.Fatal("expected a row-count refusal")
 	}

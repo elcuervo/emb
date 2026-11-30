@@ -2,14 +2,21 @@ package hfhub
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 )
+
+// ErrNotFound reports that the Hub answered 404: the file (or repository) is
+// not published. It is the only download failure an optional sidecar may skip;
+// a 5xx, timeout or truncated body is a real failure.
+var ErrNotFound = errors.New("not found")
 
 type FileInfo struct {
 	Path string `json:"rfilename"`
@@ -157,6 +164,10 @@ func (c *Client) Download(repo, filePath, destDir string) (string, error) {
 
 	if _, err := os.Stat(destPath); err == nil {
 		return destPath, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		// An existing file we cannot stat (EACCES, ELOOP) is not missing: fail
+		// instead of downloading over bytes the caller still owns.
+		return "", fmt.Errorf("checking %s: %w", destPath, err)
 	}
 
 	// The caller may name a destination that does not exist yet (a fresh volume,
@@ -173,6 +184,9 @@ func (c *Client) Download(repo, filePath, destDir string) (string, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return "", fmt.Errorf("downloading %s: %w", filePath, ErrNotFound)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("downloading %s: HTTP %d", filePath, resp.StatusCode)
 	}
@@ -272,19 +286,26 @@ func (c *Client) DownloadModel(repo, subfolder, destDir string, preferQuantized 
 		return fmt.Errorf("downloading ONNX external data: %w", err)
 	}
 
-	// Download tokenizer, config, and image-preprocessor files (best-effort,
-	// non-fatal if missing). preprocessor_config.json carries the image
-	// rescale/mean/std/crop/resample/size the image autoconfiguration reads. A
-	// subfolder export may nest the tokenizer under tokenizer/, so try both
-	// layouts; Download writes to the file's base name either way.
+	// Download tokenizer, config, and image-preprocessor files (best-effort:
+	// a 404 means the repository does not publish it, and the next candidate
+	// layout is tried). Any other transfer failure fails the model download: a
+	// 5xx or timeout on tokenizer.json must not boot a server with no tokenizer.
+	// preprocessor_config.json carries the image rescale/mean/std/crop/resample/
+	// size the image autoconfiguration reads. A subfolder export may nest the
+	// tokenizer under tokenizer/, so try both layouts; Download writes to the
+	// file's base name either way.
 	for _, f := range ExtraModelFiles {
 		candidates := []string{f}
 		if prefix != "" {
 			candidates = []string{prefix + f, prefix + "tokenizer/" + f}
 		}
 		for _, candidate := range candidates {
-			if _, downloadErr := c.Download(repo, candidate, destDir); downloadErr == nil {
+			_, downloadErr := c.Download(repo, candidate, destDir)
+			if downloadErr == nil {
 				break
+			}
+			if !errors.Is(downloadErr, ErrNotFound) {
+				return fmt.Errorf("downloading %s: %w", candidate, downloadErr)
 			}
 		}
 	}

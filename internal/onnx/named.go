@@ -138,7 +138,7 @@ func (s *NamedRuntimeSession) RunNamed(inputs []NamedTensor) (map[string]NamedTe
 
 	result := make(map[string]NamedTensor, len(s.outNames))
 	for i, name := range s.outNames {
-		t, err := namedTensorFromValue(name, outputs[i])
+		t, err := namedOutputFromValue(name, outputs[i])
 		if err != nil {
 			return nil, err
 		}
@@ -216,6 +216,11 @@ func namedTensorValue(t NamedTensor) (ort.Value, error) {
 		return nil, fmt.Errorf("input %q: unsupported dtype %d", t.Name, t.DType)
 	}
 }
+
+// namedOutputFromValue converts one ORT output; a package var so RunNamed's
+// conversion-failure path is testable without a graph emitting a type it does
+// not support.
+var namedOutputFromValue = namedTensorFromValue
 
 func namedTensorFromValue(name string, v ort.Value) (NamedTensor, error) {
 	shape := v.GetShape()

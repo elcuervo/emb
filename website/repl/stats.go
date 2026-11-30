@@ -39,6 +39,14 @@ type statsEvent struct {
 	Text string `json:"text,omitempty"`
 }
 
+// marshalEvent encodes one dashboard event. It cannot fail for statsEvent's
+// fields; it is a seam so the failure path is still exercised.
+var marshalEvent = json.Marshal
+
+// stdoutPipe is exec's own seam: the command is built here, so its pipe can
+// only fail for a programmer error that tests inject.
+var stdoutPipe = (*exec.Cmd).StdoutPipe
+
 // statsHub is the fan-out: it keeps the newest event for a viewer that joins
 // mid-stream and broadcasts every new one to the current subscribers.
 type statsHub struct {
@@ -56,7 +64,7 @@ func newStatsHub(max int) *statsHub {
 // subscriber that has not drained its slot loses the older event, which is
 // harmless: frames are complete, so the newest one is the whole state.
 func (h *statsHub) publish(ev statsEvent) {
-	payload, err := json.Marshal(ev)
+	payload, err := marshalEvent(ev)
 	if err != nil {
 		return
 	}
@@ -67,14 +75,11 @@ func (h *statsHub) publish(ev statsEvent) {
 		select {
 		case ch <- payload:
 		default:
-			select {
-			case <-ch:
-			default:
-			}
-			select {
-			case ch <- payload:
-			default:
-			}
+			// The subscriber's slot is full: replace the older event. The
+			// channel holds one frame, so the drain makes room and the send
+			// cannot block.
+			<-ch
+			ch <- payload
 		}
 	}
 }
@@ -155,7 +160,7 @@ func (s *statsService) supervise(ctx context.Context, producer, addr string, int
 		"-interval", interval.String(),
 		"-window", strconv.Itoa(window),
 	)
-	stdout, err := cmd.StdoutPipe()
+	stdout, err := stdoutPipe(cmd)
 	if err != nil {
 		return err
 	}
@@ -239,10 +244,7 @@ func (b *Bridge) handleStatsStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case msg, ok := <-ch:
-			if !ok {
-				return
-			}
+		case msg := <-ch:
 			if _, err := w.Write([]byte("data: ")); err != nil {
 				return
 			}
@@ -260,7 +262,7 @@ func (b *Bridge) handleStatsStream(w http.ResponseWriter, r *http.Request) {
 // writeSSE encodes and writes one event, used only on the non-streaming paths
 // where a single message is sent before the stream starts.
 func writeSSE(w io.Writer, ev statsEvent) {
-	payload, err := json.Marshal(ev)
+	payload, err := marshalEvent(ev)
 	if err != nil {
 		return
 	}

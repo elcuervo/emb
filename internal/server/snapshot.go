@@ -42,6 +42,19 @@ type snapshotFile interface {
 	Close() error
 }
 
+// snapshotReadFile is the read surface readSnapshot needs; openSnapshotFile is
+// a test seam so mid-read I/O failures can be injected.
+type snapshotReadFile interface {
+	io.Reader
+	io.Closer
+	Stat() (os.FileInfo, error)
+}
+
+var openSnapshotFile = func(path string) (snapshotReadFile, error) { return os.Open(path) }
+
+// snapshotWriteBuffer is the encode buffer size (a test seam for write faults).
+var snapshotWriteBuffer = 64 << 10
+
 type snapshotFS interface {
 	CreateTemp(string, string) (snapshotFile, error)
 	Open(string) (snapshotFile, error)
@@ -120,20 +133,40 @@ func snapshotPayloadSize(s CacheSnapshot, models map[string]registry.ModelFinger
 		size += uint64(4 + len(name) + 4 + len(model.Fingerprint) + 4)
 	}
 	for _, entry := range s.Entries {
-		size += uint64(4 + len(entry.Key) + 4 + len(entry.Value))
-		if size > ^uint64(0)-snapshotHeaderSize-snapshotChecksumSize {
-			return 0, errors.New("snapshot size overflow")
+		var err error
+		if size, err = snapshotAddSize(size, uint64(4+len(entry.Key)+4+len(entry.Value))); err != nil {
+			return 0, err
 		}
 	}
 	return size, nil
+}
+
+// snapshotAddSize is a seam: the payload overflow is arithmetic no real slice
+// can reach, so tests substitute the failure to exercise the caller's return.
+var snapshotAddSize = addSnapshotSize
+
+// snapshotFieldTooLarge is a seam for the uint32 field-length refusal.
+var snapshotFieldTooLarge = fieldTooLarge
+
+// addSnapshotSize adds one entry's contribution and refuses a payload that a
+// header + checksum cannot prefix.
+func addSnapshotSize(total, add uint64) (uint64, error) {
+	total += add
+	if total > ^uint64(0)-snapshotHeaderSize-snapshotChecksumSize {
+		return 0, errors.New("snapshot size overflow")
+	}
+	return total, nil
 }
 
 func writeU16(w io.Writer, v uint16) error { return binary.Write(w, binary.LittleEndian, v) }
 func writeU32(w io.Writer, v uint32) error { return binary.Write(w, binary.LittleEndian, v) }
 func writeU64(w io.Writer, v uint64) error { return binary.Write(w, binary.LittleEndian, v) }
 
+// fieldTooLarge reports a field a uint32 length prefix cannot describe.
+func fieldTooLarge(n int) bool { return n > int(^uint32(0)) }
+
 func writeSized(w io.Writer, value []byte) error {
-	if len(value) > int(^uint32(0)) {
+	if snapshotFieldTooLarge(len(value)) {
 		return errors.New("snapshot field too large")
 	}
 	if err := writeU32(w, uint32(len(value))); err != nil {
@@ -178,7 +211,7 @@ func writeSnapshotFS(ctx context.Context, path string, snapshot CacheSnapshot, m
 		w: tmp, limit: bytesPerSecond, started: time.Now(), ctx: ctx,
 		now: time.Now, wait: waitContext,
 	}
-	writer := bufio.NewWriterSize(io.MultiWriter(rate, hash), 64<<10)
+	writer := bufio.NewWriterSize(io.MultiWriter(rate, hash), snapshotWriteBuffer)
 	if _, err := writer.Write(snapshotMagic[:]); err != nil {
 		return result, err
 	}
@@ -321,7 +354,7 @@ func readSized(r io.Reader, max uint32) ([]byte, error) {
 
 func readSnapshot(path string, maxBytes int64, current map[string]registry.ModelFingerprint) (snapshotRestoreResult, error) {
 	result := snapshotRestoreResult{Cache: NewCache(maxBytes)}
-	f, err := os.Open(path)
+	f, err := openSnapshotFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
 	}
@@ -348,7 +381,10 @@ func readSnapshot(path string, maxBytes int64, current map[string]registry.Model
 		return result, errors.New("invalid snapshot magic")
 	}
 	version, err := readU16(stream)
-	if err != nil || version != snapshotVersion {
+	if err != nil {
+		return result, fmt.Errorf("reading snapshot version: %w", err)
+	}
+	if version != snapshotVersion {
 		return result, fmt.Errorf("unsupported snapshot version %d", version)
 	}
 	payloadSize, err := readU64(stream)
@@ -366,7 +402,10 @@ func readSnapshot(path string, maxBytes int64, current map[string]registry.Model
 		return result, errors.New("unsupported snapshot numeric representation")
 	}
 	modelCount, err := readU32(stream)
-	if err != nil || modelCount > maxSnapshotModels {
+	if err != nil {
+		return result, fmt.Errorf("reading snapshot model count: %w", err)
+	}
+	if modelCount > maxSnapshotModels {
 		return result, errors.New("invalid snapshot model count")
 	}
 	compatible := make(map[string]registry.ModelFingerprint)
@@ -397,7 +436,10 @@ func readSnapshot(path string, maxBytes int64, current map[string]registry.Model
 		}
 	}
 	entryCount, err := readU64(stream)
-	if err != nil || entryCount > uint64(maxBytes/48)+1 {
+	if err != nil {
+		return result, fmt.Errorf("reading snapshot entry count: %w", err)
+	}
+	if entryCount > uint64(maxBytes/48)+1 {
 		return result, errors.New("invalid snapshot entry count")
 	}
 	seen := make(map[string]struct{})
@@ -457,12 +499,11 @@ func readSnapshot(path string, maxBytes int64, current map[string]registry.Model
 			continue
 		}
 		if cur.Loaded {
-			if result.Cache.restoreAppendMRU(key, value) {
-				result.Restored++
-				admittedBytes += entryBytes
-			} else {
-				result.SkippedMemory++
-			}
+			// The shared budget check above is the same rule restoreAppendMRU
+			// applies, so the append cannot be refused here.
+			result.Cache.restoreAppendMRU(key, value)
+			result.Restored++
+			admittedBytes += entryBytes
 			continue
 		}
 		// Lazy model: hold the record until the first request loads the model

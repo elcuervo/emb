@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/tidwall/redcon"
 
+	"github.com/elcuervo/emb/internal/imageproc"
 	"github.com/elcuervo/emb/internal/registry"
 )
 
@@ -20,6 +22,32 @@ import (
 // key (never stale), each output of one image is addressable on its own, and
 // model-scoped flush still works.
 const imageCachePrefix = "img:"
+
+// imageDecodeBudgetPerCPU is the decoded-pixel memory one effective CPU may
+// keep in flight. Live footprint is ~8 B/px (decoded source plus NRGBA copy);
+// 96 MiB is the measured footprint of a 12 MP image, so images that size keep
+// the full CPU-derived concurrency and only larger ones are throttled.
+const imageDecodeBudgetPerCPU = 96 << 20
+
+// imageWorkers sizes decode concurrency from the largest declared image in a
+// chunk: budget/(largestPixels*8) images fit in the memory budget. The result
+// is floored at 1 (an image larger than the budget still decodes, one at a
+// time) and capped by GOMAXPROCS and the chunk length.
+func imageWorkers(largestPixels, budget int64, images int) int {
+	workers := runtime.GOMAXPROCS(0)
+	if largestPixels > 0 && budget > 0 {
+		if per := budget / (largestPixels * 8); per < int64(workers) {
+			workers = int(max(per, 1))
+		}
+	}
+	if workers > images {
+		workers = images
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	return workers
+}
 
 // Image batch chunk bounds. Peak memory for one command is proportional to a
 // chunk, not to the number of images: an image expands to exactly 3*size*size
@@ -212,11 +240,21 @@ func (s *Server) handleIMG(conn redcon.Conn, cmd redcon.Command) {
 	}
 	images := imgArgs[:n]
 
-	results, attribution, errs := s.embedImages(modelName, res, outputs, images)
+	// One deadline for the whole command: it bounds each image's wait for CPU
+	// admission. An admitted run completes; a client disconnect is not observed.
+	ctx, cancel := s.admissionContext()
+	defer cancel()
+
+	results, attribution, errs := s.embedImages(ctx, modelName, res, outputs, images)
 	for _, e := range errs {
-		if e != nil {
-			failed = true
-			break
+		if e == nil {
+			continue
+		}
+		failed = true
+		if msg, busy := admissionBusyMessage(e); busy {
+			s.busyRefusals.Add(1)
+			conn.WriteError(msg)
+			return
 		}
 	}
 	writeIMGResult(conn, kw.format, outputs, results, n, total)
@@ -304,7 +342,24 @@ func writeImageOutputValue(conn redcon.Conn, format replyFormat, o registry.Imag
 // decoded tensors (plus one equally large contiguous batch) before any inference
 // runs. Chunking keeps peak memory proportional to the budget, not to the number
 // of images.
-func (s *Server) embedImages(modelName string, res *registry.ImageResources, outputs []registry.ImageOutput, images [][]byte) ([]map[string][]byte, requestAttribution, []error) {
+// imageChunkSize bounds one inference chunk by the images left, the
+// configured count cap, the static graph batch cap, and the float32 element
+// budget. A single image larger than the element budget still runs alone.
+func imageChunkSize(misses, batchCap, elem int) int {
+	size := min(misses, maxImageBatchImages)
+	if batchCap > 0 && batchCap < size {
+		size = batchCap
+	}
+	if elem > 0 && maxImageBatchElements/elem < size {
+		size = maxImageBatchElements / elem
+		if size < 1 {
+			size = 1
+		}
+	}
+	return size
+}
+
+func (s *Server) embedImages(ctx context.Context, modelName string, res *registry.ImageResources, outputs []registry.ImageOutput, images [][]byte) ([]map[string][]byte, requestAttribution, []error) {
 	results := make([]map[string][]byte, len(images))
 	errs := make([]error, len(images))
 	if len(images) == 0 {
@@ -347,19 +402,7 @@ func (s *Server) embedImages(modelName string, res *registry.ImageResources, out
 	plan.MaxBytes = s.maxImageBytes.Load()
 	plan.MaxPixels = s.maxImagePixels.Load()
 
-	// Bound each chunk by the image count, the float32-element budget, and a
-	// batch axis the graph declares statically (a batch-1 export runs one image
-	// per session run).
-	chunkSize := min(len(misses), maxImageBatchImages)
-	if limit := res.BatchCap; limit > 0 && limit < chunkSize {
-		chunkSize = limit
-	}
-	if elem := plan.ElementCount(); elem > 0 && maxImageBatchElements/elem < chunkSize {
-		chunkSize = maxImageBatchElements / elem
-		if chunkSize < 1 {
-			chunkSize = 1
-		}
-	}
+	chunkSize := imageChunkSize(len(misses), res.BatchCap, plan.ElementCount())
 
 	type preprocessed struct {
 		slot   int
@@ -391,18 +434,24 @@ func (s *Server) embedImages(modelName string, res *registry.ImageResources, out
 				}
 			}
 		}
-		if len(need) == 0 {
-			continue
-		}
-
 		out := make([]preprocessed, len(chunk))
-		workers := runtime.GOMAXPROCS(0)
-		if workers < 1 {
-			workers = 1
+		// Size decode concurrency from the largest declared image in the chunk,
+		// not from max_image_pixels: the cap is 33.5 MP even when the images are
+		// small, so sizing by it would throttle every default-config request. One
+		// header-only pass (no pixel allocation) supplies the declared size; a
+		// header error is left to plan.Tensor, which fails only that slot.
+		var largestPixels int64
+		for _, slot := range chunk {
+			cfg, _, err := imageproc.DecodeConfig(images[slot], plan.MaxPixels)
+			if err != nil {
+				continue
+			}
+			if px := int64(cfg.Width) * int64(cfg.Height); px > largestPixels {
+				largestPixels = px
+			}
 		}
-		if workers > len(chunk) {
-			workers = len(chunk)
-		}
+		budget := min(imageDecodeBudgetPerCPU*int64(registry.EffectiveNumCPU()), int64(registry.EffectiveMemoryLimit()/4))
+		workers := imageWorkers(largestPixels, budget, len(chunk))
 		sem := make(chan struct{}, workers)
 		var wg sync.WaitGroup
 		var preprocessNs atomic.Int64
@@ -444,7 +493,7 @@ func (s *Server) embedImages(modelName string, res *registry.ImageResources, out
 				tensors = append(tensors, tensors[0])
 			}
 		}
-		computed, timing, err := res.Embed(tensors, need)
+		computed, timing, err := res.Embed(ctx, tensors, need)
 		// A failed or refused run still paid its waits; only its results are lost.
 		dispatchTotal += timing.DispatchWait
 		admissionTotal += timing.AdmissionWait
@@ -534,6 +583,10 @@ func (s *Server) handleIMGMULTI(conn redcon.Conn, cmd redcon.Command) {
 	names := kw.names
 
 	fanOut := s.multiPairFanOut(n)
+	// One deadline shared by every pair, as EMB.MULTI does: a pair that cannot
+	// be admitted in time fails its slot instead of waiting without limit.
+	ctx, cancel := s.admissionContext()
+	defer cancel()
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	for w := 0; w < fanOut; w++ {
@@ -541,7 +594,7 @@ func (s *Server) handleIMGMULTI(conn redcon.Conn, cmd redcon.Command) {
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				s.processIMGMultiPair(pairs, names, results, pairOutputs, idx)
+				s.processIMGMultiPair(ctx, pairs, names, results, pairOutputs, idx)
 			}
 		}()
 	}
@@ -582,7 +635,7 @@ func (s *Server) mapUnderValuesPairs(pairs [][]byte, kw imageKeywords) error {
 	return nil
 }
 
-func (s *Server) processIMGMultiPair(pairs [][]byte, names []string, results []map[string][]byte, pairOutputs [][]registry.ImageOutput, idx int) {
+func (s *Server) processIMGMultiPair(ctx context.Context, pairs [][]byte, names []string, results []map[string][]byte, pairOutputs [][]registry.ImageOutput, idx int) {
 	model := string(pairs[idx*2])
 	data := pairs[idx*2+1]
 
@@ -618,7 +671,7 @@ func (s *Server) processIMGMultiPair(pairs [][]byte, names []string, results []m
 		failed = true
 		return
 	}
-	embeddings, attribution, errs := s.embedImages(model, res, outputs, [][]byte{data})
+	embeddings, attribution, errs := s.embedImages(ctx, model, res, outputs, [][]byte{data})
 	if len(errs) == 1 && errs[0] != nil {
 		failed = true
 		return

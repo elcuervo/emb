@@ -20,6 +20,13 @@ const (
 	autotuneShrinkAfter = 10
 )
 
+// autotuneTick is the sampler window; a variable so tests can shorten it.
+var autotuneTick = autotuneWindow
+
+// sampleCPUTimes reads the process's cumulative CPU time. It is a package var
+// so tests can drive the sampler's classification deterministically.
+var sampleCPUTimes = ProcessCPUTimes
+
 // startSampler starts the traffic sampler for a scripted model. It is a no-op
 // once started.
 func (r *ScriptResources) startSampler(cores int) {
@@ -46,7 +53,7 @@ func (r *ScriptResources) runSampler(cores int) {
 
 	ctrl := permit.NewController(r.cap, int(r.allowance.Load()), autotuneGrowAfter, autotuneShrinkAfter)
 	prev := r.sample()
-	t := time.NewTicker(autotuneWindow)
+	t := time.NewTicker(autotuneTick)
 	defer t.Stop()
 	for {
 		select {
@@ -73,7 +80,7 @@ func (r *ScriptResources) runSampler(cores int) {
 // sample reads the script path's counters and the process CPU times.
 func (r *ScriptResources) sample() permit.Sample {
 	wait, run, runs, _ := r.DispatchCounters()
-	user, sys := ProcessCPUTimes()
+	user, sys := sampleCPUTimes()
 	return permit.Sample{
 		Runs:           runs,
 		DispatchWaitUs: wait,

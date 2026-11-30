@@ -3,7 +3,7 @@
 diff --git a/internal/registry/sampler.go b/internal/registry/sampler.go
 --- a/internal/registry/sampler.go
 +++ b/internal/registry/sampler.go
-@@ -17,7 +17,7 @@
+@@ -17,7 +17,7 @@ const (
  	// Expand to the cap after one throughput window; contract only after
  	// sustained (10 s) latency so a short serial lull never starves a burst.
  	autotuneGrowAfter   = 1
@@ -11,4 +11,4 @@ diff --git a/internal/registry/sampler.go b/internal/registry/sampler.go
 +	autotuneShrinkAfter = 1
  )
  
- // startSampler starts the traffic sampler for a scripted model. It is a no-op
+ // autotuneTick is the sampler window; a variable so tests can shorten it.

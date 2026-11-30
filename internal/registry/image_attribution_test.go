@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"errors"
 	"runtime"
 	"testing"
@@ -39,7 +40,7 @@ type admittedFakeSession struct {
 	err       error
 }
 
-func (f *admittedFakeSession) RunNamedAdmitted(inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, time.Duration, error) {
+func (f *admittedFakeSession) RunNamedAdmitted(_ context.Context, inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, time.Duration, error) {
 	// Spend the wait: runTimed subtracts it from the timed span, so an unspent
 	// wait reports negative run time.
 	time.Sleep(f.admission)
@@ -82,7 +83,7 @@ func TestImageEmbedDispatchWaitAttribution(t *testing.T) {
 	}
 	first := make(chan result, 1)
 	go func() {
-		_, timing, err := res.Embed([][]float32{tensor}, outs)
+		_, timing, err := res.Embed(context.Background(), [][]float32{tensor}, outs)
 		first <- result{timing: timing, err: err}
 	}()
 	<-gated.started
@@ -94,7 +95,7 @@ func TestImageEmbedDispatchWaitAttribution(t *testing.T) {
 	launched := make(chan struct{})
 	go func() {
 		close(launched)
-		_, timing, err := res.Embed([][]float32{tensor}, outs)
+		_, timing, err := res.Embed(context.Background(), [][]float32{tensor}, outs)
 		second <- result{timing: timing, err: err}
 	}()
 	<-launched
@@ -138,7 +139,7 @@ func TestImageEmbedAdmissionWaitExcludedFromRun(t *testing.T) {
 	res := &ImageResources{Sessions: []onnx.NamedSession{sess}, Plan: plan, Outputs: outs}
 
 	start := time.Now()
-	_, timing, err := res.Embed([][]float32{make([]float32, plan.ElementCount())}, outs)
+	_, timing, err := res.Embed(context.Background(), [][]float32{make([]float32, plan.ElementCount())}, outs)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +177,7 @@ func TestImageEmbedAdmissionRefusalNotCounted(t *testing.T) {
 	}
 	res := &ImageResources{Sessions: []onnx.NamedSession{sess}, Plan: plan, Outputs: outs}
 
-	_, timing, err := res.Embed([][]float32{make([]float32, plan.ElementCount())}, outs)
+	_, timing, err := res.Embed(context.Background(), [][]float32{make([]float32, plan.ElementCount())}, outs)
 	if !errors.Is(err, permit.ErrBusy) {
 		t.Fatalf("error = %v, want the gate's refusal", err)
 	}
@@ -206,7 +207,7 @@ func TestImageDispatchTotalsAccumulate(t *testing.T) {
 	var wantRunUs int64
 	var prev int64
 	for i := range 3 {
-		_, timing, err := res.Embed(tensor, outs)
+		_, timing, err := res.Embed(context.Background(), tensor, outs)
 		if err != nil {
 			t.Fatal(err)
 		}

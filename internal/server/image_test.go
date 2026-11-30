@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -103,7 +104,7 @@ func (f *fakeImageSession) Close() error { return nil }
 // pin the admission phase instead of measuring wall time. The wait is spent, not
 // just reported: the server subtracts it from the timed run, which would go
 // negative for a wait that never happened.
-func (f *fakeImageSession) RunNamedAdmitted(inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, time.Duration, error) {
+func (f *fakeImageSession) RunNamedAdmitted(_ context.Context, inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, time.Duration, error) {
 	time.Sleep(f.admitWait)
 	out, err := f.RunNamed(inputs)
 	return out, f.admitWait, err
@@ -426,7 +427,7 @@ func TestEMBIMGBatchDimensionMismatch(t *testing.T) {
 			}
 
 			srv := New(getFreeAddr(), reg, "", "", nil)
-			results, _, errs := srv.embedImages("imgA", ir, ir.Outputs, images)
+			results, _, errs := srv.embedImages(context.Background(), "imgA", ir, ir.Outputs, images)
 
 			want := fmt.Sprintf("image output %q has batch dimension %d, want %d",
 				"embedding", tc.outBatch, tc.images)
@@ -806,10 +807,11 @@ func serveImageBatchCap(t *testing.T, batchCap int) (string, *Server, map[string
 	return addr, srv, map[string]*fakeImageSession{"imgA": fake}
 }
 
-// TestTextOnImageOnlyModelNamesMissingTokenizer proves an image-only model
-// loads without a tokenizer, serves the image surface, and answers a text
-// command with an error naming the model and the tokenizer file it wanted.
-func TestTextOnImageOnlyModelNamesMissingTokenizer(t *testing.T) {
+// TestTextOnImageOnlyModelFailsOpaque proves an image-only model loads without
+// a tokenizer and serves the image surface, while a text command answers with
+// the stable model-unavailable error: the missing-tokenizer chain (and the path
+// it names) stays in the log.
+func TestTextOnImageOnlyModelFailsOpaque(t *testing.T) {
 	const model = "../../models/minilm/model.onnx"
 	if _, err := os.Stat(model); err != nil {
 		t.Skipf("test model not present: %v (run: just download-model)", err)
@@ -858,8 +860,13 @@ func TestTextOnImageOnlyModelNamesMissingTokenizer(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		got = errorOf(t, redisCmd(t, addr, "EMB", "imgonly", "hello"))
 	}
-	if !strings.Contains(got, "imgonly") || !strings.Contains(got, "tokenizer") {
-		t.Fatalf("text on an image-only model = %q, want the model and the missing tokenizer named", got)
+	if got != "ERR model unavailable" {
+		t.Fatalf("text on an image-only model = %q, want ERR model unavailable", got)
+	}
+	for _, leak := range []string{"/", "tokenizer", "imgonly"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("reply %q discloses %q", got, leak)
+		}
 	}
 }
 

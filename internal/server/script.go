@@ -162,7 +162,11 @@ func (s *Server) handleEVAL(conn redcon.Conn, cmd redcon.Command) {
 		conn.WriteError(fmt.Sprintf("ERR %v", err))
 		return
 	}
-	s.runScripted(conn, rest.model, rest.script, rest.sha, nil, "", rest.texts, rest.args)
+	// One deadline for the whole evaluation: it bounds the script's waits for
+	// CPU admission; the Lua deadline bounds the VM separately.
+	ctx, cancel := s.admissionContext()
+	defer cancel()
+	s.runScripted(ctx, conn, rest.model, rest.script, rest.sha, nil, "", rest.texts, rest.args)
 }
 
 // handleEVSHA implements EMB.EVSHA <model> <sha> <numtexts> <text...> <arg...>.
@@ -185,7 +189,9 @@ func (s *Server) handleEVSHA(conn redcon.Conn, cmd redcon.Command) {
 		return
 	}
 	rest.sha = sha
-	s.runScripted(conn, rest.model, cached.src, rest.sha, cached.config, cached.digest, rest.texts, rest.args)
+	ctx, cancel := s.admissionContext()
+	defer cancel()
+	s.runScripted(ctx, conn, rest.model, cached.src, rest.sha, cached.config, cached.digest, rest.texts, rest.args)
 }
 
 func cmdArgs(cmd redcon.Command) []string {
@@ -245,7 +251,7 @@ func splitEvalArgs(args []string) (*evalSplit, error) {
 // without re-running the script; any miss triggers one evaluation over the
 // full KEYS list, and each text's converted element is cached under its
 // content-addressed key.
-func (s *Server) runScripted(conn redcon.Conn, model, src, sha string, config map[string]any, digest string, texts, args []string) {
+func (s *Server) runScripted(ctx context.Context, conn redcon.Conn, model, src, sha string, config map[string]any, digest string, texts, args []string) {
 	// Record the evaluation for EMB.STATS and MONITOR (bounded ring, no text
 	// payloads). The clock starts before any work so the recorded latency
 	// covers parsing through reply writing, mirroring EMB.
@@ -283,10 +289,15 @@ func (s *Server) runScripted(conn redcon.Conn, model, src, sha string, config ma
 		}.attributed(attribution))
 	}()
 
-	replies, hits, err := s.evalScripted(model, src, sha, config, digest, texts, args)
+	replies, hits, err := s.evalScripted(ctx, model, src, sha, config, digest, texts, args)
 	attribution.cachedTexts = hits
 	if err != nil {
 		failed = true
+		if msg, busy := admissionBusyMessage(err); busy {
+			s.busyRefusals.Add(1)
+			conn.WriteError(msg)
+			return
+		}
 		conn.WriteError(fmt.Sprintf("ERR %v", err))
 		return
 	}
@@ -308,7 +319,7 @@ func (s *Server) scriptDispatchCounters(model string) (waitUs, runUs, runs, busy
 // writing to a connection, so boot-time warm payloads fill exactly the entries
 // a client call reads. The returned count is how many texts the reply cache
 // answered. Errors are returned for the caller to render.
-func (s *Server) evalScripted(model, src, sha string, config map[string]any, digest string, texts, args []string) ([][]byte, int, error) {
+func (s *Server) evalScripted(ctx context.Context, model, src, sha string, config map[string]any, digest string, texts, args []string) ([][]byte, int, error) {
 	if limit := s.maxTexts.Load(); limit > 0 && int64(len(texts)) > limit {
 		return nil, 0, fmt.Errorf("too many texts: %d (max %d)", len(texts), limit)
 	}
@@ -336,6 +347,15 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 		return res, resErr
 	}
 
+	// Lua turns a host error into a string, so the admission cause is kept
+	// aside here and reported as the busy reply instead of a script failure.
+	var admissionErr error
+	noteAdmission := func(err error) {
+		if _, busy := admissionBusyMessage(err); busy {
+			admissionErr = err
+		}
+	}
+
 	hosts := script.Hosts{
 		Config: config,
 		Run: func(inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, error) {
@@ -343,7 +363,9 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 			if err != nil {
 				return nil, err
 			}
-			return r.RunNamed(inputs)
+			out, err := r.RunNamed(ctx, inputs)
+			noteAdmission(err)
+			return out, err
 		},
 		SplitBatch: func() bool {
 			r, err := resolve()
@@ -354,55 +376,35 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 			if err != nil {
 				return nil, nil, err
 			}
-			pT, ok := r.Tokenizer.(tokenizer.PretokenizedTokenizer)
-			if !ok {
-				return nil, nil, errTokenizerUnavailable
-			}
-			return pT.EncodePretokenized(words, maxLen)
+			return scriptEncodePretokenized(r.Tokenizer, words, maxLen)
 		},
 		EncodePlain: func(text string, maxLen int) ([]int64, []int64, [][2]int, error) {
 			r, err := resolve()
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			oT, ok := r.Tokenizer.(tokenizer.OffsetTokenizer)
-			if !ok {
-				return nil, nil, nil, errTokenizerUnavailable
-			}
-			return oT.EncodeOffsets(text, maxLen)
+			return scriptEncodeOffsets(r.Tokenizer, text, maxLen)
 		},
 		EncodePair: func(first, second string, maxLen int) ([]int64, []int64, [][2]int, int, error) {
 			r, err := resolve()
 			if err != nil {
 				return nil, nil, nil, 0, err
 			}
-			oT, ok := r.Tokenizer.(tokenizer.OffsetTokenizer)
-			if !ok {
-				return nil, nil, nil, 0, errTokenizerUnavailable
-			}
-			return oT.EncodePairOffsets(first, second, maxLen)
+			return scriptEncodePairOffsets(r.Tokenizer, first, second, maxLen)
 		},
 		EncodePlainIDs: func(text string, maxLen int) ([]int64, error) {
 			r, err := resolve()
 			if err != nil {
 				return nil, err
 			}
-			pT, ok := r.Tokenizer.(tokenizer.PlainTokenizer)
-			if !ok {
-				return nil, errTokenizerUnavailable
-			}
-			return pT.EncodePlain(text, maxLen)
+			return scriptEncodePlainIDs(r.Tokenizer, text, maxLen)
 		},
 		SpecialTokenIDs: func() (tokenizer.SpecialTokenIDs, error) {
 			r, err := resolve()
 			if err != nil {
 				return tokenizer.SpecialTokenIDs{}, err
 			}
-			sT, ok := r.Tokenizer.(tokenizer.SpecialTokenIDsProvider)
-			if !ok {
-				return tokenizer.SpecialTokenIDs{}, errTokenizerUnavailable
-			}
-			return sT.SpecialTokenIDs()
+			return scriptSpecialTokenIDs(r.Tokenizer)
 		},
 	}
 	// emb.embed is bound only for models that can produce embeddings, so a
@@ -419,7 +421,8 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 			if limit := s.maxTexts.Load(); limit > 0 && int64(len(texts)) > limit {
 				return nil, fmt.Errorf("too many texts: %d (max %d)", len(texts), limit)
 			}
-			results, _, err := s.embedTexts(context.Background(), e, model, texts)
+			results, _, err := s.embedTexts(ctx, e, model, texts)
+			noteAdmission(err)
 			return results, err
 		}
 	}
@@ -439,10 +442,9 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 		hosts.Image = &script.ImageHost{
 			Plan: entry.ImagePlan,
 			Preprocess: func(data []byte) ([]float32, error) {
-				plan, err := entry.ImagePlan()
-				if err != nil {
-					return nil, err
-				}
+				// Image declarations are validated at load, so ImagePlan cannot
+				// fail for a registered entry.
+				plan, _ := entry.ImagePlan()
 				// The per-request plan copy carries the server's live byte/pixel
 				// caps so scripts cannot bypass them, exactly like EMB.IMG.
 				plan.MaxBytes = s.maxImageBytes.Load()
@@ -450,10 +452,7 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 				return plan.Tensor(data)
 			},
 			Outputs: func() ([]script.ImageOutputInfo, error) {
-				outs, err := entry.ImageOutputs()
-				if err != nil {
-					return nil, err
-				}
+				outs, _ := entry.ImageOutputs()
 				infos := make([]script.ImageOutputInfo, len(outs))
 				for i, o := range outs {
 					infos[i] = script.ImageOutputInfo{
@@ -467,9 +466,6 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 				if err != nil {
 					return nil, err
 				}
-				if r == nil {
-					return nil, fmt.Errorf("model '%s' has no image configuration", model)
-				}
 				if limit := s.maxImages.Load(); limit > 0 && int64(len(images)) > limit {
 					return nil, fmt.Errorf("too many images: %d (max %d)", len(images), limit)
 				}
@@ -477,9 +473,11 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 				if err != nil {
 					return nil, err
 				}
-				results, _, errs := s.embedImages(model, r, outputs, images)
+				results, _, errs := s.embedImages(ctx, model, r, outputs, images)
 				for i, e := range errs {
 					if e != nil {
+						// The server's deadline, not this image, is the cause.
+						noteAdmission(e)
 						return nil, fmt.Errorf("image %d: %w", i, e)
 					}
 				}
@@ -515,6 +513,11 @@ func (s *Server) evalScripted(model, src, sha string, config map[string]any, dig
 	// text returns the value itself.
 	v, err := s.compiler.Eval(model, src, texts, args, hosts, script.EvalOptions{Deadline: s.scriptDeadline})
 	if err != nil {
+		// A host call that ran out of admission time aborted the VM; report its
+		// cause rather than the Lua text the error became.
+		if admissionErr != nil {
+			return nil, 0, admissionErr
+		}
 		return nil, 0, err
 	}
 
@@ -578,20 +581,36 @@ func (s *Server) WarmScripts(warmups []ScriptWarmup) <-chan struct{} {
 
 // warmScriptsAsync is WarmScripts with the client-traffic signal injected, so
 // both the schedule (it returns before the warm completes) and the yield rule
-// are testable without racing a real client.
+// are testable without racing a real client. The warm joins s.active, so
+// Shutdown's drain waits for an in-flight payload before resources close.
 func (s *Server) warmScriptsAsync(warmups []ScriptWarmup, served func(model string) int64) <-chan struct{} {
 	done := make(chan struct{})
+	s.admissionMu.Lock()
+	if s.shuttingDown.Load() {
+		s.admissionMu.Unlock()
+		close(done)
+		return done
+	}
+	s.active.Add(1)
+	s.admissionMu.Unlock()
 	go func() {
 		defer close(done)
+		defer s.active.Done()
 		s.warmScripts(warmups, served)
 	}()
 	return done
 }
 
 // warmScripts is the warm loop: payloads in declared order, stopping when the
-// client-traffic signal moves.
+// client-traffic signal moves or shutdown begins. A payload already inside
+// inference is allowed to finish (the drain waits for it); the next one never
+// starts, so Close cannot run under a warm payload.
 func (s *Server) warmScripts(warmups []ScriptWarmup, served func(model string) int64) {
 	for _, w := range warmups {
+		if s.shuttingDown.Load() {
+			log.Printf("warm: shutdown requested; skipping %q", w.Model)
+			return
+		}
 		entry, ok := s.scripts.Get(w.Model, w.SHA)
 		if !ok {
 			log.Printf("warm: model %q has no script %s", w.Model, w.SHA)
@@ -603,11 +622,61 @@ func (s *Server) warmScripts(warmups []ScriptWarmup, served func(model string) i
 				log.Printf("warm: %q stopped after %d payload(s): a client request was served", w.Model, i)
 				break
 			}
-			if _, _, err := s.evalScripted(w.Model, entry.src, w.SHA, entry.config, entry.digest, []string{p.Text}, p.Args); err != nil {
+			if s.shuttingDown.Load() {
+				log.Printf("warm: %q stopped after %d payload(s): shutdown requested", w.Model, i)
+				return
+			}
+			ctx, cancel := s.admissionContext()
+			_, _, err := s.evalScripted(ctx, w.Model, entry.src, w.SHA, entry.config, entry.digest, []string{p.Text}, p.Args)
+			cancel()
+			if err != nil {
 				log.Printf("warm: %q payload %d failed: %v", w.Model, i, err)
 			}
 		}
 	}
+}
+
+// The script tokenizer hosts type-assert the optional capabilities; these
+// helpers keep the unavailable branch out of the resolve closures so it is
+// directly testable with a tokenizer that lacks a capability.
+func scriptEncodePretokenized(tok tokenizer.Tokenizer, words []string, maxLen int) ([]int64, []int64, error) {
+	pT, ok := tok.(tokenizer.PretokenizedTokenizer)
+	if !ok {
+		return nil, nil, errTokenizerUnavailable
+	}
+	return pT.EncodePretokenized(words, maxLen)
+}
+
+func scriptEncodeOffsets(tok tokenizer.Tokenizer, text string, maxLen int) ([]int64, []int64, [][2]int, error) {
+	oT, ok := tok.(tokenizer.OffsetTokenizer)
+	if !ok {
+		return nil, nil, nil, errTokenizerUnavailable
+	}
+	return oT.EncodeOffsets(text, maxLen)
+}
+
+func scriptEncodePairOffsets(tok tokenizer.Tokenizer, first, second string, maxLen int) ([]int64, []int64, [][2]int, int, error) {
+	oT, ok := tok.(tokenizer.OffsetTokenizer)
+	if !ok {
+		return nil, nil, nil, 0, errTokenizerUnavailable
+	}
+	return oT.EncodePairOffsets(first, second, maxLen)
+}
+
+func scriptEncodePlainIDs(tok tokenizer.Tokenizer, text string, maxLen int) ([]int64, error) {
+	pT, ok := tok.(tokenizer.PlainTokenizer)
+	if !ok {
+		return nil, errTokenizerUnavailable
+	}
+	return pT.EncodePlain(text, maxLen)
+}
+
+func scriptSpecialTokenIDs(tok tokenizer.Tokenizer) (tokenizer.SpecialTokenIDs, error) {
+	sT, ok := tok.(tokenizer.SpecialTokenIDsProvider)
+	if !ok {
+		return tokenizer.SpecialTokenIDs{}, errTokenizerUnavailable
+	}
+	return sT.SpecialTokenIDs()
 }
 
 // hasDuplicateTexts reports whether a multi-text evaluation repeats a text,

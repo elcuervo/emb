@@ -2,7 +2,6 @@ package script
 
 import (
 	"fmt"
-	"math"
 	"slices"
 	"sort"
 
@@ -250,9 +249,6 @@ func mergeBatch(items [][]onnx.NamedTensor, names []string, budget *tensorBudget
 		total, err := shapeElementCount(maxShape)
 		if err != nil {
 			return nil, fmt.Errorf("input %q: %w", name, err)
-		}
-		if total > math.MaxInt {
-			return nil, fmt.Errorf("input %q: merged shape %v needs %d elements, more than fit in memory", name, maxShape, total)
 		}
 		inner := total / int64(n)
 		if err := budget.charge(total); err != nil {

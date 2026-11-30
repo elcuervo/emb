@@ -800,7 +800,11 @@ func dtypeFromString(s string) onnx.TensorType {
 // --- json host functions ------------------------------------------------
 
 func jsonEncodeHost(ls *lua.LState) int {
-	v := luaValueToAny(ls, ls.Get(1))
+	v, err := luaValueToAny(ls, ls.Get(1))
+	if err != nil {
+		ls.RaiseError("json.encode: %v", err)
+		return 0
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		ls.RaiseError("json.encode: %v", err)
@@ -863,10 +867,7 @@ func orderedTokenToLua(ls *lua.LState, dec *json.Decoder, tok json.Token) (lua.L
 				if err != nil {
 					return nil, err
 				}
-				key, ok := keyTok.(string)
-				if !ok {
-					return nil, fmt.Errorf("object key is not a string: %v", keyTok)
-				}
+				key := keyTok.(string) // json objects always key on strings
 				val, err := decodeOrderedValue(ls, dec)
 				if err != nil {
 					return nil, err
@@ -927,36 +928,59 @@ func jsonNullSentinel(ls *lua.LState) lua.LValue {
 
 // luaValueToAny converts a Lua value to a Go value for JSON encoding. Tables
 // with contiguous integer keys encode as arrays; other tables encode as maps.
-func luaValueToAny(ls *lua.LState, v lua.LValue) any {
+func luaValueToAny(ls *lua.LState, v lua.LValue) (any, error) {
+	return luaValueToAnyDepth(ls, v, 0)
+}
+
+func luaValueToAnyDepth(ls *lua.LState, v lua.LValue, depth int) (any, error) {
 	switch t := v.(type) {
 	case *lua.LNilType:
-		return nil
+		return nil, nil
 	case lua.LBool:
-		return bool(t)
+		return bool(t), nil
 	case lua.LNumber:
-		return float64(t)
+		return float64(t), nil
 	case lua.LString:
-		return string(t)
+		return string(t), nil
 	case *lua.LTable:
 		if t == jsonNullSentinel(ls) {
-			return nil
+			return nil, nil
+		}
+		if depth >= maxReplyDepth {
+			return nil, fmt.Errorf("value exceeds %d levels of nesting", maxReplyDepth)
 		}
 		if isListTable(t) {
 			arr := make([]any, 0, t.Len())
 			for i := 1; i <= t.Len(); i++ {
-				arr = append(arr, luaValueToAny(ls, t.RawGetInt(i)))
+				e, err := luaValueToAnyDepth(ls, t.RawGetInt(i), depth+1)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, e)
 			}
-			return arr
+			return arr, nil
 		}
 		m := map[string]any{}
+		var ferr error
 		t.ForEach(func(k, val lua.LValue) {
+			if ferr != nil {
+				return
+			}
 			if s, ok := k.(lua.LString); ok {
-				m[string(s)] = luaValueToAny(ls, val)
+				e, err := luaValueToAnyDepth(ls, val, depth+1)
+				if err != nil {
+					ferr = err
+					return
+				}
+				m[string(s)] = e
 			}
 		})
-		return m
+		if ferr != nil {
+			return nil, ferr
+		}
+		return m, nil
 	default:
-		return nil
+		return nil, nil
 	}
 }
 

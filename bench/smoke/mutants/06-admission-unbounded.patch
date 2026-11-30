@@ -1,10 +1,11 @@
 # assertion: admission-bounded
 # Planted regression for `bench/smoke/verify-gate.sh`; apply with `git apply`.
+diff --git a/internal/server/server.go b/internal/server/server.go
 --- a/internal/server/server.go
 +++ b/internal/server/server.go
-@@ -937,10 +937,8 @@
- 
- // admissionContext bounds how long an inference command may wait for admission.
+@@ -1040,10 +1040,8 @@ func (s *Server) embedTexts(ctx context.Context, entry *registry.ModelEntry, mod
+ // completes even if it outlives it, and a client disconnect is not observed
+ // because redcon exposes no per-connection request context.
  func (s *Server) admissionContext() (context.Context, context.CancelFunc) {
 -	if s.admissionTimeout <= 0 {
 -		return context.Background(), func() {}

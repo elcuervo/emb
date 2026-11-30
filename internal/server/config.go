@@ -71,17 +71,17 @@ func (s *Server) configParams() []configParam {
 		{
 			name: "max_texts",
 			get:  func(s *Server) string { return strconv.FormatInt(s.maxTexts.Load(), 10) },
-			set:  intCapSetter(&s.maxTexts, "max_texts"),
+			set:  gatedCapSetter(intCapSetter(&s.maxTexts, "max_texts")),
 		},
 		{
 			name: "max_pairs",
 			get:  func(s *Server) string { return strconv.FormatInt(s.maxPairs.Load(), 10) },
-			set:  intCapSetter(&s.maxPairs, "max_pairs"),
+			set:  gatedCapSetter(intCapSetter(&s.maxPairs, "max_pairs")),
 		},
 		{
 			name: "max_images",
 			get:  func(s *Server) string { return strconv.FormatInt(s.maxImages.Load(), 10) },
-			set:  intCapSetter(&s.maxImages, "max_images"),
+			set:  gatedCapSetter(intCapSetter(&s.maxImages, "max_images")),
 		},
 		{
 			name: "max_image_bytes",
@@ -91,12 +91,12 @@ func (s *Server) configParams() []configParam {
 		{
 			name: "max_image_pixels",
 			get:  func(s *Server) string { return strconv.FormatInt(s.maxImagePixels.Load(), 10) },
-			set:  int64CapSetter(&s.maxImagePixels, "max_image_pixels"),
+			set:  gatedCapSetter(int64CapSetter(&s.maxImagePixels, "max_image_pixels")),
 		},
 		{
 			name: "max_command_bytes",
 			get:  func(s *Server) string { return strconv.FormatInt(s.maxCommandBytes.Load(), 10) },
-			set:  (*Server).setConfigMaxCommandBytes,
+			set:  gatedCapSetter((*Server).setConfigMaxCommandBytes),
 		},
 		{
 			name: "shutdown_timeout",
@@ -312,6 +312,18 @@ func int64CapSetter(target *atomic.Int64, label string) func(*Server, string) er
 		}
 		target.Store(n)
 		return nil
+	}
+}
+
+// gatedCapSetter refuses a request-cap change on an exposed, unauthenticated
+// listener. Same rule as cache_file/EMB.SAVE: a client that cannot be trusted
+// with persistence must not be able to clear its own request guards.
+func gatedCapSetter(set func(*Server, string) error) func(*Server, string) error {
+	return func(s *Server, v string) error {
+		if !s.persistenceControlAllowed() {
+			return fmt.Errorf("request caps can only be changed with a configured password or a loopback-only listener")
+		}
+		return set(s, v)
 	}
 }
 

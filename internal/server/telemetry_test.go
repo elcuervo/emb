@@ -359,6 +359,14 @@ func TestTelemetryEndToEnd(t *testing.T) {
 		Endpoint: ts.URL,
 		Interval: 40 * time.Millisecond,
 	}))
+	// The first export establishes the delta baseline; the spec forbids
+	// reporting counters accumulated before it. Wait for that baseline so the
+	// requests below produce an observable positive delta.
+	select {
+	case <-hit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no export before the first request")
+	}
 	c := dial(t, addr)
 	for range 3 {
 		if reply := sendCmd(t, c, "EMB", "test", "hello"); !strings.HasPrefix(reply, "$") {

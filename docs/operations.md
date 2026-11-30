@@ -25,7 +25,7 @@ is laid out on first use, and `EMB.MODELS` reports each model's own answer:
 | `ready` | the embedding layout is decided; requests are served |
 | `loading` | the layout is being decided now, off the request path |
 | `uninitialized` | lazy and not yet asked for anything (never preloaded) |
-| `failed: …` | initialization failed; the reason follows |
+| `failed` | initialization failed; the reason is in the server log |
 
 A request for a model whose layout is undecided is answered
 `ERR not ready: model "x" is initializing` instead of waiting for calibration, so

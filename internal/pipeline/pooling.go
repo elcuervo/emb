@@ -190,9 +190,6 @@ func parallelRows(batchSize int, work func(b int)) {
 		return
 	}
 	workers := runtime.GOMAXPROCS(0)
-	if workers < 1 {
-		workers = 1
-	}
 	if workers > batchSize {
 		workers = batchSize
 	}

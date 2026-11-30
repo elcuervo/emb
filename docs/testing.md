@@ -48,19 +48,26 @@ The report prints every package plus two totals:
 
 ## The gate
 
-`coverage-floors.txt` records a floor per production package plus `TOTAL_PROD`.
-`just coverage-gate` fails, naming the package, when coverage is below its
-floor or when a production package has no recorded floor.
+`coverage-floors.txt` records a floor per production package plus `TOTAL_PROD`,
+and the bar is **100%**: a package with a 100 floor fails when any statement
+block is unexecuted, even when the percentage rounds to 100.0. The gate
+compares covered and total statement counts rather than the printed
+percentage, and it prints every uncovered `file:start,end` block for a failing
+package. Lower floors are transitional and compare the exact percentage until
+that package reaches 100. A production package with no recorded floor fails.
 
-Floors are a ratchet, not a target: set each to the measured value rounded down
-by one point so ordinary platform/toolchain jitter does not trip the gate.
-Regenerate after a clean run on the reference toolchain:
+The single exclusion is a production `main_entry.go` that holds exactly one
+top-level function, `main`; list it in `coverage-exclusions.txt`. The gate
+rejects an entry that is outside the production tree, is not named
+`main_entry.go`, defines anything besides `main`, or matches no profile block.
+Everything else must execute under a test that asserts its behavior — a test
+that only calls a function to mark it covered is not acceptable coverage.
 
-```bash
-just cover
-```
+`just coverage-selftest` proves the gate fails on an uncovered block whose
+percentage still rounds to 100.0, and that it rejects stale and non-
+`main_entry.go` exclusions.
 
-then update each line from the printed percentages. Lowering a floor requires a
+Move each floor up as its package reaches 100; lowering a floor requires a
 recorded justification in the change that does it.
 
 ## CI
@@ -82,3 +89,40 @@ and the job fails when the autotune arm's summary is absent — a green run has 
 mean the gate ran rather than skipped. What it asserts, the host-dependent
 skips, and the gate's own self-verification are documented in
 [docs/performance-validation.md](performance-validation.md).
+
+## The tiny image graph
+
+`internal/registry/image_model_test.go` builds a minimal ONNX vision model in
+the test's temp directory: `pixel_values[batch,3,8,8]` → `ReduceMean(axes=[2,3])`
+→ `pooler_output[batch,3]`, one node and no weights. It is written with the same
+hand-built protobuf writer style as `internal/onnx/external_data_test.go`, so
+the real graph path runs in CI with no download:
+
+- graph autodetection resolves the input (`pixel_values`) and size (`8`),
+- the production image pool opens a real named session,
+- `RunNamed` and `Embed` execute one batched run and return a normalized row.
+
+Real SigLIP2/CLIP/DINOv3 exports remain covered by the fixture-gated tests in
+`internal/registry/image_e2e_test.go` and `internal/server/image_e2e_test.go`;
+the tiny graph is not a substitute for those, it removes their skip from the
+default suite.
+
+## Test seams
+
+A seam is a package-level function variable whose default is the production
+call. It exists only where the failure cannot be produced deterministically —
+a process exit, a killed peer, a write fault, a scheduling race — and every seam
+has a test that replaces it and asserts the resulting error or state:
+
+| Package | Seams |
+|---|---|
+| `internal/onnx` | `libraryCandidates`/`initEnvironment` (OS candidate selection), `newSessionOptionsRaw`, `addSessionConfigEntry`, `newInt64Tensor`, `newEmptyTensor`, `namedOutputFromValue` |
+| `internal/registry` | `newNamedSession` (pool open/rollback), `imageGraphInputInfo`/`imageGraphOutputInfo`, `modelGraphInputs`/`modelGraphOutputs`, `newHubClient` (downloads), `spawnBackgroundLoad`, `procStatPath`, `systemMemory`, `hostMemory`, `processMemoryInfo`, `processTimes`, `autotuneTick`, `sampleCPUTimes` |
+| `internal/server` | `fatalf` (startup exit), `totalSystemMemory`, `openSnapshotFile`/`snapshotReadFile`/`snapshotWriteBuffer` (snapshot faults), the `scriptEncode*` capability helpers |
+| `website/repl` | `listenFor` (serve errors), `newUpstream`/`roundTripFor`, `marshalEvent`, `stdoutPipe` |
+| `internal/resp` | `dialTimeout` |
+| `internal/tokenizer` | `addedTokensFor`, `encodeProbe`, `encodePretokenizedRaw`, `pairTrimByMask` |
+
+Seams are safe because these packages have no `t.Parallel` tests that mutate
+them. A seam is never used to skip an assertion: the replacement returns the
+error or value the production path cannot be made to produce.

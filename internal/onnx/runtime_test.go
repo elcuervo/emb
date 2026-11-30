@@ -3,6 +3,9 @@ package onnx
 import (
 	"errors"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	ort "github.com/yalue/onnxruntime_go"
@@ -101,4 +104,302 @@ func TestRuntimeSessionFailedOutputCreationIsNotReused(t *testing.T) {
 			t.Fatalf("run after the failed creation[%d] = %v, want %v (data from the destroyed tensor)", i, again[i], firstCopy[i])
 		}
 	}
+}
+
+func TestLibraryCandidates(t *testing.T) {
+	darwin := []string{"onnxruntime.dylib", "libonnxruntime.dylib", "libonnxruntime.1.dylib"}
+	linux := []string{"onnxruntime.so", "libonnxruntime.so", "libonnxruntime.so.1"}
+	cases := []struct {
+		name   string
+		goos   string
+		exeDir string
+		want   []string
+	}{
+		{"darwin name probes", "darwin", "", darwin},
+		{"darwin adds the executable directory", "darwin", "/opt/emb/bin", append(append([]string{}, darwin...),
+			filepath.Join("/opt/emb/bin", "onnxruntime.dylib"),
+			filepath.Join("/opt/emb/bin", "libonnxruntime.dylib"),
+			filepath.Join("/opt/emb/bin", "libonnxruntime.1.dylib"))},
+		{"linux ignores the executable directory", "linux", "/opt/emb/bin", linux},
+		{"unknown OS has no candidates", "windows", "/opt/emb/bin", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := libraryCandidates(tc.goos, tc.exeDir); !slices.Equal(got, tc.want) {
+				t.Fatalf("libraryCandidates(%q, %q) = %v, want %v", tc.goos, tc.exeDir, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestInitFirst(t *testing.T) {
+	boom := errors.New("boom")
+	cases := []struct {
+		name       string
+		candidates []string
+		fails      int
+		wantErr    bool
+		wantTries  int
+	}{
+		{"empty list", nil, 0, false, 0},
+		{"first candidate succeeds", []string{"a", "b"}, 0, false, 1},
+		{"second candidate succeeds", []string{"a", "b"}, 1, false, 2},
+		{"all candidates fail", []string{"a", "b", "c"}, 9, true, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tries := 0
+			err := initFirst(tc.candidates, func(string) error {
+				tries++
+				if tries <= tc.fails {
+					return boom
+				}
+				return nil
+			})
+			if (err != nil) != tc.wantErr || tries != tc.wantTries {
+				t.Fatalf("initFirst(%v) = %v after %d tries, want error=%v after %d", tc.candidates, err, tries, tc.wantErr, tc.wantTries)
+			}
+			if tc.wantErr && !errors.Is(err, boom) {
+				t.Fatalf("initFirst error = %v, want the last probe error", err)
+			}
+		})
+	}
+}
+
+func TestInitEnvironment(t *testing.T) {
+	boom := errors.New("boom")
+	cases := []struct {
+		name      string
+		libPath   string
+		goos      string
+		exeDir    string
+		initFails int
+		wantPaths []string
+		wantInits int
+		wantErr   bool
+	}{
+		{"explicit library path", "/opt/ort/lib", "darwin", "", 0, []string{"/opt/ort/lib"}, 1, false},
+		{"probe succeeds after a failure", "", "linux", "", 1, []string{"onnxruntime.so", "libonnxruntime.so"}, 2, false},
+		{"all probes fail then the final init is tried", "", "linux", "", 9,
+			[]string{"onnxruntime.so", "libonnxruntime.so", "libonnxruntime.so.1"}, 4, true},
+		{"unknown OS goes straight to the final init", "", "windows", "", 1, nil, 1, true},
+		{"darwin probes the executable directory", "", "darwin", "/opt/emb/bin", 9,
+			[]string{"onnxruntime.dylib", "libonnxruntime.dylib", "libonnxruntime.1.dylib",
+				"/opt/emb/bin/onnxruntime.dylib", "/opt/emb/bin/libonnxruntime.dylib",
+				"/opt/emb/bin/libonnxruntime.1.dylib"}, 7, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			inits := 0
+			err := initEnvironment(tc.libPath, tc.goos, tc.exeDir,
+				func(p string) { paths = append(paths, p) },
+				func() error {
+					inits++
+					if inits <= tc.initFails {
+						return boom
+					}
+					return nil
+				})
+			if (err != nil) != tc.wantErr || inits != tc.wantInits || !slices.Equal(paths, tc.wantPaths) {
+				t.Fatalf("initEnvironment = %v (err=%v), inits=%d paths=%v; want err=%v, inits=%d paths=%v",
+					err, err, inits, paths, tc.wantErr, tc.wantInits, tc.wantPaths)
+			}
+		})
+	}
+}
+
+func TestNewRuntimeSessionFromBytesErrors(t *testing.T) {
+	boom := errors.New("boom")
+	ensureORT(t)
+
+	t.Run("session options", func(t *testing.T) {
+		real := newSessionOptionsRaw
+		newSessionOptionsRaw = func() (*ort.SessionOptions, error) { return nil, boom }
+		t.Cleanup(func() { newSessionOptionsRaw = real })
+
+		if _, err := NewRuntimeSessionFromBytes(nil, "", nil, nil, 1, 3, 1, 1, ExecModeSequential, true); !errors.Is(err, boom) {
+			t.Fatalf("options failure = %v, want the injected error", err)
+		}
+	})
+
+	t.Run("external initializers folder", func(t *testing.T) {
+		real := addSessionConfigEntry
+		addSessionConfigEntry = func(*ort.SessionOptions, string, string) error { return boom }
+		t.Cleanup(func() { addSessionConfigEntry = real })
+
+		_, err := NewRuntimeSessionFromBytes(nil, "/models/x/model.onnx", nil, nil, 1, 3, 1, 1, ExecModeSequential, true)
+		if !errors.Is(err, boom) || !strings.Contains(err.Error(), `setting external initializers folder "/models/x"`) {
+			t.Fatalf("folder failure = %v, want the injected error naming the folder", err)
+		}
+	})
+
+	t.Run("session creation names the model", func(t *testing.T) {
+		_, err := NewRuntimeSessionFromBytes([]byte("not onnx"), "/models/x/model.onnx", []string{"x"}, []string{"y"}, 4, 2, 1, 1, ExecModeSequential, true)
+		if err == nil || !strings.Contains(err.Error(), "/models/x") || !strings.Contains(err.Error(), "/models/x:") && !strings.Contains(err.Error(), "/models/x\"") {
+			t.Fatalf("session failure = %v, want the model path named", err)
+		}
+	})
+
+	t.Run("inline bytes session creation", func(t *testing.T) {
+		_, err := NewRuntimeSessionFromBytes([]byte("not onnx"), "", []string{"x"}, []string{"y"}, 4, 2, 1, 1, ExecModeSequential, true)
+		if err == nil || !strings.Contains(err.Error(), "creating session:") {
+			t.Fatalf("inline session failure = %v, want a creating-session error", err)
+		}
+	})
+}
+
+func TestNewSessionOptionsDefaults(t *testing.T) {
+	ensureORT(t)
+	for _, mode := range []int{ExecModeSequential, ExecModeParallel} {
+		opts, err := newSessionOptions(0, 0, mode, true)
+		if err != nil {
+			t.Fatalf("newSessionOptions(mode %d): %v", mode, err)
+		}
+		if err := opts.Destroy(); err != nil {
+			t.Fatalf("destroying options: %v", err)
+		}
+	}
+}
+
+func TestRunInputTensorErrors(t *testing.T) {
+	boom := errors.New("boom")
+	sessionWith := func(inputs ...string) *RuntimeSession { return newRuntimeSession(nil, inputs, 4, 3) }
+
+	cases := []struct {
+		name     string
+		session  *RuntimeSession
+		failCall int
+		want     string
+	}{
+		{"input_ids", sessionWith("input_ids"), 1, "creating input_ids tensor"},
+		{"attention_mask", sessionWith("input_ids", "attention_mask"), 2, "creating attention_mask tensor"},
+		{"token_type_ids", sessionWith("input_ids", "token_type_ids"), 2, "creating token_type_ids tensor"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			real := newInt64Tensor
+			calls := 0
+			newInt64Tensor = func(ort.Shape, []int64) (*ort.Tensor[int64], error) {
+				calls++
+				if calls == tc.failCall {
+					return nil, boom
+				}
+				return real(ort.NewShape(1, 4), make([]int64, 4))
+			}
+			t.Cleanup(func() { newInt64Tensor = real })
+
+			_, err := tc.session.Run(make([]int64, 4), make([]int64, 4), 1, 4, 4)
+			if !errors.Is(err, boom) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Run error = %v, want %q wrapping the injected error", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestRunPooledRankUsesConfiguredShape drives the rank-2 output branch and the
+// ORT run-error return: the real graph emits a rank-3 sequence, so a session
+// told the output is pre-pooled fails at Run after shaping [batch,dim].
+func TestRunPooledRankUsesConfiguredShape(t *testing.T) {
+	ensureORT(t)
+	const model = "../../models/minilm/model.onnx"
+	data, err := os.ReadFile(model)
+	if err != nil {
+		t.Skipf("test model not present: %v (run: just download-model)", err)
+	}
+	sess, err := NewRuntimeSessionFromBytes(data, model,
+		[]string{"input_ids", "attention_mask", "token_type_ids"}, []string{"last_hidden_state"},
+		384, 2, 1, 1, ExecModeSequential, true)
+	if err != nil {
+		t.Fatalf("opening the fixture session: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	ids := make([]int64, 4)
+	mask := make([]int64, 4)
+	for i := range mask {
+		mask[i] = 1
+	}
+	if _, err := sess.Run(ids, mask, 1, 4, 384); err == nil || !strings.Contains(err.Error(), "onnx run:") {
+		t.Fatalf("rank-2 shape against the fixture = %v, want an onnx run error", err)
+	}
+}
+
+func writeIdentityModel(t *testing.T, dims ...int64) string {
+	t.Helper()
+	node := pbStringField(nil, 1, "x")
+	node = pbStringField(node, 2, "y")
+	node = pbStringField(node, 3, "identity")
+	node = pbStringField(node, 4, "Identity")
+
+	var graph []byte
+	graph = append(graph, pbBytesField(nil, 1, node)...)
+	graph = pbStringField(graph, 2, "rank1")
+	graph = append(graph, pbBytesField(nil, 11, valueInfo("x", dims...))...)
+	graph = append(graph, pbBytesField(nil, 12, valueInfo("y", dims...))...)
+
+	model := pbVarintField(nil, 1, 8)
+	model = append(model, pbBytesField(nil, 7, graph)...)
+	opset := pbVarintField(nil, 2, 17)
+	model = append(model, pbBytesField(nil, 8, opset)...)
+
+	path := filepath.Join(t.TempDir(), "model.onnx")
+	if err := os.WriteFile(path, model, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestInferDimFallsBackFromNonSequenceOutputs(t *testing.T) {
+	ensureORT(t)
+	path := writeIdentityModel(t, 2)
+	if dim, err := InferDim(path); err == nil || dim != 0 {
+		t.Fatalf("InferDim(rank-1 outputs) = (%d, %v), want (0, error)", dim, err)
+	}
+
+	pooled := writeIdentityModel(t, 4, 7)
+	if dim, err := InferDim(pooled); err != nil || dim != 7 {
+		t.Fatalf("InferDim(rank-2 outputs) = (%d, %v), want (7, nil)", dim, err)
+	}
+
+	sequence := writeIdentityModel(t, 1, 2, 3)
+	if dim, err := InferDim(sequence); err != nil || dim != 3 {
+		t.Fatalf("InferDim(rank-3 outputs) = (%d, %v), want (3, nil)", dim, err)
+	}
+
+	out, err := GetOutputInfo(path)
+	if err != nil {
+		t.Fatalf("GetOutputInfo: %v", err)
+	}
+	if got := out["y"]; got.Rank != 1 || got.Dim != 0 {
+		t.Fatalf("rank-1 output info = %+v, want rank 1 dim 0", got)
+	}
+}
+
+func TestMetadataErrorsNameTheModel(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.onnx")
+	for name, call := range map[string]func() error{
+		"InferDim":      func() error { _, err := InferDim(missing); return err },
+		"GetInputNames": func() error { _, err := GetInputNames(missing); return err },
+		"GetInputInfo":  func() error { _, err := GetInputInfo(missing); return err },
+		"GetOutputInfo": func() error { _, err := GetOutputInfo(missing); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			if err == nil || !strings.Contains(err.Error(), "reading ONNX metadata") || !strings.Contains(err.Error(), missing) {
+				t.Fatalf("%s error = %v, want an ONNX-metadata error naming %s", name, err, missing)
+			}
+		})
+	}
+}
+
+// ensureORT joins an already-initialized runtime instead of failing, so these
+// tests do not depend on which earlier test initialized the environment.
+func ensureORT(t *testing.T) {
+	t.Helper()
+	err := InitEnvironment("")
+	if err == nil || strings.Contains(err.Error(), "already been initialized") {
+		return
+	}
+	t.Skipf("onnx runtime unavailable: %v", err)
 }

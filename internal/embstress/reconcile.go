@@ -38,7 +38,7 @@ func (d Drift) String() string {
 
 // modelStatusReady is the readiness EMB.MODELS reports for a model that can
 // serve. The server's other answers are "loading", "uninitialized" and
-// "failed: <reason>".
+// "failed" (the reason is logged server-side).
 const modelStatusReady = "ready"
 
 // Reconcile compares the configured models with what each endpoint reports and
