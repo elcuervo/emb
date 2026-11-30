@@ -41,7 +41,7 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/version" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fmt.Fprintln(w, h.version)
+		_, _ = fmt.Fprintln(w, h.version)
 		return
 	}
 	if r.URL.Path == "/meta" {

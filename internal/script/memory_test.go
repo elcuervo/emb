@@ -125,4 +125,3 @@ func TestTableConcatMatchesStockSemantics(t *testing.T) {
 		t.Fatalf("table element = %v, want the stock invalid-value error", err)
 	}
 }
-
