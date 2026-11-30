@@ -91,3 +91,17 @@ While a shutdown grace period is running, the `# Server` section SHALL include `
 #### Scenario: Normal operation and after an abort
 - **WHEN** a client sends `INFO server` to a server that is not in a grace, including one whose shutdown was aborted
 - **THEN** the reply SHALL NOT contain `shutdown_in_milliseconds`
+
+### Requirement: The unauthenticated probe omits filesystem paths
+
+The auth-exempt `INFO` reply SHALL NOT include absolute or relative filesystem paths such as `cache_snapshot_file` or `cache_restore_error`. An authenticated client SHALL continue to receive them.
+
+#### Scenario: Pre-auth INFO hides paths
+
+- **WHEN** a password is configured, a cache file is configured, and a client sends `INFO` without authenticating
+- **THEN** the reply omits `cache_snapshot_file` and `cache_restore_error`
+
+#### Scenario: Authenticated INFO keeps paths
+
+- **WHEN** the client has authenticated
+- **THEN** `INFO` reports the configured snapshot file and restore error as today

@@ -7,6 +7,8 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   HOMEBREW_NO_REQUIRE_TAP_TRUST: 1
   DOCKER_USER: ${{ vars.DOCKER_USER || 'elcuervo' }}
+  # A tag suffix marks a pre-release. Nothing moves the stable channels to it.
+  PRERELEASE: ${{ contains(github.ref_name, '-') || contains(github.ref_name, '.pre') }}
 
 on:
   release:
@@ -19,6 +21,10 @@ on:
         description: "Tag name for testing (e.g., v0.0.1-test)"
         required: false
         default: "v0.0.0-ci"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -127,7 +133,7 @@ jobs:
           mkdir -p dist/linux-amd64
           CGO_ENABLED=1 \
             CGO_CFLAGS="-I/opt/onnxruntime/include" \
-            CGO_LDFLAGS="-L/opt/libtokenizers" \
+            CGO_LDFLAGS="-L/opt/libtokenizers -Wl,-rpath,\$ORIGIN" \
             go build -ldflags="-X main.version=${TAG_NAME#v}" -o dist/linux-amd64/emb ./cmd/emb
           CGO_ENABLED=0 go build -ldflags="-X main.version=${TAG_NAME#v}" -o dist/linux-amd64/emb-top ./cmd/emb-top
           CGO_ENABLED=0 go build -ldflags="-X main.version=${TAG_NAME#v}" -o dist/linux-amd64/emb-stress ./cmd/emb-stress
@@ -145,6 +151,11 @@ jobs:
           for member in emb emb-top emb-stress emb-sidekick; do
             grep -qx "$member" /tmp/emb-members.txt || { echo "::error::$tarball is missing $member"; exit 1; }
           done
+          # The published binary must execute and report the tag.
+          check=$(mktemp -d)
+          tar xzf "$tarball" -C "$check"
+          got=$("$check/emb" -version)
+          [ "$got" = "${VNUM}" ] || { echo "::error::$tarball reports '$got', expected '${VNUM}'"; exit 1; }
 
       - uses: softprops/action-gh-release@v2
         if: github.event_name != 'workflow_dispatch'
@@ -152,6 +163,8 @@ jobs:
           tag_name: ${{ env.TAG_NAME }}
           files: dist/emb_*_linux_amd64.tar.gz
           make_latest: false
+          prerelease: ${{ env.PRERELEASE == 'true' }}
+          generate_release_notes: true
           fail_on_unmatched_files: true
 
   build-linux-arm64:
@@ -209,6 +222,13 @@ jobs:
           for member in emb emb-top emb-stress emb-sidekick; do
             grep -qx "$member" /tmp/emb-members.txt || { echo "::error::$tarball is missing $member"; exit 1; }
           done
+          # The published binary must execute and report the tag. The build job
+          # has QEMU registered, so run it in an arm64 container rather than
+          # requiring a native arm64 host.
+          check=$(mktemp -d)
+          tar xzf "$tarball" -C "$check"
+          got=$(docker run --rm --platform linux/arm64 -v "$check:/check" debian:bookworm-slim /check/emb -version)
+          [ "$got" = "${VNUM}" ] || { echo "::error::$tarball reports '$got', expected '${VNUM}'"; exit 1; }
 
       - uses: softprops/action-gh-release@v2
         if: github.event_name != 'workflow_dispatch'
@@ -216,6 +236,8 @@ jobs:
           tag_name: ${{ env.TAG_NAME }}
           files: dist/emb_*_linux_arm64.tar.gz
           make_latest: false
+          prerelease: ${{ env.PRERELEASE == 'true' }}
+          generate_release_notes: true
           fail_on_unmatched_files: true
 
   build-darwin-arm64:
@@ -272,6 +294,11 @@ jobs:
           for member in emb emb-top emb-stress emb-sidekick; do
             grep -qx "$member" /tmp/emb-members.txt || { echo "::error::$tarball is missing $member"; exit 1; }
           done
+          # The published binary must execute and report the tag.
+          check=$(mktemp -d)
+          tar xzf "$tarball" -C "$check"
+          got=$("$check/emb" -version)
+          [ "$got" = "${VNUM}" ] || { echo "::error::$tarball reports '$got', expected '${VNUM}'"; exit 1; }
 
       - uses: softprops/action-gh-release@v2
         if: github.event_name != 'workflow_dispatch'
@@ -279,7 +306,93 @@ jobs:
           tag_name: ${{ env.TAG_NAME }}
           files: dist/emb_*_darwin_arm64.tar.gz
           make_latest: false
+          prerelease: ${{ env.PRERELEASE == 'true' }}
+          generate_release_notes: true
           fail_on_unmatched_files: true
+
+  # Runs only after every artifact is published. It writes the checksum
+  # manifest the install script verifies against, then starts the published
+  # amd64 server against the minilm fixture and asserts INFO reports the tag.
+  verify-artifacts:
+    needs: [build-linux-amd64, build-linux-arm64, build-darwin-arm64]
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set tag name
+        run: echo "TAG_NAME=${{ github.event.release.tag_name || github.ref_name }}" >> $GITHUB_ENV
+
+      - name: Download the published tarballs and write checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          gh release download "$TAG_NAME" --pattern 'emb_*.tar.gz' --dir dist
+          cd dist
+          sha256sum emb_*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish the checksum manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG_NAME" dist/SHA256SUMS --clobber
+
+      - name: Cache the minilm fixture
+        uses: actions/cache@v4
+        with:
+          path: models/minilm
+          key: minilm-v1
+
+      - name: Download the minilm fixture
+        run: |
+          mkdir -p models/minilm
+          base=https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main
+          [ -s models/minilm/model.onnx ] || curl -fsSL "$base/onnx/model.onnx" -o models/minilm/model.onnx
+          [ -s models/minilm/tokenizer.json ] || curl -fsSL "$base/tokenizer.json" -o models/minilm/tokenizer.json
+          [ -s models/minilm/config.json ] || curl -fsSL "$base/config.json" -o models/minilm/config.json
+
+      - name: The published server reports the tag
+        run: |
+          set -euo pipefail
+          VNUM="${TAG_NAME#v}"
+          check=$(mktemp -d)
+          tar xzf dist/emb_*_linux_amd64.tar.gz -C "$check"
+          cat > "$check/emb-verify.yaml" <<EOF
+          listen: "127.0.0.1:16379"
+          models:
+            minilm:
+              onnx: $GITHUB_WORKSPACE/models/minilm/model.onnx
+              tokenizer: $GITHUB_WORKSPACE/models/minilm/tokenizer.json
+              preload: true
+          EOF
+          "$check/emb" -config "$check/emb-verify.yaml" &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          ready=false
+          for _ in $(seq 1 100); do
+            if (exec 3<>/dev/tcp/127.0.0.1/16379) 2>/dev/null; then ready=true; break; fi
+            sleep 0.2
+          done
+          if [ "$ready" != true ]; then echo "::error::the published server did not start"; exit 1; fi
+          exec 3<>/dev/tcp/127.0.0.1/16379
+          printf 'INFO\r\n' >&3
+          timeout 3 cat <&3 > "$check/info.txt" || true
+          exec 3<&-
+          grep -q "emb_version:${VNUM}" "$check/info.txt" || { echo "::error::INFO did not report ${VNUM}"; cat "$check/info.txt"; exit 1; }
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+          # The co-located runtime is what makes the tarball self-contained:
+          # without it, startup must fail rather than find a system copy.
+          mkdir -p "$check/no-lib"
+          mv "$check"/libonnxruntime.so* "$check/no-lib/"
+          sed 's/16379/16380/' "$check/emb-verify.yaml" > "$check/emb-nolib.yaml"
+          if "$check/emb" -config "$check/emb-nolib.yaml" > "$check/nolib.log" 2>&1; then
+            echo "::error::the published binary started without its bundled runtime"
+            exit 1
+          fi
 
   docker:
     needs: [build-linux-amd64, build-linux-arm64, build-darwin-arm64]
@@ -309,7 +422,7 @@ jobs:
           images: ${{ env.DOCKER_USER }}/emb
           tags: |
             type=semver,pattern={{version}}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ env.PRERELEASE != 'true' }}
 
       - uses: docker/build-push-action@v6
         with:
@@ -415,7 +528,14 @@ jobs:
       - uses: rubygems/configure-rubygems-credentials@main
 
       - name: Publish gem
-        run: gem push "${{ github.workspace }}/gems/emb"/emb-*.gem
+        run: |
+          VERSION=$(cat "${{ github.workspace }}/VERSION")
+          cd "${{ github.workspace }}/gems/emb"
+          if gem list -r emb --exact --all | grep -qw "$VERSION"; then
+            echo "emb $VERSION already published; skipping"
+          else
+            gem push emb-*.gem
+          fi
 
   release-emb-server:
     needs: [docker]
@@ -469,7 +589,50 @@ jobs:
           cd "${{ github.workspace }}/gems/emb-server"
           gem build emb-server.gemspec
 
+      - name: Install the built gem and run its launcher
+        run: |
+          cd "${{ github.workspace }}/gems/emb-server"
+          gem install --no-document ./emb-server-*.gem
+          mkdir -p models/minilm
+          base=https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main
+          [ -s models/minilm/model.onnx ] || curl -fsSL "$base/onnx/model.onnx" -o models/minilm/model.onnx
+          [ -s models/minilm/tokenizer.json ] || curl -fsSL "$base/tokenizer.json" -o models/minilm/tokenizer.json
+          cat > /tmp/emb-gem.yaml <<EOF
+          listen: "127.0.0.1:16379"
+          models:
+            minilm:
+              onnx: $PWD/models/minilm/model.onnx
+              tokenizer: $PWD/models/minilm/tokenizer.json
+              preload: true
+          EOF
+          emb -config /tmp/emb-gem.yaml &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          ready=false
+          for _ in $(seq 1 100); do
+            if (exec 3<>/dev/tcp/127.0.0.1/16379) 2>/dev/null; then ready=true; break; fi
+            sleep 0.2
+          done
+          [ "$ready" = true ] || { echo "::error::the installed gem launcher did not start"; exit 1; }
+          exec 3<>/dev/tcp/127.0.0.1/16379
+          printf 'INFO\r\n' >&3
+          timeout 3 cat <&3 > /tmp/emb-gem-info.txt || true
+          exec 3<&-
+          VERSION=$(cat "${{ github.workspace }}/VERSION")
+          grep -q "emb_version:${VERSION}" /tmp/emb-gem-info.txt || {
+            echo "::error::INFO did not report ${VERSION}";
+            cat /tmp/emb-gem-info.txt;
+            exit 1;
+          }
+
       - uses: rubygems/configure-rubygems-credentials@main
 
       - name: Publish gem
-        run: gem push "${{ github.workspace }}/gems/emb-server"/emb-server-*.gem
+        run: |
+          VERSION=$(cat "${{ github.workspace }}/VERSION")
+          cd "${{ github.workspace }}/gems/emb-server"
+          if gem list -r emb-server --exact --all | grep -qw "$VERSION"; then
+            echo "emb-server $VERSION already published; skipping"
+          else
+            gem push emb-server-*.gem
+          fi

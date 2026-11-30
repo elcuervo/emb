@@ -80,7 +80,7 @@ func embedAsync(b *Batcher, texts []string, out chan<- Response) {
 func TestBatcherFushesOnTokenBudget(t *testing.T) {
 	sess := &recordingSession{dim: 2}
 	tok := &gatedTok{started: make(chan struct{}, 8), allowed: make(chan struct{}, 8)}
-	b := NewBatcher(sess, tok, 2, 16, false, "mean", 100000, 100, 7, 0)
+	b := NewBatcher(sess, tok, 2, 16, false, "mean", 0, 100, 7, 0)
 	defer b.Close()
 
 	out := make(chan Response, 3)
@@ -132,7 +132,7 @@ func TestBatcherHonorsMaxBatchBeforeIdleDrain(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sess := &recordingSession{dim: 2}
-			b := NewBatcher(sess, fakeTok{}, 2, 16, false, "mean", 100000, 1, 0, tc.tokenizeWorkers)
+			b := NewBatcher(sess, fakeTok{}, 2, 16, false, "mean", 0, 1, 0, tc.tokenizeWorkers)
 			defer b.Close()
 
 			out := make(chan Response, 4)
@@ -156,9 +156,41 @@ func TestBatcherHonorsMaxBatchBeforeIdleDrain(t *testing.T) {
 	}
 }
 
+func TestBatcherWindowCoalescesAfterRun(t *testing.T) {
+	const windowMS = 100
+	sess := &gatedSession{runStarted: make(chan struct{}, 8), runRelease: make(chan struct{}, 8)}
+	sess.dim = 2
+	b := NewBatcher(sess, fakeTok{}, 2, 16, false, "mean", windowMS, 100, 0, 0)
+	defer func() { _ = b.Close() }()
+
+	out := make(chan Response, 3)
+	go embedAsync(b, []string{"a"}, out)
+	waitOn(t, sess.runStarted)
+
+	// A second request queues while the first run is in flight.
+	go embedAsync(b, []string{"b"}, out)
+	waitQueued(t, b, 1)
+	sess.runRelease <- struct{}{}
+
+	// It arrives within the window that started with the first dispatch, so it
+	// must share the next run rather than flush alone.
+	go embedAsync(b, []string{"c"}, out)
+	waitOn(t, sess.runStarted)
+	sess.runRelease <- struct{}{}
+
+	for range 3 {
+		if resp := <-out; resp.Err != nil {
+			t.Fatalf("embed failed: %v", resp.Err)
+		}
+	}
+	if len(sess.calls) != 2 || sess.calls[0].batchSize != 1 || sess.calls[1].batchSize != 2 {
+		t.Fatalf("runs = %v, want one batch of 1 and one of 2", sess.calls)
+	}
+}
+
 func TestBatcherNeverSplitsOversizedRequest(t *testing.T) {
 	sess := &recordingSession{dim: 2}
-	b := NewBatcher(sess, fakeTok{}, 2, 16, false, "mean", 100000, 100, 3, 0)
+	b := NewBatcher(sess, fakeTok{}, 2, 16, false, "mean", 0, 100, 3, 0)
 	defer b.Close()
 
 	out := make(chan Response, 1)
@@ -182,7 +214,7 @@ func TestBatcherCountOnlyMode(t *testing.T) {
 	// parks the run loop in Encode; the other two queue while it is blocked, so
 	// the idle-flush drain deterministically pairs two requests and the third
 	// flushes alone.
-	b := NewBatcher(sess, tok, 2, 16, false, "mean", 100000, 2, 0, 0)
+	b := NewBatcher(sess, tok, 2, 16, false, "mean", 0, 2, 0, 0)
 	defer b.Close()
 
 	out := make(chan Response, 3)
@@ -220,7 +252,7 @@ func TestBatcherDistributesEmbeddingsToRightRequests(t *testing.T) {
 	// Serial tokenization (tokenizeWorkers=0) plus gates pins the order: the
 	// first request parks the run loop in Encode while the other two queue
 	// behind it, so all three flush in one run at batch slots 0, 1, 2.
-	b := NewBatcher(sess, tok, 2, 16, false, "mean", 100000, 100, 6, 0)
+	b := NewBatcher(sess, tok, 2, 16, false, "mean", 0, 100, 6, 0)
 	defer b.Close()
 
 	// One result channel per request: each reply must carry its own slot's
@@ -258,7 +290,7 @@ func TestBatcherDistributesEmbeddingsToRightRequests(t *testing.T) {
 
 func TestBatcherTokenizeErrorIsolation(t *testing.T) {
 	sess := &recordingSession{dim: 2}
-	b := NewBatcher(sess, errTok{}, 2, 16, false, "mean", 100000, 100, 5, 0)
+	b := NewBatcher(sess, errTok{}, 2, 16, false, "mean", 0, 100, 5, 0)
 	defer b.Close()
 
 	out := make(chan Response, 1)
@@ -346,7 +378,7 @@ func TestAsyncTokenizerOverlapsWork(t *testing.T) {
 		sess := &gatedSession{runStarted: make(chan struct{}, 8), runRelease: make(chan struct{}, 8)}
 		sess.dim = 2
 		tok := &gatedTok{started: make(chan struct{}, 8), allowed: make(chan struct{}, 8)}
-		b := NewBatcher(sess, tok, 2, 16, false, "mean", 100000, 100, 1, 1)
+		b := NewBatcher(sess, tok, 2, 16, false, "mean", 0, 100, 1, 1)
 		defer b.Close()
 
 		out := make(chan Response, 3)
@@ -388,7 +420,7 @@ func TestAsyncTokenizerOverlapsWork(t *testing.T) {
 		sess := &gatedSession{runStarted: make(chan struct{}, 8), runRelease: make(chan struct{}, 8)}
 		sess.dim = 2
 		tok := &gatedTok{started: make(chan struct{}, 8), allowed: make(chan struct{}, 8)}
-		b := NewBatcher(sess, tok, 2, 16, false, "mean", 100000, 100, 1, 0)
+		b := NewBatcher(sess, tok, 2, 16, false, "mean", 0, 100, 1, 0)
 		defer b.Close()
 
 		out := make(chan Response, 3)
@@ -437,4 +469,32 @@ func TestAsyncTokenizerOverlapsWork(t *testing.T) {
 			t.Fatalf("expected 3 runs (budget 1), got %d: %v", len(sess.calls), sess.calls)
 		}
 	})
+}
+
+func TestBatcherWindowFlushesAtMaxBatch(t *testing.T) {
+	sess := &gatedSession{runStarted: make(chan struct{}, 8), runRelease: make(chan struct{}, 8)}
+	sess.dim = 2
+	// A 200ms window with maxBatch 1: the queued follower must flush as soon as
+	// the bound is reached, not wait out the window.
+	b := NewBatcher(sess, fakeTok{}, 2, 16, false, "mean", 200, 1, 0, 0)
+	defer func() { _ = b.Close() }()
+
+	out := make(chan Response, 2)
+	go embedAsync(b, []string{"a"}, out)
+	waitOn(t, sess.runStarted)
+	go embedAsync(b, []string{"b"}, out)
+	waitQueued(t, b, 1)
+	sess.runRelease <- struct{}{}
+
+	select {
+	case <-sess.runStarted:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("maxBatch did not flush before the window elapsed")
+	}
+	sess.runRelease <- struct{}{}
+	for range 2 {
+		if resp := <-out; resp.Err != nil {
+			t.Fatalf("embed failed: %v", resp.Err)
+		}
+	}
 }

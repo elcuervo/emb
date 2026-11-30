@@ -120,7 +120,10 @@ func TestLibraryCandidates(t *testing.T) {
 			filepath.Join("/opt/emb/bin", "onnxruntime.dylib"),
 			filepath.Join("/opt/emb/bin", "libonnxruntime.dylib"),
 			filepath.Join("/opt/emb/bin", "libonnxruntime.1.dylib"))},
-		{"linux ignores the executable directory", "linux", "/opt/emb/bin", linux},
+		{"linux adds the executable directory", "linux", "/opt/emb/bin", append(append([]string{}, linux...),
+			filepath.Join("/opt/emb/bin", "onnxruntime.so"),
+			filepath.Join("/opt/emb/bin", "libonnxruntime.so"),
+			filepath.Join("/opt/emb/bin", "libonnxruntime.so.1"))},
 		{"unknown OS has no candidates", "windows", "/opt/emb/bin", nil},
 	}
 	for _, tc := range cases {
@@ -129,6 +132,29 @@ func TestLibraryCandidates(t *testing.T) {
 				t.Fatalf("libraryCandidates(%q, %q) = %v, want %v", tc.goos, tc.exeDir, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestExecutableDirFollowsSymlinks(t *testing.T) {
+	realDir := t.TempDir()
+	real := filepath.Join(realDir, "emb")
+	if err := os.WriteFile(real, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := t.TempDir()
+	link := filepath.Join(linkDir, "emb")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	orig := executablePath
+	executablePath = func() (string, error) { return link, nil }
+	t.Cleanup(func() { executablePath = orig })
+	wantDir, err := filepath.EvalSymlinks(realDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := executableDir(); got != wantDir {
+		t.Fatalf("executableDir() = %q, want the symlink target's dir %q", got, wantDir)
 	}
 }
 
@@ -187,6 +213,10 @@ func TestInitEnvironment(t *testing.T) {
 			[]string{"onnxruntime.dylib", "libonnxruntime.dylib", "libonnxruntime.1.dylib",
 				"/opt/emb/bin/onnxruntime.dylib", "/opt/emb/bin/libonnxruntime.dylib",
 				"/opt/emb/bin/libonnxruntime.1.dylib"}, 7, true},
+		{"explicit library path fails", "/opt/ort/lib", "darwin", "", 1, []string{"/opt/ort/lib"}, 1, true},
+		{"probes fail then the final init succeeds", "", "linux", "", 3,
+			[]string{"onnxruntime.so", "libonnxruntime.so", "libonnxruntime.so.1"}, 4, false},
+		{"unknown OS final init succeeds", "", "windows", "", 0, nil, 1, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -402,4 +432,13 @@ func ensureORT(t *testing.T) {
 		return
 	}
 	t.Skipf("onnx runtime unavailable: %v", err)
+}
+
+func TestExecutableDirUnavailable(t *testing.T) {
+	orig := executablePath
+	executablePath = func() (string, error) { return "", errors.New("no executable") }
+	t.Cleanup(func() { executablePath = orig })
+	if got := executableDir(); got != "" {
+		t.Fatalf("executableDir() = %q, want empty", got)
+	}
 }

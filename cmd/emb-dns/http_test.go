@@ -15,7 +15,7 @@ import (
 func newTestHandler(t *testing.T, tweak func(*Config)) (*Service, http.Handler) {
 	t.Helper()
 	service, _ := newTestService(t, tweak)
-	return service, NewHTTPHandler(service)
+	return service, NewHTTPHandler(service, "test")
 }
 
 func get(t *testing.T, handler http.Handler, path string, headers map[string]string) *httptest.ResponseRecorder {
@@ -192,7 +192,7 @@ func TestAnUnreadyServiceSaysSo(t *testing.T) {
 		t.Fatalf("LoadBytes: %v", err)
 	}
 	service := NewService(testConfig(), vocab, newFakeEmbedder())
-	handler := NewHTTPHandler(service)
+	handler := NewHTTPHandler(service, "test")
 
 	if w := get(t, handler, "/healthz", nil); w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("an unready health route answered %d, want 503", w.Code)
@@ -236,7 +236,7 @@ func TestMetadataIsReadFromTheService(t *testing.T) {
 		t.Fatalf("BuildIndex: %v", err)
 	}
 	var other map[string]any
-	if err := json.Unmarshal(get(t, NewHTTPHandler(bigger), "/meta", nil).Body.Bytes(), &other); err != nil {
+	if err := json.Unmarshal(get(t, NewHTTPHandler(bigger, "test"), "/meta", nil).Body.Bytes(), &other); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
 	if other["entries"] != float64(5) {
@@ -246,7 +246,7 @@ func TestMetadataIsReadFromTheService(t *testing.T) {
 
 func TestStatisticsSeparateRefusalsFromFailures(t *testing.T) {
 	service, fake := newTestService(t, nil)
-	handler := NewHTTPHandler(service)
+	handler := NewHTTPHandler(service, "test")
 	get(t, handler, "/shark.dns.emb.is", nil)
 	get(t, handler, "/-.dns.emb.is", nil)
 	fake.compErr = errTestUpstream
@@ -370,5 +370,16 @@ func TestAMixedNameIsRefusedAsABadRequest(t *testing.T) {
 	}
 	if body := w.Body.String(); !strings.Contains(body, "mixed") {
 		t.Fatalf("the refusal does not name the reason: %q", body)
+	}
+}
+
+func TestVersionRouteReportsTheBuild(t *testing.T) {
+	_, handler := newTestHandler(t, nil)
+	w := get(t, handler, "/version", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	if got := strings.TrimSpace(w.Body.String()); got != "test" {
+		t.Fatalf("version = %q, want the injected build version", got)
 	}
 }

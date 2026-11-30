@@ -2,7 +2,9 @@
 
 ## Purpose
 Establishes which hosts may produce trustworthy performance evidence, records every measured run as a comparable bundle, and defines the two-tier reference performance test — a per-change smoke gate and a per-host reference run — that keeps the autotune behaviour and the scripted-inference throughput from regressing.
+
 ## Requirements
+
 ### Requirement: Validation host contract
 Before any measurement, the validation tooling SHALL determine whether a host may produce reference performance evidence, reporting its architecture, effective CPU allowance and the source of that allowance, memory limit, and sampled CPU steal and throttle deltas, together with the server's own detected budget. It SHALL return a qualified or unqualified verdict and SHALL name the property that failed when unqualified.
 
@@ -146,3 +148,18 @@ The gate SHALL be verified to fail on planted regressions before it is relied on
 - **WHEN** a pull request changes the gate, the admission path, the autotuner, or the scripted runtime
 - **THEN** the sweep SHALL be executed as part of the change's required checks
 
+### Requirement: Per-change budgets are enforced by CI
+
+The latency, memory, and throughput-scaling budgets SHALL be enforced by a required CI check, so a regression fails a pull request rather than only a manual run.
+
+#### Scenario: Budget regression fails the pull request
+
+- **WHEN** a change pushes a budgeted measurement beyond its tolerance
+- **THEN** the required CI check SHALL fail
+- **AND** it SHALL name the exceeded budget
+
+#### Scenario: Unqualified host does not gate absolute numbers
+
+- **WHEN** the check runs on a host that fails the validation host contract
+- **THEN** absolute numbers SHALL NOT gate
+- **AND** the check SHALL report the host as unqualified

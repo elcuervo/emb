@@ -76,7 +76,7 @@ steps in `just all` may fail to find the ORT library).
 | `just bench-cache-size size="auto"` | server with `-cache <size>` + `redis-benchmark` hit path |
 | `just website-presets` / `website-presets-check` | rewrite / verify the sandbox preset SHA1s stamped into the site (CI runs `--check`) |
 | `just bench-ruby config="bench-cpu-partition.yaml"` | CPU-partitioned client harness (`app_cpus`/`bench_cpus` vars, taskset on Linux) |
-| `just version` / `tag` / `release` | read/bump VERSION, tag, release artifacts |
+| `just version` / `tag` / `release` | read/bump VERSION, tag and push the tag |
 | `just clean` | remove `bin/` |
 
 Equivalent direct commands (inside the dev shell):

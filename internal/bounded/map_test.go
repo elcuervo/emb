@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCapAndDeterministicEviction(t *testing.T) {
@@ -117,4 +118,157 @@ func TestPutCreatesAndOverwrites(t *testing.T) {
 	if n := m.Len("b"); n != 1 {
 		t.Fatalf("Len = %d, want 1", n)
 	}
+}
+
+// TestDistinctKeysCompileConcurrently pins the reason the map lock is not held
+// across create: different keys must not serialize.
+func TestDistinctKeysCompileConcurrently(t *testing.T) {
+	m := New[string](4)
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, key := range []string{"a", "b"} {
+		key := key
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m.GetOrCreate("bucket", key, func() (string, error) {
+				started <- struct{}{}
+				<-release
+				return key, nil
+			})
+		}()
+	}
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("distinct keys serialized on the map lock")
+		}
+	}
+	close(release)
+	wg.Wait()
+	m.mu.Lock()
+	pending := len(m.pending)
+	m.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("%d in-flight entries left after completion", pending)
+	}
+}
+
+func TestPendingOverflowCompilesInline(t *testing.T) {
+	m := New[string](1)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.GetOrCreate("b", "a", func() (string, error) {
+			close(started)
+			<-release
+			return "a", nil
+		})
+	}()
+	<-started
+	// The bucket's in-flight cap is one, so the second key must not wait on it.
+	if v, _, err := m.GetOrCreate("b", "b", func() (string, error) { return "b", nil }); err != nil || v != "b" {
+		t.Fatalf("inline create = %q, %v", v, err)
+	}
+	close(release)
+	<-done
+	m.mu.Lock()
+	pending := len(m.pending)
+	m.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("%d in-flight entries left", pending)
+	}
+}
+
+func TestPendingErrorIsSharedWithWaiters(t *testing.T) {
+	m := New[int](4)
+	boom := errors.New("boom")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = m.GetOrCreate("b", "k", func() (int, error) {
+			close(started)
+			<-release
+			return 0, boom
+		})
+	}()
+	<-started
+	errs := make(chan error, 1)
+	go func() {
+		_, _, err := m.GetOrCreate("b", "k", func() (int, error) {
+			t.Error("waiter ran create")
+			return 0, nil
+		})
+		errs <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	close(release)
+	<-done
+	if err := <-errs; !errors.Is(err, boom) {
+		t.Fatalf("waiter err = %v, want the creator's error", err)
+	}
+}
+
+func TestPendingSuccessIsSharedWithWaiters(t *testing.T) {
+	m := New[string](4)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = m.GetOrCreate("b", "k", func() (string, error) {
+			close(started)
+			<-release
+			return "v", nil
+		})
+	}()
+	<-started
+	values := make(chan string, 1)
+	go func() {
+		v, existed, err := m.GetOrCreate("b", "k", func() (string, error) {
+			t.Error("waiter ran create")
+			return "", nil
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		if !existed {
+			t.Error("waiter did not report the created value")
+		}
+		values <- v
+	}()
+	time.Sleep(10 * time.Millisecond)
+	close(release)
+	<-done
+	if v := <-values; v != "v" {
+		t.Fatalf("waiter value = %q", v)
+	}
+}
+
+func TestPendingOverflowCreateError(t *testing.T) {
+	m := New[int](1)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = m.GetOrCreate("b", "a", func() (int, error) {
+			close(started)
+			<-release
+			return 1, nil
+		})
+	}()
+	<-started
+	boom := errors.New("boom")
+	if _, _, err := m.GetOrCreate("b", "b", func() (int, error) { return 0, boom }); !errors.Is(err, boom) {
+		t.Fatalf("inline create err = %v", err)
+	}
+	close(release)
+	<-done
 }

@@ -649,14 +649,14 @@ func embStart(t *testing.T, opts embArmOptions) *embArm {
 		}
 	}
 	reg.SetModelCount(len(models))
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", opts.cache, nil, WithAdmissionTimeout(opts.admission))
 	// A lazy arm leaves the server not-ready until a request drives the load
 	// through ResolveReady, exactly as cmd/emb does when LayoutsDecided is false.
 	if !opts.lazy {
 		srv.SetReady()
 	}
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() {
 		_ = srv.Close()
 		_ = reg.Close()

@@ -2,7 +2,9 @@
 
 ## Purpose
 The embedding cache: a byte-budgeted LRU store of text and image embeddings so repeated requests skip inference, with hit/miss/eviction metrics, model-scoped invalidation, and snapshot persistence. The cache retains only what fits its budget and never serves a value that no longer matches the model that produced it.
+
 ## Requirements
+
 ### Requirement: Cache configuration
 
 The server SHALL accept a cache configuration via the YAML `cache` field or the `-cache` CLI flag. The value SHALL be a string: empty (disabled), `"auto"` (auto-tune), a human-readable size (e.g., `"1GB"`, `"256MB"`), or a percentage of total system RAM (e.g., `"25%"`).
@@ -199,3 +201,18 @@ The cache SHALL store image embeddings keyed by `img:<model>:<content-hash>`, wh
 - **GIVEN** a batch inference that produced many rows in one backing buffer
 - **WHEN** exactly one row is stored in the cache
 - **THEN** the memory the cache retains SHALL be proportional to that row, not to the whole batch
+
+### Requirement: Snapshots do not stall the hit path
+
+Capturing a cache snapshot SHALL NOT block cache hits or evictions for the duration of a full traversal of the cache.
+
+#### Scenario: Hits continue during a snapshot
+
+- **WHEN** a snapshot is taken while clients are issuing cache hits
+- **THEN** the hits SHALL succeed while the snapshot is being captured
+- **AND** the snapshot SHALL contain a consistent view of the entries
+
+#### Scenario: Concurrent hits do not wait for the traversal
+
+- **WHEN** the cache holds its maximum entry count and a snapshot runs
+- **THEN** concurrent hits SHALL NOT wait for the traversal to complete

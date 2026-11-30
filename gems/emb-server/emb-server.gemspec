@@ -23,7 +23,7 @@ Gem::Specification.new do |spec|
   ]
 
   spec.bindir = 'bin'
-  spec.executables = ['emb', 'emb-top', 'emb-stress']
+  spec.executables = %w[emb emb-top emb-stress]
   spec.require_paths = ['lib']
 
   spec.add_dependency 'onnxruntime', '~> 0.11'

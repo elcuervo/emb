@@ -103,7 +103,7 @@ func TestScriptEvaluationAdmitsQuarantineBeforeLookup(t *testing.T) {
 	entry := &registry.ModelEntry{Name: "m", Dim: -1}
 	reg.Add("m", entry)
 
-	srv := New(getFreeAddr(), reg, "", "1GB", nil)
+	srv := New("127.0.0.1:0", reg, "", "1GB", nil)
 	const src = `return "fresh"`
 	sha, err := srv.PreloadScript("m", src)
 	if err != nil {
@@ -152,7 +152,7 @@ func TestScriptEvaluationAdmitsQuarantineBeforeLookup(t *testing.T) {
 func TestScriptEvaluationWithoutPersistence(t *testing.T) {
 	reg := registry.New()
 	reg.Add("m", &registry.ModelEntry{Name: "m", Dim: -1})
-	srv := New(getFreeAddr(), reg, "", "1GB", nil)
+	srv := New("127.0.0.1:0", reg, "", "1GB", nil)
 	sha, err := srv.PreloadScript("m", `return "fresh"`)
 	if err != nil {
 		t.Fatal(err)

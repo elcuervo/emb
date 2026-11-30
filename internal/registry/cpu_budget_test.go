@@ -197,6 +197,7 @@ var _ onnx.Session = budgetTestSession{}
 // record) runs exactly as production runs it; the seams make the sessions fake.
 func policyRegistry(t *testing.T, budget string, calibrate *bool, session func() onnx.Session, cfg config.ModelConfig) (*Registry, *ModelEntry) {
 	t.Helper()
+	requireMinilm(t)
 	initORT(t)
 	origTok, origRT := newTokenizer, newRuntimeSession
 	t.Cleanup(func() { newTokenizer, newRuntimeSession = origTok, origRT })

@@ -146,6 +146,7 @@ func (b *Bridge) Handler() http.Handler {
 	mux.HandleFunc("/api/health", b.handleHealth)
 	mux.HandleFunc("/api/ready", b.handleReady)
 	mux.HandleFunc("/api/presets", b.handlePresets)
+	mux.HandleFunc("/api/status", b.handleStatus)
 	mux.HandleFunc("/api/exec", b.handleExec)
 	mux.HandleFunc("/api/stats", b.handleStatsStream)
 	mux.HandleFunc("/stats", b.handleStats)
@@ -227,6 +228,25 @@ func (b *Bridge) handlePresets(w http.ResponseWriter, r *http.Request) {
 	if !b.allowCORS(w, r) {
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"presets": b.presetList()})
+}
+
+// handleStatus is the read-only deployment probe: the version the upstream
+// reports and the preset digests the bridge is actually serving.
+func (b *Bridge) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if !b.allowCORS(w, r) {
+		return
+	}
+	payload := map[string]any{"presets": b.presetList()}
+	if version, err := b.serverVersion(); err != nil {
+		payload["version_error"] = err.Error()
+	} else {
+		payload["version"] = version
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (b *Bridge) presetList() []presetInfo {
 	list := make([]presetInfo, 0)
 	for model, digests := range b.presets {
 		for sha, name := range digests {
@@ -239,7 +259,24 @@ func (b *Bridge) handlePresets(w http.ResponseWriter, r *http.Request) {
 		}
 		return list[i].Name < list[j].Name
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"presets": list})
+	return list
+}
+
+// serverVersion reads the deployed server's emb_version from its INFO reply.
+func (b *Bridge) serverVersion() (string, error) {
+	rep, _, err := b.roundTrip([]string{"INFO"}, 2)
+	if err != nil {
+		return "", err
+	}
+	if rep.Type != '$' || rep.Nil {
+		return "", fmt.Errorf("INFO reply had type %q", rep.Type)
+	}
+	for _, line := range strings.Split(rep.Str, "\r\n") {
+		if version, ok := strings.CutPrefix(line, "emb_version:"); ok {
+			return version, nil
+		}
+	}
+	return "", fmt.Errorf("INFO did not report emb_version")
 }
 
 type presetInfo struct {

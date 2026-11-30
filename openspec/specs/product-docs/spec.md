@@ -380,3 +380,19 @@ section SHALL be introduced.
 
 - **WHEN** the section explains how a Fargate fleet's addresses are discovered
 - **THEN** it states that a Service Connect client alias resolves to the proxy inside the watching task's own task rather than to the peers, so a name of that form is monitored as one node and not as the fleet, and it names the query that tells an absent name from a zone this VPC cannot see
+
+### Requirement: Documentation matches the implemented surface
+
+The reference documentation SHALL describe only hardware and configuration the binary implements, and SHALL list every configuration key the parser accepts.
+
+#### Scenario: Undocumented key
+
+- **WHEN** the configuration parser accepts a model key
+- **THEN** the reference table and full example SHALL document it
+- **AND** a docs check SHALL fail when a key is missing
+
+#### Scenario: Unimplemented capability claim
+
+- **WHEN** the documentation claims a hardware or execution mode
+- **THEN** a check SHALL confirm the binary implements it
+- **AND** an unsupported claim SHALL be treated as a documentation defect

@@ -65,9 +65,9 @@ func serveScriptTest(t *testing.T, cacheCfg string, opts ...Option) (string, *Se
 	reg.Add("block", &registry.ModelEntry{Pool: blockPool, Dim: 4, Name: "block"})
 	t.Cleanup(func() { close(gate) })
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", cacheCfg, nil, opts...)
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() { srv.Close() })
 	time.Sleep(50 * time.Millisecond)
 	return addr, srv

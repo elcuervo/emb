@@ -294,3 +294,52 @@ under an older surface.
   capability is absent
 - **THEN** the script can report its own error instead of the server refusing to
   evaluate it
+
+### Requirement: Reply conversion depth is bounded
+
+Lua value conversion SHALL be depth-bounded: a value nested deeper than 200 tables or arrays — including a table that contains itself — SHALL be rejected with an error instead of being recursed into, so no script reply or `json.encode` call can exhaust the Go stack. Values within the bound SHALL convert exactly as before.
+
+#### Scenario: Cyclic table is rejected
+
+- **WHEN** a script returns a table that contains itself (`local t={} t[1]=t return t`)
+- **THEN** the request replies with an error and the process keeps serving
+
+#### Scenario: Deep but bounded nesting converts
+
+- **WHEN** a script returns a table nested within the bound
+- **THEN** the reply converts exactly as before
+
+### Requirement: Scripted inference is bounded by the admission deadline
+
+Host inference invoked from a script (`emb.embed`, `emb.run`, `emb.run_batch`, `emb.image.embed`) SHALL run under the command's admission context, so `admission_timeout` bounds its wait for CPU admission exactly as it does for `EMB`. The wall-clock deadline SHALL continue to bound VM execution. An admitted run SHALL still complete, as documented.
+
+#### Scenario: Scripted embed cannot wait past admission_timeout
+
+- **WHEN** `admission_timeout` is set, the CPU gate is saturated, and a script calls `emb.embed`
+- **THEN** the gate wait ends at the deadline and the request replies with the busy admission error
+
+#### Scenario: Admitted work still finishes
+
+- **WHEN** the gate admits a scripted run before the deadline
+- **THEN** the run completes even if it outlives `admission_timeout`
+
+### Requirement: Plain-data memory is bounded
+
+Each script evaluation SHALL be bounded in the memory its plain Lua data can consume, independently of the tensor-element budget and the wall-clock deadline. Exceeding the bound SHALL fail only that evaluation.
+
+#### Scenario: Large string allocation is rejected
+
+- **WHEN** a script builds a string far larger than the per-evaluation memory budget
+- **THEN** that request SHALL reply with an execution error
+- **AND** the server SHALL continue serving other requests
+
+#### Scenario: Growing table is rejected
+
+- **WHEN** a script grows a table beyond the per-evaluation memory budget
+- **THEN** that request SHALL reply with an execution error
+- **AND** the process SHALL remain within its memory bound
+
+#### Scenario: Normal scripts are unaffected
+
+- **WHEN** a script's plain data stays within the budget
+- **THEN** the evaluation SHALL complete with its normal reply

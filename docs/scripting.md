@@ -190,8 +190,12 @@ requires in practice:
   a large tensor element-by-element in Lua is the single biggest avoidable cost
   in a script.
 - **Limits.** Each evaluation is bounded by a wall-clock deadline, a call-stack
-  depth limit, a script-size cap, and a per-evaluation tensor-element budget
-  (inputs and outputs both count). Returned values — both the RESP reply and
+  depth limit, a script-size cap, a per-evaluation tensor-element budget
+  (inputs and outputs both count), and a plain-data budget (64 MiB and
+  1,000,000 allocation-heavy operations by default, overridable through
+  `EvalOptions`). The plain-data budget charges `string.rep`, `table.insert`,
+  and `table.concat` before they allocate, so a small script cannot request a
+  process-killing string or table. Returned values — both the RESP reply and
   `json.encode` — may nest at most 200 levels; a deeper or cyclic table fails
   that request instead of exhausting the stack. Exceeding a bound fails only
   that request. Scripted commands count toward `max_concurrent_requests`.

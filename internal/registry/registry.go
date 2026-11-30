@@ -254,8 +254,12 @@ type ScriptResources struct {
 // a run admitted before the deadline completes.
 func (r *ScriptResources) RunNamed(ctx context.Context, inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, error) {
 	waitStart := time.Now()
-	sess := r.pool.Acquire()
+	sess, err := r.pool.AcquireContext(ctx)
 	r.dispatchWaitUs.Add(time.Since(waitStart).Microseconds())
+	if err != nil {
+		return nil, err
+	}
+	defer r.pool.Release(sess)
 	runStart := time.Now()
 	out, waited, err := runNamedAdmitted(ctx, sess, inputs)
 	// The wait at the CPU gate is not run time, and a run admission never
@@ -264,7 +268,6 @@ func (r *ScriptResources) RunNamed(ctx context.Context, inputs []onnx.NamedTenso
 		r.runs.Add(1)
 	}
 	r.runUs.Add((time.Since(runStart) - waited).Microseconds())
-	r.pool.Release(sess)
 	return out, err
 }
 

@@ -90,3 +90,53 @@ The macOS binary SHALL use `@loader_path` to find `libonnxruntime.dylib` so it r
 - **GIVEN** a macOS release binary
 - **WHEN** `otool -L emb` is run
 - **THEN** the `libonnxruntime.dylib` entry SHALL reference `@loader_path/libonnxruntime.dylib`
+
+### Requirement: Published artifacts are smoke-tested
+
+Every published release artifact SHALL be downloaded and executed after the release build, and the release SHALL fail if an artifact cannot start or reports a version other than the release tag.
+
+#### Scenario: Tarball starts and reports its tag
+
+- **WHEN** a release build publishes a tarball
+- **THEN** the workflow SHALL extract it, run `emb -version`, and assert the reported version equals the tag
+
+#### Scenario: A broken artifact fails the release
+
+- **WHEN** an artifact fails to start or reports the wrong version
+- **THEN** the release SHALL fail before the gem-publish jobs run
+
+### Requirement: Release checksums are published and verified
+
+Each release SHALL publish a checksum manifest covering every tarball, and the install script SHALL verify the downloaded tarball against it before extraction.
+
+#### Scenario: Install verifies the download
+
+- **WHEN** the install script downloads a tarball
+- **THEN** it SHALL verify the tarball's checksum against the published manifest
+- **AND** it SHALL abort without extracting on a mismatch
+
+#### Scenario: Release without a manifest fails closed
+
+- **WHEN** the resolved release has no checksum manifest
+- **THEN** the install script SHALL fail with a clear error unless the user explicitly opts out of verification
+
+### Requirement: Linux binary resolves a co-located runtime
+
+A Linux `emb` binary SHALL locate `libonnxruntime.so*` placed beside the executable, so a tarball extracted into an arbitrary directory runs without a system-installed runtime or a loader configuration step.
+
+#### Scenario: Extracted Linux tarball runs
+
+- **WHEN** a Linux tarball is extracted into an empty directory
+- **AND** `./emb -version` is run from that directory
+- **THEN** the command SHALL succeed without `LD_LIBRARY_PATH` or a system runtime install
+
+#### Scenario: Explicit runtime path still wins
+
+- **WHEN** `-ort-lib` names a directory containing the runtime
+- **THEN** the binary SHALL load the runtime from that directory
+- **AND** it SHALL take precedence over the co-located copy
+
+#### Scenario: Missing runtime is reported clearly
+
+- **WHEN** no runtime can be found beside the binary or on the loader path
+- **THEN** startup SHALL fail with an error naming the searched locations and the `-ort-lib` remedy

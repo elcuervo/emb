@@ -3,6 +3,7 @@ package registry
 import (
 	"bytes"
 	"context"
+	"errors"
 	"runtime"
 	"testing"
 	"time"
@@ -55,7 +56,8 @@ func waitPoolWaiter(t *testing.T) {
 	buf := make([]byte, 1<<20)
 	for time.Now().Before(deadline) {
 		n := runtime.Stack(buf, true)
-		if bytes.Contains(buf[:n], []byte("permit.(*Pool[")) && bytes.Contains(buf[:n], []byte("]).Acquire(")) {
+		if bytes.Contains(buf[:n], []byte("permit.(*Pool[")) &&
+			(bytes.Contains(buf[:n], []byte("]).Acquire(")) || bytes.Contains(buf[:n], []byte("]).AcquireContext("))) {
 			return
 		}
 		time.Sleep(time.Millisecond)
@@ -218,5 +220,16 @@ func TestOversubscribedThreadsWarns(t *testing.T) {
 	within := &ModelEntry{Name: "minilm", cfg: config.ModelConfig{Dim: 384, Pooling: "mean"}}
 	if got := OversubscribedThreads([]*ModelEntry{within}, 10); got != nil {
 		t.Fatalf("within-budget config warned: %+v", got)
+	}
+}
+
+func TestScriptRunNamedHonorsCanceledLease(t *testing.T) {
+	res := idleScriptResources(&fakeNamedSession{})
+	held := res.pool.Acquire()
+	defer res.pool.Release(held)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := res.RunNamed(ctx, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunNamed err = %v, want context.Canceled", err)
 	}
 }

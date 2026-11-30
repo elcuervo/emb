@@ -69,9 +69,9 @@ func TestFailedModelStaysOpaqueOverTheWire(t *testing.T) {
 	reg := registry.New()
 	reg.Add("broken", entry)
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil)
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() { srv.Close() })
 	time.Sleep(50 * time.Millisecond)
 

@@ -60,9 +60,9 @@ func TestCrossModalSmoke(t *testing.T) {
 		t.Fatalf("warming text pool: %v", err)
 	}
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil)
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() { srv.Close() })
 	time.Sleep(50 * time.Millisecond)
 
@@ -154,9 +154,9 @@ func TestDINOv3ServerEndToEnd(t *testing.T) {
 	reg.Add("dinov3-336", entry)
 	t.Cleanup(func() { _ = reg.Close() })
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "1MB", nil)
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() { srv.Close() })
 	time.Sleep(50 * time.Millisecond)
 

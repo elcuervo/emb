@@ -46,6 +46,23 @@ type budgetWaiter struct {
 	admitted bool          // set under Budget.mu before ready is signalled
 }
 
+// waiterPool reuses the waiter and its channel across grants; only the release
+// closure (which must stay idempotent per grant) is allocated each time.
+var waiterPool = sync.Pool{New: func() any {
+	return &budgetWaiter{ready: make(chan struct{}, 1)}
+}}
+
+func acquireWaiter(width int) *budgetWaiter {
+	w := waiterPool.Get().(*budgetWaiter)
+	w.width = width
+	w.admitted = false
+	select {
+	case <-w.ready:
+	default:
+	}
+	return w
+}
+
 func NewBudget(capacity int) *Budget {
 	if capacity < 1 {
 		capacity = 1
@@ -83,7 +100,7 @@ func (b *Budget) AcquireContextWait(ctx context.Context, width int) (func(), tim
 		return nil, 0, err
 	}
 	// start is read only on the parked branch (see below).
-	w := &budgetWaiter{width: width, ready: make(chan struct{}, 1)}
+	w := acquireWaiter(width)
 
 	b.mu.Lock()
 	if b.maxWaiters > 0 && len(b.waiters) >= b.maxWaiters {
@@ -98,7 +115,7 @@ func (b *Budget) AcquireContextWait(ctx context.Context, width int) (func(), tim
 	queued := !w.admitted
 	b.mu.Unlock()
 	if !queued {
-		return b.releaseFunc(width), 0, nil
+		return b.releaseFunc(width, w), 0, nil
 	}
 	// Only a caller that actually parks pays for the clock, and it is read after
 	// the lock is released: the fast path stays clock-free and a queued caller
@@ -108,7 +125,7 @@ func (b *Budget) AcquireContextWait(ctx context.Context, width int) (func(), tim
 	select {
 	case <-w.ready:
 		waited := b.recordWait(start, false)
-		return b.releaseFunc(width), waited, nil
+		return b.releaseFunc(width, w), waited, nil
 	case <-ctx.Done():
 		// The context may have expired in the same instant the waiter was
 		// admitted; whichever wins, exactly one of the two paths owns it.
@@ -116,10 +133,11 @@ func (b *Budget) AcquireContextWait(ctx context.Context, width int) (func(), tim
 		if w.admitted {
 			b.mu.Unlock()
 			waited := b.recordWait(start, false)
-			return b.releaseFunc(width), waited, nil
+			return b.releaseFunc(width, w), waited, nil
 		}
 		b.removeLocked(w)
 		b.mu.Unlock()
+		waiterPool.Put(w)
 		waited := b.recordWait(start, true)
 		return nil, waited, ctx.Err()
 	}
@@ -191,7 +209,7 @@ func (b *Budget) removeLocked(w *budgetWaiter) {
 	}
 }
 
-func (b *Budget) releaseFunc(width int) func() {
+func (b *Budget) releaseFunc(width int, w *budgetWaiter) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -202,6 +220,9 @@ func (b *Budget) releaseFunc(width int) func() {
 			}
 			b.dispatchLocked()
 			b.mu.Unlock()
+			if w != nil {
+				waiterPool.Put(w)
+			}
 		})
 	}
 }

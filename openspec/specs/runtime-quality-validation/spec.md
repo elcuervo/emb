@@ -50,3 +50,48 @@ Image session pool construction SHALL have focused tests that do not require a r
 
 - **WHEN** an image session pool is constructed
 - **THEN** a test SHALL cover successful construction, that every opened session is closed exactly once, and that sessions opened before an injected construction failure are rolled back
+
+### Requirement: Fault containment is tested
+
+Panic containment, close ordering, and concurrent script compilation SHALL each have a focused deterministic test.
+
+#### Scenario: Panic containment test
+
+- **WHEN** the fault-containment suite runs
+- **THEN** it SHALL assert that a panicking handler does not terminate the server
+
+#### Scenario: Close-ordering test
+
+- **WHEN** the lifecycle suite runs
+- **THEN** it SHALL assert that close waits for an in-flight request
+
+#### Scenario: Concurrent compile test
+
+- **WHEN** many unique scripts compile concurrently
+- **THEN** every script SHALL compile successfully
+- **AND** a repeated SHA SHALL be served from the cache
+
+### Requirement: The suite is green on a clean checkout
+
+Fixture-dependent tests SHALL skip with the standard install hint when their fixture is absent, so `go test ./...` passes on a clean checkout rather than failing on a missing file.
+
+#### Scenario: Clean checkout without fixtures
+
+- **WHEN** the test suite runs without any downloaded model
+- **THEN** fixture-dependent tests SHALL skip with a message naming the fixture
+- **AND** the suite SHALL exit successfully
+
+#### Scenario: Provisioned checkout executes them
+
+- **WHEN** the fixture is present
+- **THEN** the same tests SHALL execute rather than skip
+
+### Requirement: Race coverage spans the served and command paths
+
+The race detector SHALL run over every package that starts goroutines or serves requests, and any excluded package SHALL be documented with its reason.
+
+#### Scenario: Race job covers the command packages
+
+- **WHEN** the race check runs
+- **THEN** it SHALL include the server, registry, pipeline, ONNX, script, permit, dashboard, stress, telemetry, and command packages
+- **AND** a race in any of them SHALL fail the check

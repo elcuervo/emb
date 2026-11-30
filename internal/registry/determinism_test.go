@@ -2,6 +2,7 @@ package registry
 
 import (
 	"errors"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -80,11 +81,18 @@ func (s *fakeSession) Close() error { return nil }
 
 var _ onnx.Session = (*fakeSession)(nil)
 
+// requireMinilm skips a test whose fixture is the downloaded minilm model.
+// modelConfigOnMinilm below uses its fp32 export, not the local int8 weights.
+func requireMinilm(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat("../../models/minilm/model.onnx"); err != nil {
+		t.Skipf("test model not present: %v (run: just download-model)", err)
+	}
+}
+
 // modelConfigOnMinilm returns a config that resolves and validates against the
 // vendored minilm fixture (metadata-only reads; inference sessions are faked
-// through the newRuntimeSession seam), with the given batching timeout. It uses
-// the fp32 export CI downloads (models/minilm), not the local int8 weights, so
-// the tests execute on a clean runner.
+// through the newRuntimeSession seam), with the given batching timeout.
 func modelConfigOnMinilm(timeoutMS int, workers int) config.ModelConfig {
 	t := timeoutMS
 	return config.ModelConfig{
@@ -106,6 +114,7 @@ func modelConfigOnMinilm(timeoutMS int, workers int) config.ModelConfig {
 // session-open counter (probe opens + pool opens).
 func openRegistry(t *testing.T, cfg config.ModelConfig, sensitive bool) (*Registry, string, *atomic.Int64) {
 	t.Helper()
+	requireMinilm(t)
 	initORT(t)
 	origTok, origRT := newTokenizer, newRuntimeSession
 	t.Cleanup(func() {

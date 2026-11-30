@@ -109,6 +109,57 @@ the grace (it has no replicas, and the snapshot is taken after the drain); a
 snapshot failure never keeps the process running (the cache is rebuildable, as
 if `FORCE` were set); and with no password, `SHUTDOWN` is loopback-only.
 
+## Release verification
+
+Every tag publishes three tarballs and a `SHA256SUMS` manifest. The release
+workflow builds each tarball, executes its `emb -version`, and asserts the
+output matches the tag; it then starts the published amd64 server against the
+minilm fixture and requires `INFO` to report `emb_version:<tag>`.
+
+Verify a downloaded artifact by hand:
+
+```bash
+gh release download v0.5.0 --pattern 'emb_*_linux_amd64.tar.gz' --pattern SHA256SUMS
+sha256sum -c SHA256SUMS
+tar xzf emb_0.5.0_linux_amd64.tar.gz -C /tmp/emb-check
+/tmp/emb-check/emb -version            # prints 0.5.0
+```
+
+`install.sh` verifies the manifest before extraction and refuses a release
+without one; `EMB_SKIP_VERIFY=1` installs without the check.
+
+### Verifying a deployment
+
+The sandbox bridge and the DNS service are deployed by hand, so a release can
+be live while one of them still runs the previous revision. `just deploy-check`
+probes the bridge's `/api/status` (server version and preset SHA1s) and the DNS
+`/version`, and compares both with this repository. Exit 1 means stale — run
+`just sandbox-deploy` / `just dns-deploy` again; exit 2 means unreachable, which
+may be the network rather than the deployment. `just website-presets-live-check`
+runs the preset half alone.
+
+## Troubleshooting
+
+### Missing ONNX Runtime
+
+Startup probes the executable's directory and the loader path. If none resolve,
+the error names every path it tried:
+
+```text
+initializing ONNX Runtime: loading ONNX Runtime: tried onnxruntime.so,
+libonnxruntime.so, libonnxruntime.so.1, /usr/local/bin/onnxruntime.so, …;
+pass -ort-lib <dir> or install it beside the binary: …
+```
+
+Pass the directory containing `libonnxruntime.so`:
+
+```bash
+emb -ort-lib /opt/onnxruntime/lib -config /etc/emb/config.yaml
+```
+
+On Linux, `LD_LIBRARY_PATH=/opt/onnxruntime/lib` works too. The release tarballs
+place the library beside the binary, so neither is needed there.
+
 ## Observability
 
 `EMB.STATS` reports uptime, total requests, live `connections` and

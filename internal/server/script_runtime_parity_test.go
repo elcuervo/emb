@@ -48,9 +48,9 @@ func serveScriptModel(t *testing.T, modelCfg config.ModelConfig, cacheCfg string
 	}
 	reg.Add("test", entry)
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", cacheCfg, nil)
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() {
 		_ = srv.Close()
 		_ = reg.Close()

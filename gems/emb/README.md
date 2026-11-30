@@ -831,8 +831,15 @@ Start the emb server, then run the test suite:
 bundle exec rake
 ```
 
-Tests cover all commands: `EMB`, `EMB.MODELS`, `EMB.INFO`, `EMB.HELP`, `PING`,
-and `EMB.MULTI`, plus instance-based clients, URL configuration, and connection pooling.
+The server contract (shipped as `lib/emb/commands.json`) has 22 commands:
+`AUTH`, `CLIENT`, `CONFIG`, `EMB`, `EMB.CACHE.FLUSH`, `EMB.EVAL`, `EMB.EVSHA`,
+`EMB.HELP`, `EMB.IMG`, `EMB.IMGMULTI`, `EMB.INFO`, `EMB.MODELS`, `EMB.MULTI`,
+`EMB.READY`, `EMB.SAVE`, `EMB.SCRIPT`, `EMB.STATS`, `HELLO`, `INFO`, `MONITOR`,
+`PING`, `SHUTDOWN`.
+
+The suite covers the embedding path — `EMB`, `EMB.MULTI`, `EMB.MODELS`,
+`EMB.INFO`, `EMB.HELP`, and `PING` — plus instance-based clients, URL
+configuration, and connection pooling.
 
 ### Command contract
 

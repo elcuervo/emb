@@ -26,7 +26,7 @@ func heapInUseBytes(t *testing.T) uint64 {
 func TestBatcherNoLeakAcrossBatches(t *testing.T) {
 	sess := &recordingSession{dim: 4}
 	tok := &fakeTok{}
-	b := NewBatcher(sess, tok, 4, 16, false, "mean", 100000, 32, 16384, 0)
+	b := NewBatcher(sess, tok, 4, 16, false, "mean", 0, 32, 16384, 0)
 	defer b.Close()
 
 	// Warmup: initialize the run loop and any lazy allocations.

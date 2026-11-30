@@ -2,30 +2,51 @@
 FROM golang:1.26-bookworm AS builder
 
 ARG TARGETARCH
-ARG ORT_VERSION=v1.27.0
-ARG TOKENIZERS_VERSION=v1.27.0
+# Runtime versions come from .github/versions.env. A non-empty build arg is
+# checked against that file, so a caller cannot silently build a different
+# version than the repository declares.
+ARG ORT_VERSION=
+ARG TOKENIZERS_VERSION=
 # Build version injected into the binary (reported by INFO / -version).
 # Defaults to the repo VERSION file, so the image never silently reports "dev"
 # when git tags are unavailable in the build context. Override per build, e.g.
 # --build-arg EMB_VERSION=v0.2.5 (CI/releases).
 ARG EMB_VERSION=""
 
-# Install ONNX Runtime pre-built shared library
+COPY .github/versions.env /tmp/versions.env
+
+# Install ONNX Runtime from the official NuGet package: the GitHub release
+# archive this used to fetch is no longer published. Headers are under
+# build/native/include and the shared library under runtimes/<rid>/native.
 RUN set -eux; \
+    arg_ort="${ORT_VERSION}"; \
+    . /tmp/versions.env; \
+    if [ -n "${arg_ort}" ] && [ "${arg_ort#v}" != "${ORT_VERSION#v}" ]; then \
+      echo "error: ORT_VERSION ${arg_ort} does not match .github/versions.env ${ORT_VERSION}" >&2; \
+      exit 1; \
+    fi; \
     case ${TARGETARCH} in \
-      amd64) ORT_ARCH=x64 ;; \
-      arm64) ORT_ARCH=aarch64 ;; \
+      amd64) ORT_RID=linux-x64 ;; \
+      arm64) ORT_RID=linux-arm64 ;; \
       *) echo "unsupported arch: ${TARGETARCH}"; exit 1 ;; \
     esac; \
-    ORT_VER="${ORT_VERSION#v}"; \
-    curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/${ORT_VERSION}/onnxruntime-linux-${ORT_ARCH}-${ORT_VER}.tgz" \
-      -o /tmp/onnx.tgz; \
-    tar xzf /tmp/onnx.tgz -C /opt; \
-    rm /tmp/onnx.tgz; \
-    ls /opt/onnxruntime-linux-${ORT_ARCH}-${ORT_VER}/lib/
+    curl -fsSL "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg" \
+      -o /tmp/onnx.zip; \
+    python3 -m zipfile -e /tmp/onnx.zip /tmp/onnx; \
+    mkdir -p /opt/onnxruntime/include /opt/onnxruntime/lib; \
+    cp /tmp/onnx/build/native/include/*.h /opt/onnxruntime/include/; \
+    cp /tmp/onnx/runtimes/${ORT_RID}/native/libonnxruntime*.so /opt/onnxruntime/lib/; \
+    rm -rf /tmp/onnx /tmp/onnx.zip; \
+    ls /opt/onnxruntime/lib/
 
 # Install libtokenizers pre-built static library (same arch mapping as ONNX)
 RUN set -eux; \
+    arg_tok="${TOKENIZERS_VERSION}"; \
+    . /tmp/versions.env; \
+    if [ -n "${arg_tok}" ] && [ "${arg_tok#v}" != "${TOKENIZERS_VERSION#v}" ]; then \
+      echo "error: TOKENIZERS_VERSION ${arg_tok} does not match .github/versions.env ${TOKENIZERS_VERSION}" >&2; \
+      exit 1; \
+    fi; \
     case ${TARGETARCH} in \
       amd64) LT_ARCH=linux-x86_64 ;; \
       arm64) LT_ARCH=linux-aarch64 ;; \
@@ -46,8 +67,7 @@ RUN set -eux; \
       amd64) ORT_ARCH=x64 ;; \
       arm64) ORT_ARCH=aarch64 ;; \
     esac; \
-    ORT_VER="${ORT_VERSION#v}"; \
-    ORT_DIR=/opt/onnxruntime-linux-${ORT_ARCH}-${ORT_VER}; \
+    ORT_DIR=/opt/onnxruntime; \
     EMB_VER="${EMB_VERSION:-$(cat /src/VERSION 2>/dev/null || echo dev)}"; \
     CGO_ENABLED=1 \
     CGO_CFLAGS="-I${ORT_DIR}/include" \
@@ -58,9 +78,8 @@ RUN set -eux; \
 
 # Copy ONNX libs to a version-independent path for the runtime stage
 RUN set -eux; \
-    ORT_VER="${ORT_VERSION#v}"; \
     rm -rf /opt/onnx-libs; \
-    cp -a $(find /opt -maxdepth 1 -name "onnxruntime-linux-*-${ORT_VER}" -type d)/lib /opt/onnx-libs
+    cp -a /opt/onnxruntime/lib /opt/onnx-libs
 
 # Stage 2: minimal runtime image
 FROM debian:bookworm-slim

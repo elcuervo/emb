@@ -3,6 +3,7 @@
 Owns the lifetime of everything a scripted evaluation allocates — named-tensor sessions, the tokenizer shared with the embedding pool, cached output tensors, and the script source/bytecode caches — so scripting is memory-bounded and provably leak-free under sustained load and repeated model lifecycles.
 
 ## Requirements
+
 ### Requirement: Scripted resources are acquired lazily
 
 Every resource the scripted path needs SHALL be created only when a host function that actually requires it first runs, never when a scripted evaluation begins:
@@ -129,3 +130,19 @@ The guarantees above SHALL be enforced by automated tests using the project's ex
 
 - **WHEN** the test suite runs the scripted-runtime leak gate
 - **THEN** it measures goroutine count and in-use heap before and after sustained scripted traffic, and across open/close cycles, and fails on growth beyond the documented tolerance
+
+### Requirement: Lease acquisition honours the evaluation deadline
+
+Waiting for a script session lease SHALL be bounded by the evaluation's deadline and cancellation, so a request cannot outlive its configured admission timeout while queued for a session.
+
+#### Scenario: Deadline expires while waiting for a lease
+
+- **WHEN** every script session is busy and the evaluation's deadline expires before a lease is granted
+- **THEN** the request SHALL reply with an execution-time error
+- **AND** no session SHALL be leased to that request
+
+#### Scenario: Cancellation releases the waiter
+
+- **WHEN** a client disconnects while its evaluation waits for a lease
+- **THEN** the waiter SHALL leave the queue without acquiring a session
+- **AND** the session pool's capacity SHALL remain correct

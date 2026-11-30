@@ -130,7 +130,7 @@ func TestPoolSetCapacityGrows(t *testing.T) {
 // that was not matched by an acquire: accounting returns to zero, not below it.
 func TestReleaseNeverDrivesUsageNegative(t *testing.T) {
 	b := NewBudget(2)
-	b.releaseFunc(1)()
+	b.releaseFunc(1, nil)()
 	if active, _ := b.Stats(); active != 0 {
 		t.Fatalf("active = %d, want 0", active)
 	}

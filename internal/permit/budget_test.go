@@ -390,3 +390,40 @@ func TestBudgetPressureSeparatesWaitFromAdmission(t *testing.T) {
 	}
 	second()
 }
+
+// TestBudgetFastPathAllocations keeps the admission fast path allocation-bounded:
+// the waiter is pooled, so only the per-grant release closure is new.
+func TestBudgetFastPathAllocations(t *testing.T) {
+	b := NewBudget(1)
+	ctx := context.Background()
+	allocs := testing.AllocsPerRun(100, func() {
+		release, err := b.AcquireContext(ctx, 1)
+		if err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		release()
+	})
+	if allocs > 2 {
+		t.Fatalf("fast-path acquire allocated %.1f objects, want <= 2", allocs)
+	}
+}
+
+func TestAcquireContextHonorsDeadline(t *testing.T) {
+	p := New([]int{1}, 1, 1)
+	held := p.Acquire()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := p.AcquireContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("AcquireContext err = %v, want the deadline", err)
+	}
+	p.Release(held)
+}
+
+func TestAcquireContextAlreadyCanceled(t *testing.T) {
+	p := New([]int{1}, 1, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := p.AcquireContext(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("AcquireContext err = %v, want context.Canceled", err)
+	}
+}

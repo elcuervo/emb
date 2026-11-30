@@ -37,6 +37,9 @@ type fakeEmb struct {
 	seen  [][]string
 	conns []net.Conn
 	proto int // the version the last HELLO negotiated, so a reply matches it
+	// infoReply overrides the INFO payload so a test can drive the status
+	// endpoint's error branches.
+	infoReply []byte
 }
 
 func startFakeEmb(t *testing.T) *fakeEmb {
@@ -209,7 +212,10 @@ func (f *fakeEmb) reply(args []string) []byte {
 	case "emb.models":
 		return []byte("*2\r\n$6\r\nminilm\r\n:384\r\n")
 	case "info":
-		return []byte("$11\r\n# Server\r\nX\r\n")
+		if len(f.infoReply) > 0 {
+			return f.infoReply
+		}
+		return bulkReply([]byte("# Server\r\nemb_version:test\r\n"))
 	default:
 		return []byte("-ERR unknown command '" + args[0] + "'\r\n")
 	}
@@ -1151,6 +1157,34 @@ func TestCORSForwardedSchemeMatchesOrigin(t *testing.T) {
 	}
 }
 
+func TestStatusReportsVersionAndPresets(t *testing.T) {
+	fake := startFakeEmb(t)
+	b := newTestBridge(t, fake.addr(), presets{
+		"minilm": {"aaaa": "embed"},
+	}, testLimits())
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Version string       `json:"version"`
+		Presets []presetInfo `json:"presets"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Version != "test" {
+		t.Fatalf("version = %q, want the upstream's emb_version", body.Version)
+	}
+	if len(body.Presets) != 1 || body.Presets[0].SHA != "aaaa" {
+		t.Fatalf("presets = %+v, want the loaded digest", body.Presets)
+	}
+}
+
 func TestPresetsEndpointPublishesTheManifest(t *testing.T) {
 	b := newTestBridge(t, "127.0.0.1:1", presets{
 		"minilm": {"aaaa": "embed"},
@@ -1364,5 +1398,93 @@ func TestSidekickIsProxiedUnderItsPrefix(t *testing.T) {
 	plain.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sidekick/assets/app.js", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("unconfigured status = %d, want 404", rec.Code)
+	}
+}
+
+func TestStatusReportsAnUnreachableUpstream(t *testing.T) {
+	b := newTestBridge(t, "127.0.0.1:1", presets{}, testLimits())
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		VersionError string       `json:"version_error"`
+		Presets      []presetInfo `json:"presets"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.VersionError == "" {
+		t.Fatal("status did not report the upstream error")
+	}
+}
+
+func TestStatusReportsAnUnparseableInfo(t *testing.T) {
+	fake := startFakeEmb(t)
+	fake.infoReply = []byte(":1\r\n")
+	b := newTestBridge(t, fake.addr(), presets{}, testLimits())
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		VersionError string `json:"version_error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.VersionError == "" {
+		t.Fatal("non-bulk INFO was accepted")
+	}
+}
+
+func TestStatusReportsMissingVersionLine(t *testing.T) {
+	fake := startFakeEmb(t)
+	fake.infoReply = bulkReply([]byte("# Server\r\n"))
+	b := newTestBridge(t, fake.addr(), presets{}, testLimits())
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		VersionError string `json:"version_error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.VersionError == "" {
+		t.Fatal("INFO without emb_version was accepted")
+	}
+}
+
+func TestStatusHonorsCORS(t *testing.T) {
+	b := newTestBridge(t, "127.0.0.1:1", presets{}, testLimits())
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/api/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", "https://evil.example")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("disallowed origin = %d, want 403", resp.StatusCode)
 	}
 }
