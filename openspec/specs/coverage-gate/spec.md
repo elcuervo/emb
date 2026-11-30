@@ -140,16 +140,26 @@ Production logic that a single test run cannot execute SHALL be refactored into 
 
 ### Requirement: Skipped suites are not a pass
 
-A CI run SHALL NOT report success when a fixture-dependent suite was skipped, unless the skip is covered by an explicit, reviewed allowlist.
+A CI run SHALL NOT report success when a fixture-dependent suite was skipped, unless the skip is covered by an explicit, reviewed allowlist entry that matches the package and test name exactly.
 
 #### Scenario: Missing fixture fails the gate
 
-- **WHEN** a fixture-dependent test skips because its model is absent
+- **WHEN** a fixture-dependent test skips and no allowlist entry matches its package and test name exactly
 - **THEN** the CI job SHALL fail
-- **AND** it SHALL name the skipped tests and the fixture to install
+- **AND** it SHALL name the skipped test and the fixture the allowlist documents
 
 #### Scenario: Allowlisted skip is reported
 
 - **WHEN** a skip matches the reviewed allowlist
 - **THEN** the job SHALL report it without failing
 - **AND** the allowlist entry SHALL be visible in the job log
+
+#### Scenario: A lookalike name is not allowlisted
+
+- **WHEN** a skip's package and test name are a prefix of an allowlisted entry
+- **THEN** the gate SHALL treat it as unexpected and fail
+
+#### Scenario: A package-level skip is not allowlisted by accident
+
+- **WHEN** a skip names a package but no test
+- **THEN** the gate SHALL fail unless an entry names that package with an empty test field

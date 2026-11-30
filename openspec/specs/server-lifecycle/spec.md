@@ -245,3 +245,13 @@ Closing a server through any exported path SHALL wait for in-flight requests and
 
 - **WHEN** `Close` is called more than once
 - **THEN** the second call SHALL return without double-releasing resources
+
+### Requirement: The bound address is readable without a race
+
+The address a server is listening on SHALL be readable concurrently with startup, and after a `:0` bind it SHALL report the port the kernel assigned.
+
+#### Scenario: Read after a goroutine start
+
+- **WHEN** the server is started in a goroutine and its address is read
+- **THEN** the read SHALL report the assigned port
+- **AND** the race detector SHALL report no race

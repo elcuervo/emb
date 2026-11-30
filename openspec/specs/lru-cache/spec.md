@@ -216,3 +216,13 @@ Capturing a cache snapshot SHALL NOT block cache hits or evictions for the durat
 
 - **WHEN** the cache holds its maximum entry count and a snapshot runs
 - **THEN** concurrent hits SHALL NOT wait for the traversal to complete
+
+### Requirement: Eviction always terminates
+
+Eviction SHALL stop when no cache entry remains, so a byte-accounting discrepancy cannot turn a write into an infinite loop holding the cache's budget lock.
+
+#### Scenario: Empty cache with exceeded accounting
+
+- **WHEN** accounted bytes exceed the configured budget and every shard is empty
+- **THEN** the next write SHALL complete
+- **AND** the cache SHALL remain usable

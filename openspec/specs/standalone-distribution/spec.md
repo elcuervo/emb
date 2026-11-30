@@ -93,7 +93,7 @@ The macOS binary SHALL use `@loader_path` to find `libonnxruntime.dylib` so it r
 
 ### Requirement: Published artifacts are smoke-tested
 
-Every published release artifact SHALL be downloaded and executed after the release build, and the release SHALL fail if an artifact cannot start or reports a version other than the release tag.
+Every published release artifact SHALL be downloaded and executed after the release build, and the release SHALL fail if an artifact cannot start or reports a version other than the release tag. Verification SHALL complete before any gem-publish job starts, so a broken artifact never ships beside a published gem.
 
 #### Scenario: Tarball starts and reports its tag
 
@@ -104,6 +104,11 @@ Every published release artifact SHALL be downloaded and executed after the rele
 
 - **WHEN** an artifact fails to start or reports the wrong version
 - **THEN** the release SHALL fail before the gem-publish jobs run
+
+#### Scenario: Verification gates gem publication
+
+- **WHEN** artifact verification fails while the image build succeeds
+- **THEN** neither gem-publish job SHALL start
 
 ### Requirement: Release checksums are published and verified
 
@@ -122,7 +127,7 @@ Each release SHALL publish a checksum manifest covering every tarball, and the i
 
 ### Requirement: Linux binary resolves a co-located runtime
 
-A Linux `emb` binary SHALL locate `libonnxruntime.so*` placed beside the executable, so a tarball extracted into an arbitrary directory runs without a system-installed runtime or a loader configuration step.
+A Linux `emb` binary SHALL locate `libonnxruntime.so*` placed beside the executable and SHALL prefer it over a runtime found on the loader path, so a tarball extracted into an arbitrary directory runs its bundled runtime deterministically. `-ort-lib` SHALL accept either the shared library file or a directory containing the platform's library names, and SHALL take precedence over both.
 
 #### Scenario: Extracted Linux tarball runs
 
@@ -130,11 +135,21 @@ A Linux `emb` binary SHALL locate `libonnxruntime.so*` placed beside the executa
 - **AND** `./emb -version` is run from that directory
 - **THEN** the command SHALL succeed without `LD_LIBRARY_PATH` or a system runtime install
 
+#### Scenario: Co-located runtime beats the loader path
+
+- **WHEN** a runtime exists both beside the executable and on the loader path
+- **THEN** the binary SHALL load the co-located one
+
 #### Scenario: Explicit runtime path still wins
 
 - **WHEN** `-ort-lib` names a directory containing the runtime
 - **THEN** the binary SHALL load the runtime from that directory
 - **AND** it SHALL take precedence over the co-located copy
+
+#### Scenario: Explicit runtime file is accepted
+
+- **WHEN** `-ort-lib` names the shared library file itself
+- **THEN** the binary SHALL load that file
 
 #### Scenario: Missing runtime is reported clearly
 
