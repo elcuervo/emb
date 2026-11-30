@@ -174,6 +174,9 @@ func openSandboxLibs(ls *lua.LState, budget *memoryBudget) {
 		strTab.RawSetString("rep", ls.NewFunction(func(ls *lua.LState) int {
 			return boundedRep(ls, budget)
 		}))
+		strTab.RawSetString("format", ls.NewFunction(func(ls *lua.LState) int {
+			return boundedFormat(ls, budget)
+		}))
 	}
 	if tabTab, ok := ls.GetGlobal("table").(*lua.LTable); ok {
 		tabTab.RawSetString("insert", ls.NewFunction(func(ls *lua.LState) int {
