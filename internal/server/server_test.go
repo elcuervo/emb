@@ -541,7 +541,7 @@ func TestCommandsWorkAfterAuth(t *testing.T) {
 // cleanup. Binding before returning replaces the racy go ListenAndServe() plus
 // sleep readiness (and avoids probe connections that would disturb the
 // connection accounting).
-func startTestServer(t testing.TB, srv *Server) {
+func startTestServer(t testing.TB, srv *Server) string {
 	t.Helper()
 	done, err := srv.Start()
 	if err != nil {
@@ -553,6 +553,7 @@ func startTestServer(t testing.TB, srv *Server) {
 			t.Errorf("serve: %v", err)
 		}
 	})
+	return srv.Addr()
 }
 
 func serveTestWithAuth(t *testing.T, password string) string {
@@ -568,9 +569,9 @@ func serveTestWithAuth(t *testing.T, password string) string {
 	}
 	reg.Add("test", &registry.ModelEntry{Pool: pool, Dim: 4, Name: "test"})
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, password, "", nil)
-	startTestServer(t, srv)
+	addr = startTestServer(t, srv)
 	return addr
 }
 
@@ -591,9 +592,9 @@ func serveTestWithServer(t *testing.T) (string, *Server) {
 	}
 	reg.Add("test", &registry.ModelEntry{Pool: pool, Dim: 4, Name: "test"})
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil)
-	startTestServer(t, srv)
+	addr = startTestServer(t, srv)
 	return addr, srv
 }
 
@@ -609,9 +610,9 @@ func serveWithPool(t *testing.T, factory func() (onnx.Session, error), numWorker
 	}
 	reg.Add("test", &registry.ModelEntry{Pool: pool, Dim: 4, Name: "test"})
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil, opts...)
-	startTestServer(t, srv)
+	addr = startTestServer(t, srv)
 	return addr, srv
 }
 
@@ -628,9 +629,9 @@ func serveTestWithOptions(t *testing.T, opts ...Option) (string, *Server) {
 	}
 	reg.Add("test", &registry.ModelEntry{Pool: pool, Dim: 4, Name: "test"})
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil, opts...)
-	startTestServer(t, srv)
+	addr = startTestServer(t, srv)
 	return addr, srv
 }
 
@@ -638,9 +639,9 @@ func serveTestEmpty(t *testing.T) string {
 	t.Helper()
 	reg := registry.New()
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil)
-	startTestServer(t, srv)
+	addr = startTestServer(t, srv)
 	return addr
 }
 
@@ -712,9 +713,9 @@ func serveTestWithCacheOptions(t testing.TB, cacheConfig string, opts ...Option)
 	}
 	reg.Add("test", &registry.ModelEntry{Pool: pool, Dim: 4, Name: "test"})
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", cacheConfig, nil, opts...)
-	startTestServer(t, srv)
+	addr = startTestServer(t, srv)
 	return addr, srv
 }
 
@@ -731,15 +732,6 @@ func dial(t *testing.T, addr string) net.Conn {
 func readRESP(t *testing.T, c net.Conn) string {
 	t.Helper()
 	return readRESPComplete(t, c)
-}
-
-func getFreeAddr() string {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		panic(err)
-	}
-	l.Close()
-	return l.Addr().String()
 }
 
 func TestCacheGetSet(t *testing.T) {
@@ -1119,9 +1111,9 @@ func TestTLSEmptyConfigNew(t *testing.T) {
 	}
 	reg.Add("test", &registry.ModelEntry{Pool: pool, Dim: 4, Name: "test"})
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil)
-	startTestServer(t, srv)
+	addr = startTestServer(t, srv)
 
 	c := dial(t, addr)
 	c.Write([]byte("*1\r\n$4\r\nPING\r\n"))
@@ -1150,9 +1142,9 @@ func TestTLSConnection(t *testing.T) {
 		ClientAuth:   tls.NoClientCert,
 	}
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", tlsCfg)
-	startTestServer(t, srv)
+	addr = startTestServer(t, srv)
 
 	conn, err := tls.Dial("tcp", addr, &tls.Config{
 		InsecureSkipVerify: true,
@@ -1292,7 +1284,7 @@ func TestPercentCacheBudgetZeroMem(t *testing.T) {
 }
 
 func BenchmarkRESP(b *testing.B) {
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	reg := registry.New()
 	pool, err := pipeline.NewPool(
 		func() (onnx.Session, error) { return &mockSession{}, nil },
@@ -1304,7 +1296,7 @@ func BenchmarkRESP(b *testing.B) {
 	}
 	reg.Add("test", &registry.ModelEntry{Pool: pool, Dim: 4, Name: "test"})
 	srv := New(addr, reg, "", "", nil)
-	startTestServer(b, srv)
+	addr = startTestServer(b, srv)
 
 	cmd := []byte("*3\r\n$3\r\nEMB\r\n$4\r\ntest\r\n$5\r\nhello\r\n")
 	conn, err := net.Dial("tcp", addr)
@@ -1987,9 +1979,9 @@ func TestEmbTruncatesInputToPerModelMaxLength(t *testing.T) {
 	reg.Add("short", &registry.ModelEntry{Pool: mkPool(64), Dim: 4, Name: "short"})
 	reg.Add("long", &registry.ModelEntry{Pool: mkPool(512), Dim: 4, Name: "long"})
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil)
-	startTestServer(t, srv)
+	addr = startTestServer(t, srv)
 
 	overlong := strings.Repeat("x", 512) // 1+512+1 = 514 ids → must truncate per model
 	short := "hi"                        // 1+2+1 = 4 ids → never truncated

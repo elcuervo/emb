@@ -185,9 +185,9 @@ func serveInferencePairBench(b *testing.B) (string, *Server) {
 		}
 		reg.Add(name, entry)
 	}
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "1GB", nil)
-	go srv.ListenAndServe()
+	addr = startTestServer(b, srv)
 	b.Cleanup(func() {
 		_ = srv.Close()
 		_ = reg.Close()

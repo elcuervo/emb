@@ -4,6 +4,7 @@
 Specifies the model lifecycle: lazy loading on first request (or preload at startup) and auto-tuned worker counts bounded by memory.
 
 ## Requirements
+
 ### Requirement: Lazy model loading
 
 Models SHALL be laid out on first use by default, off the request path, not at server startup.
@@ -58,3 +59,17 @@ The server SHALL auto-tune worker pool size based on available system RAM and mo
 
 - **WHEN** available RAM is insufficient for the default GOMAXPROCS workers
 - **THEN** worker count is reduced to fit within half of available RAM
+
+### Requirement: A lazy load and registry close do not overlap
+
+A background lazy load SHALL hold the registry open while it runs, and a load that has not begun when shutdown closes the registry SHALL open no sessions. `Registry.Close` SHALL NOT destroy native resources while a load started by a request is still opening sessions.
+
+#### Scenario: Load and shutdown overlap
+
+- **WHEN** the first request for a lazy model starts the background load and a shutdown begins immediately after
+- **THEN** the load completes before resources close, or observes the closed registry and opens nothing
+
+#### Scenario: Closed registry starts no load
+
+- **WHEN** the registry is closed before the load goroutine acquires its read lock
+- **THEN** the goroutine returns without creating a session or touching the ORT environment

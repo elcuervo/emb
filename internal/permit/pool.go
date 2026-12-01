@@ -5,6 +5,7 @@
 package permit
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 )
@@ -61,16 +62,46 @@ func (p *Pool[T]) fillLocked(n int) {
 
 // Acquire blocks until a lease is available and returns the leased item.
 func (p *Pool[T]) Acquire() T {
+	item, _ := p.AcquireContext(context.Background())
+	return item
+}
+
+// AcquireContext is Acquire bounded by ctx: a caller waiting while every
+// permit is leased returns the context's error instead of blocking forever.
+func (p *Pool[T]) AcquireContext(ctx context.Context) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	// sync.Cond has no context support: wake the wait loop when ctx ends.
+	if ctx.Done() != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-ctx.Done():
+				p.mu.Lock()
+				p.cond.Broadcast()
+				p.mu.Unlock()
+			case <-done:
+			}
+		}()
+	}
+
 	for p.leased >= p.capacity || len(p.available) == 0 {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
 		p.cond.Wait()
 	}
 	item := p.available[len(p.available)-1]
 	p.available = p.available[:len(p.available)-1]
 	p.leased++
 	p.leasedAtomic.Add(1)
-	return item
+	return item, nil
 }
 
 // Release returns a leased item to the pool. If the pool shrank while the

@@ -108,9 +108,9 @@ func serveScriptedGate(t *testing.T, admission time.Duration) (addr string, ente
 	if err := reg.Initialize("test"); err != nil {
 		t.Fatal(err)
 	}
-	addr = getFreeAddr()
+	addr = "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil, WithAdmissionTimeout(admission))
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() {
 		select {
 		case <-release:
@@ -195,9 +195,9 @@ func serveGatedImage(t *testing.T, admission time.Duration) (string, *gateNamedS
 			Outputs:  []registry.ImageOutput{{Name: "embedding", Tensor: "image_embeds", Select: "none", Rows: 1, Dim: testImageDim}},
 		},
 	})
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil, WithAdmissionTimeout(admission))
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() {
 		sess.complete()
 		sess.admit()

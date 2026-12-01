@@ -37,6 +37,9 @@ type fakeEmb struct {
 	seen  [][]string
 	conns []net.Conn
 	proto int // the version the last HELLO negotiated, so a reply matches it
+	// infoReply overrides the INFO payload so a test can drive the status
+	// endpoint's error branches.
+	infoReply []byte
 }
 
 func startFakeEmb(t *testing.T) *fakeEmb {
@@ -209,7 +212,10 @@ func (f *fakeEmb) reply(args []string) []byte {
 	case "emb.models":
 		return []byte("*2\r\n$6\r\nminilm\r\n:384\r\n")
 	case "info":
-		return []byte("$11\r\n# Server\r\nX\r\n")
+		if len(f.infoReply) > 0 {
+			return f.infoReply
+		}
+		return bulkReply([]byte("# Server\r\nemb_version:test\r\n"))
 	default:
 		return []byte("-ERR unknown command '" + args[0] + "'\r\n")
 	}
@@ -835,6 +841,38 @@ func TestWorkCeilingIsDistinctFromRate(t *testing.T) {
 	}
 }
 
+// TestStatusProbePaysTheWorkCeiling proves the read-only deployment probe is
+// charged like a command: once the window is spent, polling it is refused
+// instead of being a free side channel into the sandbox.
+func TestStatusProbePaysTheWorkCeiling(t *testing.T) {
+	l := testLimits()
+	l.WorkCeiling = 1
+	b := newTestBridge(t, "127.0.0.1:1", presets{}, l)
+	now := time.Now()
+	b.now = func() time.Time { return now }
+	if err := b.lim.charge(1, now); err != nil {
+		t.Fatalf("pre-charge refused: %v", err)
+	}
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", resp.StatusCode)
+	}
+	var env Envelope
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if env.Code != codeCapacity {
+		t.Fatalf("code = %q, want %q", env.Code, codeCapacity)
+	}
+}
+
 func TestConcurrencyBoundRefusesIndependently(t *testing.T) {
 	l := testLimits()
 	l.MaxConcurrent = 1
@@ -1151,6 +1189,34 @@ func TestCORSForwardedSchemeMatchesOrigin(t *testing.T) {
 	}
 }
 
+func TestStatusReportsVersionAndPresets(t *testing.T) {
+	fake := startFakeEmb(t)
+	b := newTestBridge(t, fake.addr(), presets{
+		"minilm": {"aaaa": "embed"},
+	}, testLimits())
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Version string       `json:"version"`
+		Presets []presetInfo `json:"presets"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Version != "test" {
+		t.Fatalf("version = %q, want the upstream's emb_version", body.Version)
+	}
+	if len(body.Presets) != 1 || body.Presets[0].SHA != "aaaa" {
+		t.Fatalf("presets = %+v, want the loaded digest", body.Presets)
+	}
+}
+
 func TestPresetsEndpointPublishesTheManifest(t *testing.T) {
 	b := newTestBridge(t, "127.0.0.1:1", presets{
 		"minilm": {"aaaa": "embed"},
@@ -1364,5 +1430,189 @@ func TestSidekickIsProxiedUnderItsPrefix(t *testing.T) {
 	plain.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sidekick/assets/app.js", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("unconfigured status = %d, want 404", rec.Code)
+	}
+}
+
+func TestStatusReportsAnUnreachableUpstream(t *testing.T) {
+	b := newTestBridge(t, "127.0.0.1:1", presets{}, testLimits())
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		VersionError string       `json:"version_error"`
+		Presets      []presetInfo `json:"presets"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.VersionError == "" {
+		t.Fatal("status did not report the upstream error")
+	}
+}
+
+func TestStatusReportsAnUnparseableInfo(t *testing.T) {
+	fake := startFakeEmb(t)
+	fake.infoReply = []byte(":1\r\n")
+	b := newTestBridge(t, fake.addr(), presets{}, testLimits())
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		VersionError string `json:"version_error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.VersionError == "" {
+		t.Fatal("non-bulk INFO was accepted")
+	}
+}
+
+func TestStatusReportsMissingVersionLine(t *testing.T) {
+	fake := startFakeEmb(t)
+	fake.infoReply = bulkReply([]byte("# Server\r\n"))
+	b := newTestBridge(t, fake.addr(), presets{}, testLimits())
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		VersionError string `json:"version_error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.VersionError == "" {
+		t.Fatal("INFO without emb_version was accepted")
+	}
+}
+
+// TestStatusProbeAnswersBusyWhileTheConnectionIsHeld pins the probe's bound:
+// it takes the serialized connection only when free, so a status request
+// arrives while an exec command is running it answers busy instead of waiting
+// out that command's deadline.
+func TestStatusProbeAnswersBusyWhileTheConnectionIsHeld(t *testing.T) {
+	fake := startFakeEmb(t)
+	b := newTestBridge(t, fake.addr(), presets{}, testLimits())
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	b.mu.Lock()
+	start := time.Now()
+	resp, err := http.Get(srv.URL + "/api/status")
+	held := time.Since(start)
+	b.mu.Unlock()
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Version      string `json:"version"`
+		VersionError string `json:"version_error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !strings.Contains(body.VersionError, "busy") {
+		t.Fatalf("version_error = %q, want a busy answer", body.VersionError)
+	}
+	if body.Version != "" {
+		t.Fatalf("version = %q while the connection was held", body.Version)
+	}
+	if held > time.Second {
+		t.Fatalf("status probe waited %v behind the held connection", held)
+	}
+}
+
+// TestStatusProbeSharesTheClientAllowance pins that the read-only probe pays
+// the same per-client bucket as an admitted command: a burst is refused for the
+// cooling period, while another client is still served on both surfaces.
+func TestStatusProbeSharesTheClientAllowance(t *testing.T) {
+	l := testLimits()
+	l.PerClientRate = 0.001
+	l.PerClientBurst = 2
+	b := newTestBridge(t, startFakeEmb(t).addr(), presets{}, l)
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	status := func(ip string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/api/status", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Fly-Client-IP", ip)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	exec := func(ip string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/exec", strings.NewReader(`{"args":["PING"],"proto":2}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Fly-Client-IP", ip)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("exec: %v", err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	for i := range 2 {
+		if got := status("198.51.100.1"); got != http.StatusOK {
+			t.Fatalf("status %d = %d, want 200", i+1, got)
+		}
+	}
+	if got := status("198.51.100.1"); got != http.StatusTooManyRequests {
+		t.Fatalf("burst status = %d, want 429", got)
+	}
+	if got := exec("198.51.100.1"); got != http.StatusTooManyRequests {
+		t.Fatalf("exec from the refused client = %d, want the same cooling period", got)
+	}
+	if got := status("203.0.113.9"); got != http.StatusOK {
+		t.Fatalf("another client's status = %d, want 200", got)
+	}
+	if got := exec("203.0.113.9"); got != http.StatusOK {
+		t.Fatalf("another client's exec = %d, want 200", got)
+	}
+}
+
+func TestStatusHonorsCORS(t *testing.T) {
+	b := newTestBridge(t, "127.0.0.1:1", presets{}, testLimits())
+	srv := httptest.NewServer(b.Handler())
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/api/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", "https://evil.example")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("disallowed origin = %d, want 403", resp.StatusCode)
 	}
 }

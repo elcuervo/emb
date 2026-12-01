@@ -23,17 +23,28 @@ The project SHALL measure test coverage with cross-package instrumentation so a 
 
 ### Requirement: Coverage floor for production packages
 
-The project SHALL enforce a recorded coverage floor per production package, failing the gate when a package falls below its floor.
+The project SHALL enforce 100% cross-package statement coverage for every production package and for the production total, failing the gate when any production block is unexecuted. The exclusions SHALL be the documented ones: the `main` entrypoint of each package, the command packages under `cmd/`, and the benchmark harnesses under `bench/`. The production total SHALL be reported using exactly those exclusions.
 
 #### Scenario: Package below floor fails the gate
 
-- **WHEN** a production package's cross-package coverage is below the floor recorded for it
-- **THEN** the coverage gate SHALL exit non-zero and name the package, its coverage, and its floor
+- **WHEN** a production package's cross-package coverage is below 100%
+- **THEN** the coverage gate SHALL exit non-zero and name the package and its percentage
 
 #### Scenario: Package at or above floor passes
 
-- **WHEN** every production package is at or above its recorded floor
+- **WHEN** every production package and the production total are at 100%
 - **THEN** the coverage gate SHALL exit zero
+
+#### Scenario: Uncovered block fails the gate
+
+- **WHEN** a production statement block is never executed and it is not a process entrypoint
+- **THEN** the coverage gate SHALL fail, even when the package's percentage rounds to 100%
+
+#### Scenario: Exclusions match the gate
+
+- **WHEN** the production total is reported
+- **THEN** the excluded packages SHALL be exactly those the gate skips
+- **AND** the exclusion list itself SHALL be checked, not assumed
 
 ### Requirement: CI executes the CGo-dependent suites
 
@@ -95,3 +106,60 @@ The coverage additions SHALL be accepted only when the project's system tests pa
 
 - **WHEN** the coverage change is validated
 - **THEN** the existing system tests SHALL pass unmodified, and no wire-format or configuration behavior SHALL change
+
+### Requirement: Coverage tests assert behavior
+
+Every test added to reach an uncovered production block SHALL assert that block's observable behavior: its error value or message, state transition, bytes written, or decision taken. A test that only executes a function to mark it covered SHALL NOT be accepted as coverage.
+
+#### Scenario: Error path asserted
+
+- **WHEN** a previously uncovered error branch is tested
+- **THEN** the test SHALL assert that the returned error identifies the condition
+- **AND** the test SHALL fail if the error is replaced with a generic one
+
+#### Scenario: Execute-only test rejected
+
+- **WHEN** a coverage addition contains a test that asserts nothing about the block's output or effect
+- **THEN** review SHALL reject it and the block SHALL remain uncovered
+
+### Requirement: Untestable boundaries become helpers or process boundaries
+
+Production logic that a single test run cannot execute SHALL be refactored into a pure helper the test can drive with explicit inputs, or reduced to the named process entrypoint. An internal logic path SHALL NOT receive a coverage exception.
+
+#### Scenario: Platform branch covered on one host
+
+- **WHEN** code selects behavior by operating system
+- **THEN** the selection SHALL be callable with an explicit OS value
+- **AND** each candidate branch SHALL have a test
+
+#### Scenario: Startup failure path is testable
+
+- **WHEN** startup can terminate the process on a configuration error
+- **THEN** the decision SHALL be returned as an error by a testable function
+- **AND** only the process entrypoint SHALL be excluded
+
+### Requirement: Skipped suites are not a pass
+
+A CI run SHALL NOT report success when a fixture-dependent suite was skipped, unless the skip is covered by an explicit, reviewed allowlist entry that matches the package and test name exactly.
+
+#### Scenario: Missing fixture fails the gate
+
+- **WHEN** a fixture-dependent test skips and no allowlist entry matches its package and test name exactly
+- **THEN** the CI job SHALL fail
+- **AND** it SHALL name the skipped test and the fixture the allowlist documents
+
+#### Scenario: Allowlisted skip is reported
+
+- **WHEN** a skip matches the reviewed allowlist
+- **THEN** the job SHALL report it without failing
+- **AND** the allowlist entry SHALL be visible in the job log
+
+#### Scenario: A lookalike name is not allowlisted
+
+- **WHEN** a skip's package and test name are a prefix of an allowlisted entry
+- **THEN** the gate SHALL treat it as unexpected and fail
+
+#### Scenario: A package-level skip is not allowlisted by accident
+
+- **WHEN** a skip names a package but no test
+- **THEN** the gate SHALL fail unless an entry names that package with an empty test field

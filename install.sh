@@ -21,10 +21,41 @@ VERSION=$(curl -sL "https://api.github.com/repos/$REPO/releases/latest" \
 VNUM=$(echo "$VERSION" | sed 's/^v//')
 
 TARBALL="emb_${VNUM}_${TARGET}.tar.gz"
-URL="https://github.com/$REPO/releases/download/$VERSION/$TARBALL"
+BASE="https://github.com/$REPO/releases/download/$VERSION"
+URL="$BASE/$TARBALL"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
 
 echo "downloading emb $VERSION ($TARGET)..."
-curl -fsSL "$URL" | tar xz -C "$INSTALL_DIR"
+curl -fsSL "$URL" -o "$tmpdir/$TARBALL"
+
+if [ "${EMB_SKIP_VERIFY:-0}" = "1" ]; then
+  echo "warning: EMB_SKIP_VERIFY=1, checksum not verified" >&2
+else
+  if ! curl -fsSL "$BASE/SHA256SUMS" -o "$tmpdir/SHA256SUMS"; then
+    echo "error: release $VERSION has no SHA256SUMS manifest" >&2
+    echo "       set EMB_SKIP_VERIFY=1 to install without verification" >&2
+    exit 1
+  fi
+  expected=$(grep "  $TARBALL\$" "$tmpdir/SHA256SUMS" | awk '{print $1}')
+  if [ -z "$expected" ]; then
+    echo "error: $TARBALL is not listed in SHA256SUMS" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$tmpdir/$TARBALL" | awk '{print $1}')
+  else
+    actual=$(shasum -a 256 "$tmpdir/$TARBALL" | awk '{print $1}')
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "error: checksum mismatch for $TARBALL" >&2
+    echo "       expected $expected, got $actual" >&2
+    exit 1
+  fi
+fi
+
+tar xz -C "$INSTALL_DIR" -f "$tmpdir/$TARBALL"
 
 # Report what the tarball actually carried: the latest release may predate a
 # binary, and a fixed list would claim one that was never downloaded.

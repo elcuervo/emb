@@ -162,9 +162,9 @@ func smokeStart(t *testing.T, mutate func(*config.ModelConfig), cacheCfg string)
 		t.Fatalf("loading the %s fixture: %v", smokeModel, err)
 	}
 	reg.Add(smokeModel, entry)
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", cacheCfg, nil)
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() {
 		_ = srv.Close()
 		_ = reg.Close()

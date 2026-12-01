@@ -76,8 +76,13 @@ The `test` job runs the CGo-free packages (config, hfhub, resp, emverify,
 tokenizer, the verifier commands). A separate, path-filtered CGo job runs the
 rest (`./internal/...` and `./website/repl/`) with the ONNX runtime and the
 minilm fixture present, so the measured coverage is enforced rather than
-local-only. The CGo job reports the skipped-test count so a green run is
-distinguishable from one where the model-dependent tests did not run.
+local-only. That job fails on any skipped test that is not listed, with its
+fixture or opt-in reason, in `.github/skip-allowlist.txt`; a green run therefore
+means the fixture-dependent suites executed rather than quietly disappearing.
+The same job runs the race detector over the served path plus the dashboard,
+stress, telemetry, and command packages (`just race` mirrors the list), and the
+absolute timing/RSS budgets (`EMB_BENCH_BUDGETS=1`) run on the qualified
+reference tier rather than a shared CI runner.
 
 The CGo job also sets `EMB_BENCH_SMOKE=1`, so the autotune smoke gate
 (`just bench-smoke`) runs on every code change: it drives the production sampler

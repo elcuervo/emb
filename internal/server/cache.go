@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,16 +20,17 @@ import (
 type cacheEntry struct {
 	key   string
 	value []byte
+	// seq orders entries across shards. It is the cache's global recency
+	// clock: higher is more recent, so snapshots can merge shard-local lists
+	// into one MRU-to-LRU order without a global lock on the hit path.
+	seq uint64
 }
 
 // cacheModelStats tracks per-model cache activity for INFO's Keyspace section
-// and for EMB.INFO's per-model counters. Guarded by Cache.mu like the entry map.
+// and for EMB.INFO's per-model counters. The counters are atomic because the
+// shards update them concurrently; no lock is held on the hit path for them.
 type cacheModelStats struct {
-	hits, misses, evictions, entries int64
-	// bytes is what this model's entries occupy of the budget. The budget
-	// itself belongs to the cache, so a model reads its own bytes and the
-	// cache's limit.
-	bytes int64
+	hits, misses, evictions, entries, bytes atomic.Int64
 }
 
 type CacheModelStats struct {
@@ -39,20 +41,45 @@ type CacheModelStats struct {
 	Bytes     int64
 }
 
+// cacheShardCount bounds lock contention without making the budget unworkable:
+// the byte budget and eviction order stay global, only the maps and recency
+// lists are split.
+const cacheShardCount = 16
+
+type cacheShard struct {
+	mu      sync.Mutex
+	ll      *list.List
+	entries map[string]*list.Element
+}
+
+type cacheShards []*cacheShard
+
 type Cache struct {
-	mu                sync.Mutex
-	maxBytes          int64
-	curBytes          int64
-	ll                *list.List
-	entries           map[string]*list.Element
-	byModel           map[string]*cacheModelStats
-	hits              atomic.Int64
-	misses            atomic.Int64
-	evictions         atomic.Int64
-	generation        uint64
+	// shards is swapped atomically when a restored staging cache is published;
+	// readers keep using the snapshot they loaded, which stays valid.
+	shards     atomic.Pointer[cacheShards]
+	maxBytes   atomic.Int64
+	curBytes   atomic.Int64
+	clock      atomic.Uint64
+	generation atomic.Uint64
+	hits       atomic.Int64
+	misses     atomic.Int64
+	evictions  atomic.Int64
+	byModel    sync.Map // model -> *cacheModelStats
+
+	flushMu           sync.Mutex
 	flushes           uint64
 	flushedEntries    uint64
 	lastFlushDuration time.Duration
+	// budgetMu makes the add-and-evict pair atomic across shards. Reads (Get)
+	// never take it, so hits are not serialized behind writes or snapshots.
+	budgetMu sync.Mutex
+	// restoreOrder records entries appended by restoreAppendMRU (MRU to LRU) so
+	// publish can renumber their global sequence in that order.
+	restoreOrder []*cacheEntry
+	// restoreSeq counts restoreAppendMRU calls. Restored entries are numbered
+	// downwards so the first appended (MRU) sorts first before publish.
+	restoreSeq uint64
 }
 
 type CacheStats struct {
@@ -89,12 +116,24 @@ type CacheSnapshot struct {
 }
 
 func NewCache(maxBytes int64) *Cache {
-	return &Cache{
-		maxBytes: maxBytes,
-		ll:       list.New(),
-		entries:  make(map[string]*list.Element),
-		byModel:  make(map[string]*cacheModelStats),
+	c := &Cache{}
+	c.maxBytes.Store(maxBytes)
+	shards := make(cacheShards, cacheShardCount)
+	for i := range shards {
+		shards[i] = &cacheShard{ll: list.New(), entries: make(map[string]*list.Element)}
 	}
+	c.shards.Store(&shards)
+	return c
+}
+
+func (c *Cache) shardFor(key string) *cacheShard {
+	shards := c.shards.Load()
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return (*shards)[h%uint32(len(*shards))]
 }
 
 // modelOf extracts the model prefix from a cache key. Every key format ends in
@@ -191,162 +230,218 @@ func textCacheKey(model, text string) string {
 	return "txt:" + model + ":" + hex.EncodeToString(sum[:])
 }
 
-// perModel returns (creating on demand) the stats bucket for a model. Caller
-// holds c.mu.
+// perModel returns (creating on demand) the stats bucket for a model.
 func (c *Cache) perModel(model string) *cacheModelStats {
-	ms, ok := c.byModel[model]
-	if !ok {
-		ms = &cacheModelStats{}
-		c.byModel[model] = ms
+	if ms, ok := c.byModel.Load(model); ok {
+		return ms.(*cacheModelStats)
 	}
-	return ms
+	ms, _ := c.byModel.LoadOrStore(model, &cacheModelStats{})
+	return ms.(*cacheModelStats)
 }
 
 func (c *Cache) Get(key string) ([]byte, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	sh := c.shardFor(key)
 	model := modelOf(key)
 	ms := c.perModel(model)
 
-	elem, ok := c.entries[key]
+	sh.mu.Lock()
+	elem, ok := sh.entries[key]
 	if !ok {
-		ms.misses++
+		sh.mu.Unlock()
+		ms.misses.Add(1)
 		c.misses.Add(1)
 		return nil, false
 	}
-	c.ll.MoveToFront(elem)
-	val := elem.Value.(*cacheEntry).value
-	ms.hits++
+	sh.ll.MoveToFront(elem)
+	entry := elem.Value.(*cacheEntry)
+	entry.seq = c.clock.Add(1)
+	val := entry.value
+	sh.mu.Unlock()
+
+	ms.hits.Add(1)
 	c.hits.Add(1)
 	return val, true
 }
 
 func (c *Cache) Set(key string, value []byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	entryBytes := int64(len(key) + len(value) + 48)
-	if c.maxBytes > 0 && entryBytes > c.maxBytes {
+	if max := c.maxBytes.Load(); max > 0 && entryBytes > max {
 		return
 	}
 
 	// Copy the value: callers pass sub-slices of a larger buffer (one row of a
 	// batch-wide embedding buffer), and retaining one row would pin the batch.
 	value = append([]byte(nil), value...)
+	model := modelOf(key)
+	sh := c.shardFor(key)
 
-	if elem, ok := c.entries[key]; ok {
-		c.ll.MoveToFront(elem)
+	c.budgetMu.Lock()
+	defer c.budgetMu.Unlock()
+
+	sh.mu.Lock()
+	if elem, ok := sh.entries[key]; ok {
+		sh.ll.MoveToFront(elem)
 		entry := elem.Value.(*cacheEntry)
 		delta := int64(len(value) - len(entry.value))
-		c.curBytes += delta
-		c.perModel(modelOf(key)).bytes += delta
 		entry.value = value
-		c.generation++
-		for c.maxBytes > 0 && c.curBytes > c.maxBytes && c.ll.Len() > 0 {
-			c.evictTailLocked()
-		}
-		return
+		entry.seq = c.clock.Add(1)
+		sh.mu.Unlock()
+		c.curBytes.Add(delta)
+		c.perModel(model).bytes.Add(delta)
+	} else {
+		elem := sh.ll.PushFront(&cacheEntry{key: key, value: value, seq: c.clock.Add(1)})
+		sh.entries[key] = elem
+		sh.mu.Unlock()
+		c.curBytes.Add(entryBytes)
+		ms := c.perModel(model)
+		ms.entries.Add(1)
+		ms.bytes.Add(entryBytes)
 	}
-
-	for c.maxBytes > 0 && c.curBytes+entryBytes > c.maxBytes && c.ll.Len() > 0 {
-		c.evictTailLocked()
-	}
-
-	elem := c.ll.PushFront(&cacheEntry{key: key, value: value})
-	c.entries[key] = elem
-	c.curBytes += entryBytes
-	ms := c.perModel(modelOf(key))
-	ms.entries++
-	ms.bytes += entryBytes
-	c.generation++
+	c.generation.Add(1)
+	c.evict()
 }
 
-// evictTailLocked removes the least-recently-used entry and updates byte and
-// per-model accounting. Returns the removed entry (nil when empty). Caller
-// holds c.mu.
+// evict removes least-recently-used entries across all shards until the global
+// budget holds. Each shard's tail is its local LRU, so the globally oldest
+// entry is the tail with the smallest sequence number.
+func (c *Cache) evict() {
+	for {
+		max := c.maxBytes.Load()
+		if max <= 0 || c.curBytes.Load() <= max {
+			return
+		}
+		// Accounting can say over budget while no entry remains; stop rather
+		// than spin on an empty cache.
+		if !c.evictGlobalTail() {
+			return
+		}
+	}
+}
+
+func (c *Cache) evictGlobalTail() bool {
+	return c.evictTailLocked() != nil
+}
+
+// evictTailLocked removes the globally least-recently-used entry and returns it
+// (nil when every shard is empty). The name keeps the historical white-box
+// seam; the shards take their own locks, so no caller-held lock is required.
 func (c *Cache) evictTailLocked() *cacheEntry {
-	back := c.ll.Back()
-	if back == nil {
+	shards := c.shards.Load()
+	var chosen *cacheShard
+	chosenSeq := ^uint64(0)
+	for _, sh := range *shards {
+		sh.mu.Lock()
+		if back := sh.ll.Back(); back != nil {
+			seq := back.Value.(*cacheEntry).seq
+			if seq < chosenSeq {
+				chosenSeq = seq
+				chosen = sh
+			}
+		}
+		sh.mu.Unlock()
+	}
+	if chosen == nil {
 		return nil
 	}
+	chosen.mu.Lock()
+	back := chosen.ll.Back()
 	removed := back.Value.(*cacheEntry)
 	removedBytes := int64(len(removed.key) + len(removed.value) + 48)
-	c.curBytes -= removedBytes
-	delete(c.entries, removed.key)
-	c.ll.Remove(back)
+	chosen.ll.Remove(back)
+	delete(chosen.entries, removed.key)
+	chosen.mu.Unlock()
+
+	c.curBytes.Add(-removedBytes)
 	c.evictions.Add(1)
 	ms := c.perModel(modelOf(removed.key))
-	ms.evictions++
-	ms.entries--
-	ms.bytes -= removedBytes
-	c.generation++
+	ms.evictions.Add(1)
+	ms.entries.Add(-1)
+	ms.bytes.Add(-removedBytes)
+	c.generation.Add(1)
 	return removed
 }
 
 // SetMaxBytes resizes the cache budget immediately, evicting the LRU tail as
 // needed so the cache never exceeds the new budget.
 func (c *Cache) SetMaxBytes(maxBytes int64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.maxBytes = maxBytes
-	for c.maxBytes > 0 && c.curBytes > c.maxBytes && c.ll.Len() > 0 {
-		c.evictTailLocked()
-	}
+	c.budgetMu.Lock()
+	c.maxBytes.Store(maxBytes)
+	c.evict()
+	c.budgetMu.Unlock()
 }
 
 func (c *Cache) Stats() CacheStats {
-	c.mu.Lock()
-	entries := c.ll.Len()
-	curBytes := c.curBytes
-	maxBytes := c.maxBytes
-	generation := c.generation
+	c.budgetMu.Lock()
+	defer c.budgetMu.Unlock()
+	shards := c.shards.Load()
+	entries := 0
+	for _, sh := range *shards {
+		sh.mu.Lock()
+		entries += sh.ll.Len()
+		sh.mu.Unlock()
+	}
+	byModel := make(map[string]CacheModelStats)
+	c.byModel.Range(func(k, v any) bool {
+		ms := v.(*cacheModelStats)
+		byModel[k.(string)] = CacheModelStats{
+			Hits:      ms.hits.Load(),
+			Misses:    ms.misses.Load(),
+			Evictions: ms.evictions.Load(),
+			Entries:   ms.entries.Load(),
+			Bytes:     ms.bytes.Load(),
+		}
+		return true
+	})
+	c.flushMu.Lock()
 	flushes := c.flushes
 	flushedEntries := c.flushedEntries
 	lastFlushDuration := c.lastFlushDuration
-	byModel := make(map[string]CacheModelStats, len(c.byModel))
-	for m, ms := range c.byModel {
-		byModel[m] = CacheModelStats{
-			Hits: ms.hits, Misses: ms.misses, Evictions: ms.evictions,
-			Entries: ms.entries, Bytes: ms.bytes,
-		}
-	}
-	c.mu.Unlock()
+	c.flushMu.Unlock()
 	return CacheStats{
 		Hits:              c.hits.Load(),
 		Misses:            c.misses.Load(),
 		Evictions:         c.evictions.Load(),
 		Entries:           entries,
-		MaxBytes:          maxBytes,
-		CurBytes:          curBytes,
+		MaxBytes:          c.maxBytes.Load(),
+		CurBytes:          c.curBytes.Load(),
 		ByModel:           byModel,
-		Generation:        generation,
+		Generation:        c.generation.Load(),
 		Flushes:           flushes,
 		FlushedEntries:    flushedEntries,
 		LastFlushDuration: lastFlushDuration,
 	}
 }
 
-// Flush removes all entries in O(1), preserving the budget and cumulative
+// Flush removes all entries, preserving the budget and cumulative
 // hit/miss/eviction counters. It returns the number of removed entries.
 func (c *Cache) Flush() int {
 	start := time.Now()
-	c.mu.Lock()
-	n := c.ll.Len()
-	c.ll = list.New()
-	c.entries = make(map[string]*list.Element)
-	c.curBytes = 0
-	for _, ms := range c.byModel {
-		ms.entries = 0
-		ms.bytes = 0
+	c.budgetMu.Lock()
+	defer c.budgetMu.Unlock()
+	shards := c.shards.Load()
+	n := 0
+	for _, sh := range *shards {
+		sh.mu.Lock()
+		n += sh.ll.Len()
+		sh.ll = list.New()
+		sh.entries = make(map[string]*list.Element)
+		sh.mu.Unlock()
 	}
+	c.curBytes.Store(0)
+	c.byModel.Range(func(_, v any) bool {
+		ms := v.(*cacheModelStats)
+		ms.entries.Store(0)
+		ms.bytes.Store(0)
+		return true
+	})
 	if n > 0 {
-		c.generation++
+		c.generation.Add(1)
 	}
+	c.flushMu.Lock()
 	c.flushes++
 	c.flushedEntries += uint64(n)
 	c.lastFlushDuration = time.Since(start)
-	c.mu.Unlock()
+	c.flushMu.Unlock()
 	return n
 }
 
@@ -354,52 +449,73 @@ func (c *Cache) Flush() int {
 // order of all remaining entries. It returns the number removed.
 func (c *Cache) FlushModel(model string) int {
 	start := time.Now()
-	c.mu.Lock()
+	c.budgetMu.Lock()
+	defer c.budgetMu.Unlock()
+	shards := c.shards.Load()
 	n := 0
-	for elem := c.ll.Front(); elem != nil; {
-		next := elem.Next()
-		entry := elem.Value.(*cacheEntry)
-		if modelOf(entry.key) == model {
-			removedBytes := int64(len(entry.key) + len(entry.value) + 48)
-			c.curBytes -= removedBytes
-			if ms := c.byModel[model]; ms != nil {
-				ms.bytes -= removedBytes
+	var removedBytes int64
+	for _, sh := range *shards {
+		sh.mu.Lock()
+		for elem := sh.ll.Front(); elem != nil; {
+			next := elem.Next()
+			entry := elem.Value.(*cacheEntry)
+			if modelOf(entry.key) == model {
+				removedBytes += int64(len(entry.key) + len(entry.value) + 48)
+				delete(sh.entries, entry.key)
+				sh.ll.Remove(elem)
+				n++
 			}
-			delete(c.entries, entry.key)
-			c.ll.Remove(elem)
-			n++
+			elem = next
 		}
-		elem = next
-	}
-	if ms := c.byModel[model]; ms != nil {
-		ms.entries -= int64(n)
+		sh.mu.Unlock()
 	}
 	if n > 0 {
-		c.generation++
+		c.curBytes.Add(-removedBytes)
+		stats := c.perModel(model)
+		stats.entries.Add(int64(-n))
+		stats.bytes.Add(-removedBytes)
+		c.generation.Add(1)
 	}
+	c.flushMu.Lock()
 	c.flushes++
 	c.flushedEntries += uint64(n)
 	c.lastFlushDuration = time.Since(start)
-	c.mu.Unlock()
+	c.flushMu.Unlock()
 	return n
 }
 
-// Snapshot captures only immutable descriptors while holding the cache lock;
-// callers perform payload encoding and I/O after the lock is released.
+// Snapshot captures immutable descriptors from each shard under that shard's
+// lock only, then merges them by sequence number. A hit on another shard never
+// waits for the traversal, and no lock is held for the merge or the encoding.
 func (c *Cache) Snapshot() CacheSnapshot {
 	start := time.Now()
-	c.mu.Lock()
-	entries := make([]CacheSnapshotEntry, 0, c.ll.Len())
-	for elem := c.ll.Front(); elem != nil; elem = elem.Next() {
-		entry := elem.Value.(*cacheEntry)
-		entries = append(entries, CacheSnapshotEntry{Key: entry.key, Value: entry.value})
+	shards := c.shards.Load()
+	type sequenced struct {
+		entry CacheSnapshotEntry
+		seq   uint64
+	}
+	var all []sequenced
+	for _, sh := range *shards {
+		sh.mu.Lock()
+		for elem := sh.ll.Front(); elem != nil; elem = elem.Next() {
+			entry := elem.Value.(*cacheEntry)
+			all = append(all, sequenced{
+				entry: CacheSnapshotEntry{Key: entry.key, Value: entry.value},
+				seq:   entry.seq,
+			})
+		}
+		sh.mu.Unlock()
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].seq > all[j].seq })
+	entries := make([]CacheSnapshotEntry, len(all))
+	for i := range all {
+		entries[i] = all[i].entry
 	}
 	snapshot := CacheSnapshot{
 		Entries:    entries,
-		Generation: c.generation,
-		CurBytes:   c.curBytes,
+		Generation: c.generation.Load(),
+		CurBytes:   c.curBytes.Load(),
 	}
-	c.mu.Unlock()
 	snapshot.CaptureDuration = time.Since(start)
 	return snapshot
 }
@@ -408,33 +524,40 @@ func (c *Cache) Snapshot() CacheSnapshot {
 // It is used only by an unpublished staging cache during startup restore.
 func (c *Cache) restoreAppendMRU(key string, value []byte) bool {
 	entryBytes := int64(len(key) + len(value) + 48)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.maxBytes <= 0 || entryBytes > c.maxBytes-c.curBytes {
+	if max := c.maxBytes.Load(); max <= 0 || entryBytes > max-c.curBytes.Load() {
 		return false
 	}
-	if _, exists := c.entries[key]; exists {
+	sh := c.shardFor(key)
+	sh.mu.Lock()
+	if _, exists := sh.entries[key]; exists {
+		sh.mu.Unlock()
 		return false
 	}
-	entry := &cacheEntry{key: key, value: value}
-	c.entries[key] = c.ll.PushBack(entry)
-	c.curBytes += entryBytes
-	c.perModel(modelOf(key)).entries++
+	c.restoreSeq++
+	entry := &cacheEntry{key: key, value: value, seq: ^uint64(0) - c.restoreSeq}
+	sh.entries[key] = sh.ll.PushBack(entry)
+	c.restoreOrder = append(c.restoreOrder, entry)
+	sh.mu.Unlock()
+	c.curBytes.Add(entryBytes)
+	c.perModel(modelOf(key)).entries.Add(1)
 	return true
 }
 
 // replaceStorageFrom atomically publishes a validated staging cache while
 // preserving this process's cumulative counters and configured byte budget.
 func (c *Cache) replaceStorageFrom(staging *Cache) {
-	staging.mu.Lock()
-	c.mu.Lock()
-	c.ll = staging.ll
-	c.entries = staging.entries
-	c.byModel = staging.byModel
-	c.curBytes = staging.curBytes
-	c.generation++
-	c.mu.Unlock()
-	staging.mu.Unlock()
+	// Restored entries were appended MRU to LRU; number them LRU to MRU so the
+	// MRU entry carries the highest sequence and future writes outrank them all.
+	for i := len(staging.restoreOrder) - 1; i >= 0; i-- {
+		staging.restoreOrder[i].seq = c.clock.Add(1)
+	}
+	c.shards.Store(staging.shards.Load())
+	c.curBytes.Store(staging.curBytes.Load())
+	staging.byModel.Range(func(k, v any) bool {
+		c.byModel.Store(k, v)
+		return true
+	})
+	c.generation.Add(1)
 }
 
 // totalSystemMemory is a test seam for the auto-tuned cache budget.

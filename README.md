@@ -13,6 +13,8 @@ An inference server for embeddings and scripted decision models.
 [![emb gem](https://img.shields.io/gem/v/emb?logo=rubygems&color=red&label=emb)](https://rubygems.org/gems/emb)
 [![emb-server gem](https://img.shields.io/gem/v/emb-server?logo=rubygems&color=red&label=emb-server)](https://rubygems.org/gems/emb-server)
 
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
 `emb` speaks the Redis protocol, so any Redis client (`redis-cli`, `redis-py`,
 `redis-rb`, …) can call it without a special library. Embeddings come back as
 raw float32 bytes by default:
@@ -31,7 +33,7 @@ redis-cli -3 EMB minilm VALUES "hello world"
 - Works with any Redis client: RESP2 by default, RESP3 via `HELLO 3`.
   Embeddings are compact little-endian float32 bytes, or a readable `VALUES`
   envelope for clients that can't decode raw floats.
-- ONNX Runtime inference on CPU or GPU through CGo, with optional int8
+- ONNX Runtime inference on CPU through CGo, with optional int8
   quantization.
 - Auto-downloads models from HuggingFace and auto-detects dim, max_length,
   output tensor, and pooling from the ONNX graph and `config.json`.
@@ -84,6 +86,14 @@ curl -fsSL https://github.com/elcuervo/emb/raw/main/install.sh | EMB_INSTALL_DIR
 Platforms: macOS (Apple Silicon) and Linux (amd64, arm64). You can also install
 the [`emb-server`](https://rubygems.org/gems/emb-server) gem and run `emb`
 directly.
+
+The installer verifies the release's `SHA256SUMS` manifest before extraction and
+refuses a release that has none. Set `EMB_SKIP_VERIFY=1` to install without the
+check.
+
+The release tarballs bundle ONNX Runtime beside the binary. For a system install,
+point `emb` at the library directory with `-ort-lib /path/to/lib` (or
+`LD_LIBRARY_PATH` on Linux).
 
 ## Quick start
 

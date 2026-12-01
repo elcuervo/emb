@@ -90,3 +90,29 @@ func benchmarkReadRESP(b *testing.B, r *bufio.Reader) {
 		b.Fatal(err)
 	}
 }
+
+// TestCacheHitAllocations pins the hit path: a sharded lookup must not allocate.
+func TestCacheHitAllocations(t *testing.T) {
+	c := NewCache(1 << 20)
+	key := textCacheKey("m", "hello")
+	c.Set(key, []byte{1, 2, 3, 4})
+	allocs := testing.AllocsPerRun(100, func() {
+		if _, ok := c.Get(key); !ok {
+			t.Fatal("cache hit reported a miss")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("cache hit allocated %.1f objects, want 0", allocs)
+	}
+}
+
+func TestUnboundedCacheSkipsEviction(t *testing.T) {
+	c := NewCache(0)
+	c.Set("k", []byte{1, 2, 3, 4})
+	if _, ok := c.Get("k"); !ok {
+		t.Fatal("unbounded cache dropped an entry")
+	}
+	if got := c.Stats().Evictions; got != 0 {
+		t.Fatalf("evictions = %d, want 0", got)
+	}
+}

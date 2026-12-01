@@ -145,6 +145,16 @@ just bench-fargate-diff <baseline.json> <candidate.json>    # same-host, per-cel
 The diff gates inference-bound cells (<5000 req/s) at req/s ≥ −5% and p50 ≤ +10%,
 and saturated cells at p50 only.
 
+## Which gate runs where
+
+The required per-change gate is `EMB_BENCH_SMOKE=1` in the CGo test job: it
+asserts the autotune contract and a relative throughput change against a
+same-run control arm, so it needs no qualified host. The absolute budgets
+(`EMB_BENCH_BUDGETS=1` — latency parity, memory, and throughput scaling) run on
+the qualified reference tier, because their numbers only mean something on a
+host that passes the contract above. A pull request must not fail on a shared
+runner's absolute timing.
+
 ## The per-change smoke gate
 
 ```bash

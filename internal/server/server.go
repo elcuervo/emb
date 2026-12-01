@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -37,6 +38,9 @@ const (
 
 type connState struct {
 	authenticated bool
+	// wrapped is the reply-counting connection, created once per connection
+	// instead of once per command.
+	wrapped redcon.Conn
 	// inProgress counts the command currently executing on this connection.
 	inProgress atomic.Int32
 	// closeAfter makes the dispatch close the connection once the running
@@ -52,8 +56,9 @@ type Server struct {
 	// routes is the contract doc of every mux registration, for coverage tests.
 	routes       []contract.Doc
 	srv          *redcon.Server
-	ln           net.Listener
+	boundAddr    atomic.Value // string; the bound address, published by listen
 	active       sync.WaitGroup
+	panics       atomic.Int64
 	admissionMu  sync.Mutex
 	shuttingDown atomic.Bool
 	// shutdownReqs is the entrypoint's shutdown-request loop (nil in tests that
@@ -192,13 +197,33 @@ type Server struct {
 // deadline. Callers must not destroy native model resources in this case.
 var ErrShutdownTimeout = errors.New("server shutdown deadline exceeded")
 
-func isInferenceCommand(name string) bool {
-	switch name {
-	case "emb", "emb.multi", "emb.img", "emb.imgmulti", "emb.eval", "emb.evsha":
-		return true
-	default:
-		return false
+// inferenceCommandNames are compared case-insensitively against the raw
+// command argument, avoiding the ToLower + string allocations per command.
+var inferenceCommandNames = [][]byte{
+	[]byte("emb"), []byte("emb.multi"), []byte("emb.img"),
+	[]byte("emb.imgmulti"), []byte("emb.eval"), []byte("emb.evsha"),
+}
+
+func isInferenceCommandBytes(name []byte) bool {
+	for _, candidate := range inferenceCommandNames {
+		if bytes.EqualFold(name, candidate) {
+			return true
+		}
 	}
+	return false
+}
+
+// testHookBeforeHandler is a test seam: the fault-containment test panics in
+// it to prove the dispatch boundary contains the panic.
+var testHookBeforeHandler func(redcon.Conn, redcon.Command)
+
+func (s *Server) recordPanic(cmd redcon.Command, r any) {
+	s.panics.Add(1)
+	name := ""
+	if len(cmd.Args) > 0 {
+		name = string(cmd.Args[0])
+	}
+	log.Printf("panic in command %q: %v", name, r)
 }
 
 // admitInference atomically checks the stop state and the concurrency cap and
@@ -456,14 +481,27 @@ func New(addr string, reg *registry.Registry, password string, cacheConfig strin
 	s.route(mux, doc("EMB.SAVE"), s.handleSAVE)
 
 	s.srv = redcon.NewServer(addr, func(conn redcon.Conn, cmd redcon.Command) {
+		defer func() {
+			if r := recover(); r != nil {
+				s.recordPanic(cmd, r)
+				conn.WriteError("ERR internal error")
+			}
+		}()
 		// Account the received command: cmd.Raw is the full RESP bytes including
 		// framing. Counted before auth so ALL traffic is reflected in INFO.
 		if len(cmd.Raw) > 0 {
 			s.netIn.Add(uint64(len(cmd.Raw)))
 		}
-		// Wrap the connection so every reply written by any handler is counted
-		// towards total_net_output_bytes.
-		conn = s.wrapConn(conn)
+		// Wrap the connection once so every reply written by any handler is
+		// counted towards total_net_output_bytes without allocating per command.
+		var st *connState
+		if state, ok := conn.Context().(*connState); ok && state != nil {
+			st = state
+			if state.wrapped == nil {
+				state.wrapped = s.wrapConn(conn)
+			}
+			conn = state.wrapped
+		}
 
 		// Clients stopped: no command is executed and the connection closes
 		// without a reply, as when Redis exits. Pipelined commands behind a
@@ -472,9 +510,7 @@ func New(addr string, reg *registry.Registry, password string, cacheConfig strin
 			_ = conn.Close()
 			return
 		}
-		var st *connState
-		if state, ok := conn.Context().(*connState); ok && state != nil {
-			st = state
+		if st != nil {
 			st.inProgress.Add(1)
 		}
 		var release func()
@@ -509,12 +545,15 @@ func New(addr string, reg *registry.Registry, password string, cacheConfig strin
 		// commands keep answering during saturation so operators can still
 		// observe and probe. The counter increments for every EMB command so
 		// EMB.STATS/INFO report live in-flight counts even when the cap is 0.
-		if len(cmd.Args) > 0 && isInferenceCommand(strings.ToLower(string(cmd.Args[0]))) {
+		if len(cmd.Args) > 0 && isInferenceCommandBytes(cmd.Args[0]) {
 			var ok bool
 			release, ok = s.admitCommand(conn)
 			if !ok {
 				return
 			}
+		}
+		if testHookBeforeHandler != nil {
+			testHookBeforeHandler(conn, cmd)
 		}
 		mux.ServeRESP(conn, cmd)
 	},
@@ -574,6 +613,15 @@ func (s *Server) Start() (<-chan error, error) {
 	return done, nil
 }
 
+// Addr returns the address the server is listening on. Before Start it is the
+// configured address; after a :0 bind it is the assigned port.
+func (s *Server) Addr() string {
+	if a, ok := s.boundAddr.Load().(string); ok {
+		return a
+	}
+	return s.addr
+}
+
 // startTelemetry launches the OTLP exporter once the listener is bound. It is
 // a no-op when telemetry is not configured.
 func (s *Server) startTelemetry() {
@@ -593,7 +641,7 @@ func (s *Server) listen() (net.Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listening on %s: %w", s.addr, err)
 	}
-	s.ln = ln
+	s.boundAddr.Store(ln.Addr().String())
 	gate := newGateListener(ln)
 	s.gate.Store(gate)
 	if s.tlsConfig != nil {
@@ -669,8 +717,12 @@ func (s *Server) admitQuarantine(model string, entry *registry.ModelEntry) {
 	}
 }
 
+// Close stops accepting work, waits up to the drain timeout for in-flight
+// requests, then releases the listener, snapshot coordinator, and telemetry.
+// It is safe to call more than once.
 func (s *Server) Close() error {
 	s.beginDraining()
+	drainErr := s.waitActive()
 	s.persistenceMu.RLock()
 	coordinator := s.snapshot
 	s.persistenceMu.RUnlock()
@@ -687,7 +739,27 @@ func (s *Server) Close() error {
 		gate.Release()
 		_ = gate.Close()
 	}
-	return s.closeRedcon()
+	return errors.Join(drainErr, s.closeRedcon())
+}
+
+// waitActive waits for admitted work, bounded by the drain timeout so a stuck
+// request cannot hang Close forever.
+func (s *Server) waitActive() error {
+	done := make(chan struct{})
+	go func() {
+		s.active.Wait()
+		close(done)
+	}()
+	timeout := s.drainTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	select {
+	case <-done:
+		return nil
+	case <-time.After(timeout):
+		return ErrShutdownTimeout
+	}
 }
 
 // closeRedcon stops redcon's serve loop, tolerating a Close that races the

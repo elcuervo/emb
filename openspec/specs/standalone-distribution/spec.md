@@ -90,3 +90,68 @@ The macOS binary SHALL use `@loader_path` to find `libonnxruntime.dylib` so it r
 - **GIVEN** a macOS release binary
 - **WHEN** `otool -L emb` is run
 - **THEN** the `libonnxruntime.dylib` entry SHALL reference `@loader_path/libonnxruntime.dylib`
+
+### Requirement: Published artifacts are smoke-tested
+
+Every published release artifact SHALL be downloaded and executed after the release build, and the release SHALL fail if an artifact cannot start or reports a version other than the release tag. Verification SHALL complete before any gem-publish job starts, so a broken artifact never ships beside a published gem.
+
+#### Scenario: Tarball starts and reports its tag
+
+- **WHEN** a release build publishes a tarball
+- **THEN** the workflow SHALL extract it, run `emb -version`, and assert the reported version equals the tag
+
+#### Scenario: A broken artifact fails the release
+
+- **WHEN** an artifact fails to start or reports the wrong version
+- **THEN** the release SHALL fail before the gem-publish jobs run
+
+#### Scenario: Verification gates gem publication
+
+- **WHEN** artifact verification fails while the image build succeeds
+- **THEN** neither gem-publish job SHALL start
+
+### Requirement: Release checksums are published and verified
+
+Each release SHALL publish a checksum manifest covering every tarball, and the install script SHALL verify the downloaded tarball against it before extraction.
+
+#### Scenario: Install verifies the download
+
+- **WHEN** the install script downloads a tarball
+- **THEN** it SHALL verify the tarball's checksum against the published manifest
+- **AND** it SHALL abort without extracting on a mismatch
+
+#### Scenario: Release without a manifest fails closed
+
+- **WHEN** the resolved release has no checksum manifest
+- **THEN** the install script SHALL fail with a clear error unless the user explicitly opts out of verification
+
+### Requirement: Linux binary resolves a co-located runtime
+
+A Linux `emb` binary SHALL locate `libonnxruntime.so*` placed beside the executable and SHALL prefer it over a runtime found on the loader path, so a tarball extracted into an arbitrary directory runs its bundled runtime deterministically. `-ort-lib` SHALL accept either the shared library file or a directory containing the platform's library names, and SHALL take precedence over both.
+
+#### Scenario: Extracted Linux tarball runs
+
+- **WHEN** a Linux tarball is extracted into an empty directory
+- **AND** `./emb -version` is run from that directory
+- **THEN** the command SHALL succeed without `LD_LIBRARY_PATH` or a system runtime install
+
+#### Scenario: Co-located runtime beats the loader path
+
+- **WHEN** a runtime exists both beside the executable and on the loader path
+- **THEN** the binary SHALL load the co-located one
+
+#### Scenario: Explicit runtime path still wins
+
+- **WHEN** `-ort-lib` names a directory containing the runtime
+- **THEN** the binary SHALL load the runtime from that directory
+- **AND** it SHALL take precedence over the co-located copy
+
+#### Scenario: Explicit runtime file is accepted
+
+- **WHEN** `-ort-lib` names the shared library file itself
+- **THEN** the binary SHALL load that file
+
+#### Scenario: Missing runtime is reported clearly
+
+- **WHEN** no runtime can be found beside the binary or on the loader path
+- **THEN** startup SHALL fail with an error naming the searched locations and the `-ort-lib` remedy

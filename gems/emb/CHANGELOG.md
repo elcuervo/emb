@@ -3,7 +3,7 @@
 All notable changes to the `emb` gem are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.4.3.pre4] - unreleased
+## [0.5.0.pre1] - unreleased
 
 ### Changed
 

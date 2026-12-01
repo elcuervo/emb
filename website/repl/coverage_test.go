@@ -206,7 +206,7 @@ func TestSendFailureBranches(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			b := bridgeWithFake(t, tc.fake)
-			_, _, err := b.send([]string{"PING"}, 2)
+			_, _, err := b.send([]string{"PING"}, 2, time.Second)
 			var be *bridgeError
 			if !errors.As(err, &be) || be.code != tc.code {
 				t.Fatalf("send error = %v, want code %q", err, tc.code)
@@ -220,13 +220,13 @@ func TestSendFailureBranches(t *testing.T) {
 	t.Run("starting then unavailable", func(t *testing.T) {
 		f := &fakeUpstream{ensureErr: errors.New("down")}
 		b := bridgeWithFake(t, f)
-		_, _, err := b.send([]string{"PING"}, 2)
+		_, _, err := b.send([]string{"PING"}, 2, time.Second)
 		var be *bridgeError
 		if !errors.As(err, &be) || be.code != codeStarting {
 			t.Fatalf("first dial failure = %v, want starting", err)
 		}
 		b.everOK.Store(true)
-		_, _, err = b.send([]string{"PING"}, 2)
+		_, _, err = b.send([]string{"PING"}, 2, time.Second)
 		if !errors.As(err, &be) || be.code != codeUnavailable {
 			t.Fatalf("after a prior success = %v, want unavailable", err)
 		}
@@ -244,7 +244,7 @@ func TestSendFailureBranches(t *testing.T) {
 			}
 			return base
 		}
-		rep, elapsed, err := b.send([]string{"PING"}, 2)
+		rep, elapsed, err := b.send([]string{"PING"}, 2, time.Second)
 		if err != nil || rep.Str != "PONG" {
 			t.Fatalf("send = %+v, %v", rep, err)
 		}

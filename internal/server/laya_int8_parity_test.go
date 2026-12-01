@@ -254,9 +254,9 @@ func TestLayaInt8Parity(t *testing.T) {
 		reg.Add(m.name, entry)
 	}
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil)
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() { _ = srv.Close() })
 	time.Sleep(50 * time.Millisecond)
 

@@ -156,15 +156,50 @@ func (b *Batcher) run() {
 	defer close(b.runDone)
 	var batch []batchItem
 	budget := 0
+	var deads []time.Time
+	var all []Encoding
+	var offsets []int
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	var lastDispatch time.Time
+
+	stopTimer := func() {
+		if timer == nil {
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerC = nil
+	}
+	armTimer := func(d time.Duration) {
+		if timer == nil {
+			timer = time.NewTimer(d)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(d)
+		}
+		timerC = timer.C
+	}
+	defer stopTimer()
 
 	flush := func() {
+		stopTimer()
 		if len(batch) == 0 {
 			return
 		}
 		// Drop work whose caller has already gone away before it can consume a
 		// run: an abandoned request must not make the batch wait for it.
 		live := batch[:0]
-		deads := make([]time.Time, 0, len(batch))
+		deads = deads[:0]
 		for _, it := range batch {
 			if it.req.Ctx != nil && it.req.Ctx.Err() != nil {
 				b.errors.Add(1)
@@ -180,10 +215,15 @@ func (b *Batcher) run() {
 			return
 		}
 		start := time.Now()
+		lastDispatch = start
 		b.busy.Add(1)
 
-		all := make([]Encoding, 0, len(batch))
-		offsets := make([]int, len(batch))
+		all = all[:0]
+		if cap(offsets) < len(batch) {
+			offsets = make([]int, len(batch))
+		} else {
+			offsets = offsets[:len(batch)]
+		}
 		totalTokens := 0
 		for i, it := range batch {
 			offsets[i] = len(all)
@@ -279,16 +319,23 @@ func (b *Batcher) run() {
 	}
 
 	enqueue := func(it batchItem) {
-		// Idle-flush: serve the first pending request immediately — draining
-		// whatever is already queued so bursts still coalesce — instead of
-		// waiting out the batching window. A lone request therefore incurs no
-		// artificial delay when the run loop is idle.
 		appendItem(it)
 		for len(batch) < b.maxBatch &&
 			(b.maxBatchTokens <= 0 || budget < b.maxBatchTokens) &&
 			tryAppendOne() {
 		}
-		flush()
+		// Idle-flush: with no recent dispatch there is no window to wait out,
+		// so a lone request is served immediately. After a run, hold arrivals
+		// for the rest of the configured window so a burst shares one batch.
+		if b.timeout <= 0 || time.Since(lastDispatch) >= b.timeout {
+			flush()
+			return
+		}
+		if len(batch) >= b.maxBatch || (b.maxBatchTokens > 0 && budget >= b.maxBatchTokens) {
+			flush()
+			return
+		}
+		armTimer(b.timeout - time.Since(lastDispatch))
 	}
 
 	for {
@@ -310,6 +357,8 @@ func (b *Batcher) run() {
 				continue
 			}
 			enqueue(batchItem{req: tr.req, encs: tr.encs, tokens: tr.tokens})
+		case <-timerC:
+			flush()
 		case <-b.done:
 			flush()
 			return

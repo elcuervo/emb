@@ -53,6 +53,12 @@ type EvalOptions struct {
 	// allocate across emb.run / emb.run_batch (data, fill, and padded batch
 	// merges); zero uses DefaultMaxRequestElements.
 	MaxTensorElements int64
+	// MaxMemoryBytes bounds the plain Lua data (strings and tables) the
+	// evaluation may allocate; zero uses DefaultMaxMemoryBytes.
+	MaxMemoryBytes int64
+	// MaxOps bounds the allocation-heavy host operations; zero uses
+	// DefaultMaxOps.
+	MaxOps int
 }
 
 // Eval compiles and runs `source` in a fresh sandboxed Lua state with KEYS and
@@ -98,9 +104,17 @@ func runProto(proto *lua.FunctionProto, keys, argv []string, hosts Hosts, opts E
 		opts.Deadline = DefaultDeadline
 	}
 
+	maxMemory := opts.MaxMemoryBytes
+	if maxMemory <= 0 {
+		maxMemory = DefaultMaxMemoryBytes
+	}
+	maxOps := opts.MaxOps
+	if maxOps <= 0 {
+		maxOps = DefaultMaxOps
+	}
 	ls := lua.NewState(lua.Options{SkipOpenLibs: true})
 	defer ls.Close()
-	openSandboxLibs(ls)
+	openSandboxLibs(ls, newMemoryBudget(maxMemory, maxOps))
 	registerHosts(ls, hosts)
 
 	// KEYS/ARGV globals: the wrapper also passes them as function args so
@@ -127,6 +141,9 @@ func runProto(proto *lua.FunctionProto, keys, argv []string, hosts Hosts, opts E
 		if ctx.Err() == context.DeadlineExceeded {
 			return lua.LNil, ErrDeadlineExceeded
 		}
+		if strings.Contains(err.Error(), ErrMemoryBudget.Error()) {
+			return lua.LNil, ErrMemoryBudget
+		}
 		return lua.LNil, fmt.Errorf("executing script: %w", err)
 	}
 	if ls.GetTop() == 0 {
@@ -139,7 +156,7 @@ func runProto(proto *lua.FunctionProto, keys, argv []string, hosts Hosts, opts E
 // curated subset: os, io, debug, package/require, file loaders, channels and
 // coroutines are removed after the fact, and non-deterministic math functions
 // are dropped (scripts must be pure compute so replies are cacheable).
-func openSandboxLibs(ls *lua.LState) {
+func openSandboxLibs(ls *lua.LState, budget *memoryBudget) {
 	ls.OpenLibs()
 	for _, name := range []string{
 		lua.OsLibName, lua.IoLibName, lua.DebugLibName, lua.LoadLibName,
@@ -151,6 +168,23 @@ func openSandboxLibs(ls *lua.LState) {
 	if mathTab, ok := ls.GetGlobal("math").(*lua.LTable); ok {
 		mathTab.RawSetString("random", lua.LNil)
 		mathTab.RawSetString("randomseed", lua.LNil)
+	}
+	// Bound the calls that can turn a small input into an arbitrary allocation.
+	if strTab, ok := ls.GetGlobal("string").(*lua.LTable); ok {
+		strTab.RawSetString("rep", ls.NewFunction(func(ls *lua.LState) int {
+			return boundedRep(ls, budget)
+		}))
+		strTab.RawSetString("format", ls.NewFunction(func(ls *lua.LState) int {
+			return boundedFormat(ls, budget)
+		}))
+	}
+	if tabTab, ok := ls.GetGlobal("table").(*lua.LTable); ok {
+		tabTab.RawSetString("insert", ls.NewFunction(func(ls *lua.LState) int {
+			return boundedInsert(ls, budget)
+		}))
+		tabTab.RawSetString("concat", ls.NewFunction(func(ls *lua.LState) int {
+			return boundedConcat(ls, budget)
+		}))
 	}
 }
 

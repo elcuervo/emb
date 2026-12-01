@@ -190,8 +190,13 @@ func parallelRows(batchSize int, work func(b int)) {
 		return
 	}
 	workers := runtime.GOMAXPROCS(0)
-	if workers > batchSize {
-		workers = batchSize
+	// Small batches are not worth a goroutine each: the fan-out costs more than
+	// it hides. The parallel path still applies to a real batch.
+	if batchSize < workers*2 {
+		for b := range batchSize {
+			work(b)
+		}
+		return
 	}
 	var wg sync.WaitGroup
 	for w := range workers {

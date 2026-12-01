@@ -146,6 +146,7 @@ func (b *Bridge) Handler() http.Handler {
 	mux.HandleFunc("/api/health", b.handleHealth)
 	mux.HandleFunc("/api/ready", b.handleReady)
 	mux.HandleFunc("/api/presets", b.handlePresets)
+	mux.HandleFunc("/api/status", b.handleStatus)
 	mux.HandleFunc("/api/exec", b.handleExec)
 	mux.HandleFunc("/api/stats", b.handleStatsStream)
 	mux.HandleFunc("/stats", b.handleStats)
@@ -227,6 +228,35 @@ func (b *Bridge) handlePresets(w http.ResponseWriter, r *http.Request) {
 	if !b.allowCORS(w, r) {
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"presets": b.presetList()})
+}
+
+// handleStatus is the read-only deployment probe: the version the upstream
+// reports and the preset digests the bridge is actually serving.
+func (b *Bridge) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if !b.allowCORS(w, r) {
+		return
+	}
+	// The probe pays the same per-client and global bounds as an admitted
+	// command, so polling it is not a free side channel into the sandbox.
+	if err := b.lim.rate(b.clientKey(r), b.now()); err != nil {
+		writeJSON(w, statusFor(codeCapacity), capacityEnvelope(err))
+		return
+	}
+	if err := b.lim.charge(1, b.now()); err != nil {
+		writeJSON(w, statusFor(codeCapacity), capacityEnvelope(err))
+		return
+	}
+	payload := map[string]any{"presets": b.presetList()}
+	if version, err := b.statusVersion(); err != nil {
+		payload["version_error"] = err.Error()
+	} else {
+		payload["version"] = version
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (b *Bridge) presetList() []presetInfo {
 	list := make([]presetInfo, 0)
 	for model, digests := range b.presets {
 		for sha, name := range digests {
@@ -239,7 +269,34 @@ func (b *Bridge) handlePresets(w http.ResponseWriter, r *http.Request) {
 		}
 		return list[i].Name < list[j].Name
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"presets": list})
+	return list
+}
+
+// statusProbeTimeout bounds the deployment probe: it answers (busy or a
+// version) without waiting out an admitted command's own deadline.
+const statusProbeTimeout = 2 * time.Second
+
+// statusVersion reads the deployed server's emb_version from its INFO reply
+// without queueing behind a running command: when the serialized connection is
+// in use the probe answers busy instead of holding for the command's deadline.
+func (b *Bridge) statusVersion() (string, error) {
+	if !b.mu.TryLock() {
+		return "", fmt.Errorf("busy: another command holds the upstream connection")
+	}
+	defer b.mu.Unlock()
+	rep, _, err := b.send([]string{"INFO"}, 2, statusProbeTimeout)
+	if err != nil {
+		return "", err
+	}
+	if rep.Type != '$' || rep.Nil {
+		return "", fmt.Errorf("INFO reply had type %q", rep.Type)
+	}
+	for _, line := range strings.Split(rep.Str, "\r\n") {
+		if version, ok := strings.CutPrefix(line, "emb_version:"); ok {
+			return version, nil
+		}
+	}
+	return "", fmt.Errorf("INFO did not report emb_version")
 }
 
 type presetInfo struct {
@@ -386,13 +443,13 @@ func (b *Bridge) roundTrip(args []string, proto int) (resp.Reply, time.Duration,
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	rep, elapsed, err := b.send(args, proto)
+	rep, elapsed, err := b.send(args, proto, b.limits.Timeout)
 	if err == nil {
 		return rep, elapsed, nil
 	}
 	var be *bridgeError
 	if errors.As(err, &be) && be.code == codeUnavailable {
-		if rep, elapsed, retryErr := b.send(args, proto); retryErr == nil {
+		if rep, elapsed, retryErr := b.send(args, proto, b.limits.Timeout); retryErr == nil {
 			return rep, elapsed, nil
 		}
 	}
@@ -403,20 +460,20 @@ func (b *Bridge) roundTrip(args []string, proto int) (resp.Reply, time.Duration,
 // time it returns brackets the command itself — the write through the reply
 // read, after negotiation — so the value is the server's answer time, not the
 // connection's setup or the client's round trip.
-func (b *Bridge) send(args []string, proto int) (resp.Reply, time.Duration, error) {
+func (b *Bridge) send(args []string, proto int, timeout time.Duration) (resp.Reply, time.Duration, error) {
 	if _, err := b.client.EnsureConn(); err != nil {
 		if b.everOK.Load() {
 			return resp.Reply{}, 0, &bridgeError{codeUnavailable, "the sandbox server is unavailable; the machine is being replaced"}
 		}
 		return resp.Reply{}, 0, &bridgeError{codeStarting, "the sandbox is starting; retry in a moment"}
 	}
-	b.client.SetTimeout(b.limits.Timeout)
-	_ = b.client.SetDeadline(b.now().Add(b.limits.Timeout))
+	b.client.SetTimeout(timeout)
+	_ = b.client.SetDeadline(b.now().Add(timeout))
 	if err := b.client.Hello(proto); err != nil {
 		_ = b.client.Close()
 		return resp.Reply{}, 0, &bridgeError{codeUnavailable, "could not negotiate the protocol version: " + err.Error()}
 	}
-	_ = b.client.SetDeadline(b.now().Add(b.limits.Timeout))
+	_ = b.client.SetDeadline(b.now().Add(timeout))
 	started := b.now()
 	if err := b.client.WriteArgv(args...); err != nil {
 		_ = b.client.Close()

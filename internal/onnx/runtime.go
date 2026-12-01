@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 
 	ort "github.com/yalue/onnxruntime_go"
 )
@@ -33,6 +34,67 @@ type RuntimeSession struct {
 	outTensor *ort.Tensor[float32]
 	outShape  []int64
 	outFlat   int
+
+	// inIDs/inMask/inTT are reused while the input shape is unchanged. ORT
+	// keeps the Go slice as the tensor's buffer, so each run copies into it
+	// rather than allocating a new native tensor.
+	inIDs   *ort.Tensor[int64]
+	inMask  *ort.Tensor[int64]
+	inTT    *ort.Tensor[int64]
+	inShape []int64
+}
+
+func (s *RuntimeSession) destroyInputs() {
+	for _, t := range []*ort.Tensor[int64]{s.inIDs, s.inMask, s.inTT} {
+		if t != nil {
+			_ = t.Destroy()
+		}
+	}
+	s.inIDs, s.inMask, s.inTT = nil, nil, nil
+	s.inShape = nil
+}
+
+// ensureInputs reuses the input tensors when the shape matches, copying the
+// caller's token IDs into them. A shape change destroys and recreates them.
+func (s *RuntimeSession) ensureInputs(inputIDs, attnMask []int64, batchSize, seqLen int) ([]ort.Value, error) {
+	shape := []int64{int64(batchSize), int64(seqLen)}
+	if s.inIDs == nil || !slices.Equal(s.inShape, shape) {
+		s.destroyInputs()
+		n := batchSize * seqLen
+		ids, err := newInt64Tensor(ort.NewShape(shape...), make([]int64, n))
+		if err != nil {
+			return nil, fmt.Errorf("creating input_ids tensor: %w", err)
+		}
+		s.inIDs = ids
+		if s.hasAttnMask {
+			mask, err := newInt64Tensor(ort.NewShape(shape...), make([]int64, n))
+			if err != nil {
+				s.destroyInputs()
+				return nil, fmt.Errorf("creating attention_mask tensor: %w", err)
+			}
+			s.inMask = mask
+		}
+		if s.hasTokenType {
+			tt, err := newInt64Tensor(ort.NewShape(shape...), make([]int64, n))
+			if err != nil {
+				s.destroyInputs()
+				return nil, fmt.Errorf("creating token_type_ids tensor: %w", err)
+			}
+			s.inTT = tt
+		}
+		s.inShape = shape
+	}
+	copy(s.inIDs.GetData(), inputIDs)
+	inputs := []ort.Value{s.inIDs}
+	if s.inMask != nil {
+		copy(s.inMask.GetData(), attnMask)
+		inputs = append(inputs, s.inMask)
+	}
+	if s.inTT != nil {
+		// token_type_ids are always zero for embedding models.
+		inputs = append(inputs, s.inTT)
+	}
+	return inputs, nil
 }
 
 // NewRuntimeSessionFromBytes opens an embedding session from ONNX bytes.
@@ -160,28 +222,9 @@ var newEmptyTensor = ort.NewEmptyTensor[float32]
 var newInt64Tensor = ort.NewTensor[int64]
 
 func (s *RuntimeSession) Run(inputIDs, attnMask []int64, batchSize, seqLen, dim int) ([]float32, error) {
-	inputTensor, err := newInt64Tensor(ort.NewShape(int64(batchSize), int64(seqLen)), inputIDs)
+	inputs, err := s.ensureInputs(inputIDs, attnMask, batchSize, seqLen)
 	if err != nil {
-		return nil, fmt.Errorf("creating input_ids tensor: %w", err)
-	}
-	defer func() { _ = inputTensor.Destroy() }()
-
-	inputs := []ort.Value{inputTensor}
-	if s.hasAttnMask {
-		attnTensor, err := newInt64Tensor(ort.NewShape(int64(batchSize), int64(seqLen)), attnMask)
-		if err != nil {
-			return nil, fmt.Errorf("creating attention_mask tensor: %w", err)
-		}
-		defer func() { _ = attnTensor.Destroy() }()
-		inputs = append(inputs, attnTensor)
-	}
-	if s.hasTokenType {
-		ttTensor, err := newInt64Tensor(ort.NewShape(int64(batchSize), int64(seqLen)), make([]int64, batchSize*seqLen))
-		if err != nil {
-			return nil, fmt.Errorf("creating token_type_ids tensor: %w", err)
-		}
-		defer func() { _ = ttTensor.Destroy() }()
-		inputs = append(inputs, ttTensor)
+		return nil, err
 	}
 
 	var outputShape []int64
@@ -230,28 +273,63 @@ func (s *RuntimeSession) Close() error {
 		_ = s.outTensor.Destroy()
 		s.outTensor = nil
 	}
+	s.destroyInputs()
 	return s.session.Destroy()
+}
+
+// libraryNames lists the platform's shared-library file names, in load order.
+func libraryNames(goos string) []string {
+	switch goos {
+	case "darwin":
+		return []string{"onnxruntime.dylib", "libonnxruntime.dylib", "libonnxruntime.1.dylib"}
+	case "linux":
+		return []string{"onnxruntime.so", "libonnxruntime.so", "libonnxruntime.so.1"}
+	}
+	return nil
 }
 
 // libraryCandidates lists the shared-library paths probed, in order, for one
 // OS. It is pure so both platforms' lists are testable on any host.
 func libraryCandidates(goos, exeDir string) []string {
-	var names []string
-	switch goos {
-	case "darwin":
-		names = []string{"onnxruntime.dylib", "libonnxruntime.dylib", "libonnxruntime.1.dylib"}
-	case "linux":
-		names = []string{"onnxruntime.so", "libonnxruntime.so", "libonnxruntime.so.1"}
-	default:
+	names := libraryNames(goos)
+	if len(names) == 0 {
 		return nil
 	}
-	cands := append([]string(nil), names...)
-	if goos == "darwin" && exeDir != "" {
+	var cands []string
+	if exeDir != "" {
 		for _, name := range names {
 			cands = append(cands, filepath.Join(exeDir, name))
 		}
 	}
-	return cands
+	// The co-located runtime precedes the bare names: an extracted tarball must
+	// never pick up a host runtime from the loader path instead.
+	return append(cands, names...)
+}
+
+// statPath is a seam so the -ort-lib probe is testable.
+var statPath = os.Stat
+
+// resolveLibPath accepts either the shared library file or a directory holding
+// one: dlopen needs a file, but every startup error and the docs name -ort-lib
+// as a directory.
+func resolveLibPath(libPath, goos string) (string, error) {
+	info, err := statPath(libPath)
+	if err != nil || !info.IsDir() {
+		// Not ours to diagnose: dlopen reports the path it could not load.
+		return libPath, nil
+	}
+	names := libraryNames(goos)
+	for _, name := range names {
+		cand := filepath.Join(libPath, name)
+		if _, err := statPath(cand); err == nil {
+			return cand, nil
+		}
+	}
+	if len(names) == 0 {
+		return libPath, nil
+	}
+	return "", fmt.Errorf("loading ONNX Runtime from %q: no shared library in the directory (tried %s)",
+		libPath, strings.Join(names, ", "))
 }
 
 // initFirst probes candidates in order and returns the last error when none
@@ -272,12 +350,22 @@ func initFirst(candidates []string, init func(string) error) error {
 // injected, so every branch runs without loading a real shared library.
 func initEnvironment(libPath, goos, exeDir string, setPath func(string), init func() error) error {
 	if libPath != "" {
-		setPath(libPath)
-		return init()
+		path, err := resolveLibPath(libPath, goos)
+		if err != nil {
+			return err
+		}
+		setPath(path)
+		if err := init(); err != nil {
+			return fmt.Errorf("loading ONNX Runtime from %q: %w", path, err)
+		}
+		return nil
 	}
 	candidates := libraryCandidates(goos, exeDir)
 	if len(candidates) == 0 {
-		return init()
+		if err := init(); err != nil {
+			return fmt.Errorf("loading ONNX Runtime: pass -ort-lib <dir> or install libonnxruntime: %w", err)
+		}
+		return nil
 	}
 	if err := initFirst(candidates, func(p string) error {
 		setPath(p)
@@ -285,15 +373,31 @@ func initEnvironment(libPath, goos, exeDir string, setPath func(string), init fu
 	}); err == nil {
 		return nil
 	}
-	return init()
+	if err := init(); err != nil {
+		return fmt.Errorf("loading ONNX Runtime: tried %s; pass -ort-lib <dir> or install it beside the binary: %w",
+			strings.Join(candidates, ", "), err)
+	}
+	return nil
+}
+
+// executablePath is a seam so the symlink resolution is testable.
+var executablePath = os.Executable
+
+// executableDir returns the real directory of the running executable, following
+// symlinks so a linked binary still finds a runtime beside its target.
+func executableDir() string {
+	exe, err := executablePath()
+	if err != nil || exe == "" {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	return filepath.Dir(exe)
 }
 
 func InitEnvironment(libPath string) error {
-	exeDir := ""
-	if exe, _ := os.Executable(); exe != "" {
-		exeDir = filepath.Dir(exe)
-	}
-	return initEnvironment(libPath, runtime.GOOS, exeDir, ort.SetSharedLibraryPath,
+	return initEnvironment(libPath, runtime.GOOS, executableDir(), ort.SetSharedLibraryPath,
 		func() error { return ort.InitializeEnvironment() })
 }
 

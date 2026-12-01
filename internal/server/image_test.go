@@ -181,9 +181,9 @@ func serveImage(t *testing.T, cacheConfig string, opts ...Option) (string, *Serv
 		},
 	})
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", cacheConfig, nil, opts...)
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() { srv.Close() })
 	time.Sleep(50 * time.Millisecond)
 	return addr, srv, sessions
@@ -426,7 +426,7 @@ func TestEMBIMGBatchDimensionMismatch(t *testing.T) {
 				images[i] = []byte(solidImagePNG(t, color.NRGBA{R: uint8(i + 1), A: 255}))
 			}
 
-			srv := New(getFreeAddr(), reg, "", "", nil)
+			srv := New("127.0.0.1:0", reg, "", "", nil)
 			results, _, errs := srv.embedImages(context.Background(), "imgA", ir, ir.Outputs, images)
 
 			want := fmt.Sprintf("image output %q has batch dimension %d, want %d",
@@ -799,9 +799,9 @@ func serveImageBatchCap(t *testing.T, batchCap int) (string, *Server, map[string
 			Outputs:  []registry.ImageOutput{{Name: "embedding", Tensor: "image_embeds", Select: "none", Rows: 1, Dim: testImageDim}},
 		},
 	})
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil)
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() { srv.Close() })
 	time.Sleep(50 * time.Millisecond)
 	return addr, srv, map[string]*fakeImageSession{"imgA": fake}
@@ -847,9 +847,9 @@ func TestTextOnImageOnlyModelFailsOpaque(t *testing.T) {
 	reg.Add("imgonly", entry)
 	t.Cleanup(func() { _ = reg.Close() })
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil)
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() { srv.Close() })
 	time.Sleep(50 * time.Millisecond)
 
@@ -907,9 +907,9 @@ func serveImageMulti(t *testing.T, cacheConfig string) (string, *Server, map[str
 		},
 	})
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", cacheConfig, nil)
-	go srv.ListenAndServe()
+	addr = startTestServer(t, srv)
 	t.Cleanup(func() { srv.Close() })
 	time.Sleep(50 * time.Millisecond)
 	return addr, srv, sessions

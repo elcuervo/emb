@@ -314,9 +314,10 @@ xan plot clients p50_ms -c config -L --y-scale log bench-compare.csv
 The dominant production workload is `EMB.MULTI` with **two models and the same input text**
 (`EMB.MULTI siglip2 "<t>" minilm "<t>"`). Benchmarked on the same machine (Apple M4,
 16 clients, 3000 requests per run, **cache-miss unique texts** via `__rand_int__` so the
-numbers measure real inference, not cache hits). The `idle-flush` battcher change serves a
-lone request immediately instead of waiting out the 1ms batching window when the run loop
-is idle, while bursts still coalesce (64 concurrent requests → 4 ONNX runs, measured).
+numbers measure real inference, not cache hits). The `idle-flush` batcher change serves a
+lone request immediately once the run loop has been idle longer than the window; after a
+dispatch, arrivals are held for the remainder of the 1 ms window, and bursts still coalesce
+(64 concurrent requests → 4 ONNX runs, measured).
 
 ### Before / after (twin EMB.MULTI, siglip2 int8 + minilm fp32)
 

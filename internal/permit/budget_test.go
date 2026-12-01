@@ -390,3 +390,74 @@ func TestBudgetPressureSeparatesWaitFromAdmission(t *testing.T) {
 	}
 	second()
 }
+
+// TestBudgetFastPathAllocations keeps the admission fast path allocation-bounded:
+// the waiter is pooled, so only the per-grant release closure is new.
+func TestBudgetFastPathAllocations(t *testing.T) {
+	b := NewBudget(1)
+	ctx := context.Background()
+	allocs := testing.AllocsPerRun(100, func() {
+		release, err := b.AcquireContext(ctx, 1)
+		if err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		release()
+	})
+	if allocs > 2 {
+		t.Fatalf("fast-path acquire allocated %.1f objects, want <= 2", allocs)
+	}
+}
+
+// TestBudgetRefusalReturnsWaiter keeps a refusal from draining the waiter
+// pool: the refused caller is never queued, so its waiter goes straight back.
+func TestBudgetRefusalReturnsWaiter(t *testing.T) {
+	b := NewBudget(1)
+	b.SetQueueBound(1)
+	release, err := b.AcquireContext(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	parked := make(chan struct{})
+	go func() {
+		defer close(parked)
+		_, _ = b.AcquireContext(ctx, 1)
+	}()
+	waitBudgetQueue(t, b, 1)
+	// Warm the pool with one refusal, then measure: every refusal must reuse
+	// the pooled waiter instead of taking a new one.
+	if _, err := b.AcquireContext(context.Background(), 1); !errors.Is(err, ErrBusy) {
+		t.Fatalf("acquire past the bound = %v, want ErrBusy", err)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if _, err := b.AcquireContext(context.Background(), 1); !errors.Is(err, ErrBusy) {
+			t.Errorf("acquire past the bound = %v, want ErrBusy", err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("refused acquire allocated %.1f objects, want 0", allocs)
+	}
+	cancel()
+	<-parked
+}
+
+func TestAcquireContextHonorsDeadline(t *testing.T) {
+	p := New([]int{1}, 1, 1)
+	held := p.Acquire()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := p.AcquireContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("AcquireContext err = %v, want the deadline", err)
+	}
+	p.Release(held)
+}
+
+func TestAcquireContextAlreadyCanceled(t *testing.T) {
+	p := New([]int{1}, 1, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := p.AcquireContext(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("AcquireContext err = %v, want context.Canceled", err)
+	}
+}

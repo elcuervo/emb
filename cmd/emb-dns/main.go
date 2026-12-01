@@ -93,7 +93,7 @@ func run() error {
 		}()
 	}
 	httpServer := &http.Server{
-		Handler:           NewHTTPHandler(service),
+		Handler:           NewHTTPHandler(service, version),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {

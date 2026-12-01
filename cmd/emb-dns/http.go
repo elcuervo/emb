@@ -15,11 +15,15 @@ import (
 // score beside each glyph, the escaped record data so a reader can see why
 // `dig` prints bytes, and the service's own health, metadata, and counters.
 type HTTPHandler struct {
-	svc *Service
+	svc     *Service
+	version string
 }
 
-// NewHTTPHandler serves the readable, health, metadata, and statistics routes.
-func NewHTTPHandler(svc *Service) http.Handler { return &HTTPHandler{svc: svc} }
+// NewHTTPHandler serves the readable, health, metadata, statistics, and version
+// routes.
+func NewHTTPHandler(svc *Service, version string) http.Handler {
+	return &HTTPHandler{svc: svc, version: version}
+}
 
 func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !h.cors(w, r) {
@@ -33,6 +37,11 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/healthz" {
 		h.health(w)
+		return
+	}
+	if r.URL.Path == "/version" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = fmt.Fprintln(w, h.version)
 		return
 	}
 	if r.URL.Path == "/meta" {

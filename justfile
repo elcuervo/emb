@@ -607,6 +607,10 @@ verify-emb-multi: build
 verify-harness:
     CGO_ENABLED=0 go test -count=1 ./internal/resp/... ./internal/embverify/... ./internal/emoji/... ./internal/embstress/... ./cmd/emb-verify/ ./cmd/emb-multi-verify/ ./cmd/emb-stress/
 
+# The race detector over the same packages as CI.
+race:
+    go test -race -count=1 ./internal/server/ ./internal/registry/ ./internal/pipeline/ ./internal/onnx/ ./internal/script/ ./internal/permit/ ./internal/embtop/ ./internal/embstress/ ./internal/telemetry/ ./cmd/...
+
 # Build Docker image (native platform)
 docker:
     @echo "Building {{image_name}}:{{image_tag}} for $(shell uname -m)..."
@@ -648,6 +652,7 @@ release: tag
 # (site stamps, PRODUCT.md, both gem lockfiles) and fail if any copy is stale.
 version:
 	$EDITOR VERSION
+	python3 scripts/stamp-gem-changelog.py
 	just website-version
 	cd gems/emb && bundle
 	cd gems/emb-server && bundle
@@ -1008,6 +1013,11 @@ website-presets:
 website-presets-check:
     python3 website/tools/stamp-presets.py --check
 
+# Compare the live bridge's preset digests with the repository. The offline
+# check above is what CI runs; this one proves a deployment actually happened.
+website-presets-live-check bridge="https://cli.emb.is":
+    python3 scripts/deploy-check.py --bridge {{bridge}} --presets-only
+
 # Regenerate `commands.json` from internal/contract. The Go table is the only
 # writer, and the artifact is the one a client pins and diffs against.
 commands-gen:
@@ -1277,6 +1287,11 @@ sandbox-image:
 # so the local compile is the earlier gate, not a different artifact.
 sandbox-deploy: sandbox-build
     fly deploy . -c website/repl/fly.toml
+
+# Verify the live sandbox and DNS serve this repository's version and presets.
+# Exit 1 means stale (redeploy); exit 2 means unreachable.
+deploy-check bridge="https://cli.emb.is" dns="https://dns.emb.is":
+    python3 scripts/deploy-check.py --bridge {{bridge}} --dns {{dns}}
 
 # Verify the stamped versions match VERSION. This is what a CI job or pre-commit
 # hook runs; the emb-top capture once shipped `v0.4.0` against a `0.4.0.pre4`

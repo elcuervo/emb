@@ -41,6 +41,7 @@ jobs:
       sandbox: ${{ steps.diff.outputs.sandbox }}
       smoke: ${{ steps.diff.outputs.smoke }}
       image: ${{ steps.diff.outputs.image }}
+      images: ${{ steps.diff.outputs.images }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -80,6 +81,7 @@ jobs:
             echo "sandbox=true" >> "$GITHUB_OUTPUT"
             echo "smoke=true" >> "$GITHUB_OUTPUT"
             echo "image=true" >> "$GITHUB_OUTPUT"
+            echo "images=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -95,6 +97,7 @@ jobs:
             echo "sandbox=true" >> "$GITHUB_OUTPUT"
             echo "smoke=true" >> "$GITHUB_OUTPUT"
             echo "image=true" >> "$GITHUB_OUTPUT"
+            echo "images=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -139,10 +142,21 @@ jobs:
             image=true
           fi
 
+          # The release images (server and DNS) are built by hand before a
+          # release, so a dead runtime URL or a broken Dockerfile would only
+          # surface when someone tags. Build both here whenever their inputs
+          # change.
+          images=false
+          if [ -n "$changed" ] && printf '%s\n' "$changed" | grep -Eq \
+            '^(Dockerfile|dns/Dockerfile|\.github/versions\.env)$'; then
+            images=true
+          fi
+
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "sandbox=$sandbox" >> "$GITHUB_OUTPUT"
           echo "smoke=$smoke" >> "$GITHUB_OUTPUT"
           echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "images=$images" >> "$GITHUB_OUTPUT"
 
   lint:
     needs: changes
@@ -292,12 +306,10 @@ jobs:
           go test -json ./internal/... ./website/repl/ | tee /tmp/emb-test.json
           elapsed=$((SECONDS - start))
 
-          skips=$(jq -s '[.[] | select(.Action == "skip")] | length' /tmp/emb-test.json)
-          echo "skipped tests: $skips"
-          if [ "$skips" -gt 0 ]; then
-            jq -r 'select(.Action == "skip") | "  \(.Package) \(.Test // "")"' /tmp/emb-test.json | sort -u
-            echo "::warning::$skips test(s) skipped; this run is not fully executed"
-          fi
+          # Exact package+test allowlist match, with each covered entry printed
+          # beside its reason (scripts/check-skips.sh, exercised by its own
+          # fixtures).
+          scripts/check-skips.sh /tmp/emb-test.json .github/skip-allowlist.txt
 
           # The gate printed its per-assertion outcomes into the same stream,
           # one machine-readable summary per arm (`emb-smoke: arm=<arm>
@@ -337,7 +349,8 @@ jobs:
           start=$SECONDS
           go test -race -count=1 \
             ./internal/server/ ./internal/registry/ ./internal/pipeline/ \
-            ./internal/onnx/ ./internal/script/ ./internal/permit/
+            ./internal/onnx/ ./internal/script/ ./internal/permit/ \
+            ./internal/embtop/ ./internal/embstress/ ./internal/telemetry/ ./cmd/...
           elapsed=$((SECONDS - start))
           echo "race wall-clock: ${elapsed}s (budget ${budget}s)"
           if [ "$elapsed" -gt "$budget" ]; then
@@ -443,6 +456,51 @@ jobs:
           build-args: |
             EMB_VERSION=ci
 
+  # The release images (server and DNS) are built by hand before a release.
+  # Nothing compiled them until someone tagged, so a dead runtime URL (the
+  # ONNX Runtime GitHub archive is gone) or a broken Dockerfile was found
+  # during a release rather than before one. This job builds both images for
+  # the architectures the release publishes, without pushing, whenever an
+  # image input changes.
+  release-images:
+    needs: changes
+    if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.images == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the server image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            EMB_VERSION=ci
+
+      - name: Build the DNS image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: dns/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            EMB_VERSION=ci
+
   # The product site's gates. No Go, no ONNX, no browser, no network: three
   # static assertions over `website/` that were previously never run by CI at
   # all, which is how an `emb-top` capture shipped `v0.4.0` against a
@@ -497,6 +555,35 @@ jobs:
       - name: The committed corpus is well formed
         run: python3 website/tools/demos/fetch-poe.py --verify
 
+  # Ruby style gate for both gems. Separate from gem-rails because it does not
+  # depend on the Rails line, so one run covers both.
+  gem-lint:
+    needs: changes
+    if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+
+      - name: Install emb gems
+        working-directory: gems/emb
+        run: bundle install
+
+      - name: Rubocop emb
+        working-directory: gems/emb
+        run: bundle exec rubocop
+
+      - name: Install emb-server gems
+        working-directory: gems/emb-server
+        run: bundle install
+
+      - name: Rubocop emb-server
+        working-directory: gems/emb-server
+        run: bundle exec rubocop
+
   # Real-Rails Railtie boot suite for the emb gem. `rake spec:rails` boots a
   # minimal Rails app and asserts middleware behavior against the real
   # ActionDispatch::MiddlewareStack, so it needs no emb server and no Go
@@ -550,6 +637,9 @@ jobs:
       # the shared library at run time (LD_LIBRARY_PATH). The archive directory
       # carries the version, so it is exported once by the install step below.
       ORT_DIR: ${{ github.workspace }}/ort
+      # Absolute timing/RSS budgets are only meaningful on a qualified host;
+      # the per-change required gate is the relative EMB_BENCH_SMOKE arm.
+      EMB_BENCH_BUDGETS: "1"
     steps:
       - uses: actions/checkout@v7
 

@@ -320,7 +320,7 @@ func TestNoGraceWithoutClientsWithNowOrZeroTimeout(t *testing.T) {
 			_, srv := serveTestWithOptions(t, c.opts...)
 			if c.name != "no clients" {
 				// A connected client would otherwise hold the grace open.
-				addr := srv.addr
+				addr := srv.Addr()
 				dial(t, addr)
 				waitFor(t, func() bool { return srv.graceClients() == 1 })
 			}

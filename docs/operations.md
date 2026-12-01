@@ -109,6 +109,68 @@ the grace (it has no replicas, and the snapshot is taken after the drain); a
 snapshot failure never keeps the process running (the cache is rebuildable, as
 if `FORCE` were set); and with no password, `SHUTDOWN` is loopback-only.
 
+## Release verification
+
+Every tag publishes three tarballs and a `SHA256SUMS` manifest. The release
+workflow builds each tarball, executes its `emb -version`, and asserts the
+output matches the tag; it then starts the published amd64 server against the
+minilm fixture and requires `INFO` to report `emb_version:<tag>`.
+
+Verify a downloaded artifact by hand:
+
+```bash
+gh release download v0.5.0.pre1 --pattern 'emb_*_linux_amd64.tar.gz' --pattern SHA256SUMS
+sha256sum -c SHA256SUMS
+tar xzf emb_0.5.0.pre1_linux_amd64.tar.gz -C /tmp/emb-check
+/tmp/emb-check/emb -version            # prints 0.5.0.pre1
+```
+
+Replace `0.5.0.pre1` with the tag being verified; the asset name is the tag
+without its leading `v`.
+
+`install.sh` verifies the manifest before extraction and refuses a release
+without one; `EMB_SKIP_VERIFY=1` installs without the check.
+
+### Verifying a deployment
+
+The sandbox bridge and the DNS service are deployed by hand, so a release can
+be live while one of them still runs the previous revision. `just deploy-check`
+probes the bridge's `/api/status` (server version and preset SHA1s) and the DNS
+`/version`, and compares both with this repository. The expected preset set is
+the sandbox config's own `scripts:` list, so a preset the sandbox does not
+preload is not reported missing.
+
+Exit 1 means **stale** — the endpoint is the service, and a version or preset
+digest differs; run `just sandbox-deploy` / `just dns-deploy` again. Exit 2
+means **not the service** — unreachable, or a reply that is not the status JSON
+or a version string (a proxy error page, a wrong host); that may be the network
+rather than the deployment, and redeploying does not fix it. A status probe
+that reported `busy` is retried once before the run is decided.
+`just website-presets-live-check` runs the preset half alone.
+
+## Troubleshooting
+
+### Missing ONNX Runtime
+
+Startup probes the executable's directory first, then the loader path. If none
+resolve, the error names every path it tried, in order:
+
+```text
+initializing ONNX Runtime: loading ONNX Runtime: tried /usr/local/bin/onnxruntime.so,
+…, onnxruntime.so, libonnxruntime.so, libonnxruntime.so.1;
+pass -ort-lib <dir> or install it beside the binary: …
+```
+
+Pass the directory containing `libonnxruntime.so` (or the library file itself):
+
+```bash
+emb -ort-lib /opt/onnxruntime/lib -config /etc/emb/config.yaml
+```
+
+`-ort-lib` overrides the co-located copy and the loader path. On Linux,
+`LD_LIBRARY_PATH=/opt/onnxruntime/lib` works too. The release tarballs place the
+library beside the binary, so neither is needed there.
+
 ## Observability
 
 `EMB.STATS` reports uptime, total requests, live `connections` and

@@ -2,7 +2,9 @@
 
 ## Purpose
 Specifies the optional smart-batching window that coalesces concurrent EMB requests for the same model into shared ONNX runs for higher throughput.
+
 ## Requirements
+
 ### Requirement: Batch concurrent requests
 
 The server SHALL batch concurrent embedding requests for a model into multi-row inference runs within a configurable timeout window, and batching SHALL be enabled by default so every model gets the performance path without configuration.
@@ -33,6 +35,17 @@ The server SHALL batch concurrent embedding requests for a model into multi-row 
 
 - **WHEN** a model's batch-determinism probe passes
 - **THEN** concurrent requests SHALL batch within the configured timeout window, as specified by the `batch-determinism` capability
+
+#### Scenario: The window is a real timer
+
+- **WHEN** a request arrives while another batch is executing
+- **THEN** the server SHALL hold it until the configured window elapses or a batch bound is reached
+- **AND** it SHALL NOT dispatch it as a single-request batch merely because it was the first to arrive
+
+#### Scenario: Idle lone request is not delayed
+
+- **WHEN** the run loop is idle and a single request arrives
+- **THEN** the request SHALL be served without waiting out the window
 
 ### Requirement: Throughput improvement
 
@@ -74,4 +87,3 @@ Every batch dispatch SHALL contain at most the configured positive max_batch req
 - **WHEN** more requests than max_batch are ready in either tokenization mode
 - **THEN** each dispatched batch SHALL contain no more than max_batch requests
 - **AND** every request SHALL receive its corresponding result exactly once
-

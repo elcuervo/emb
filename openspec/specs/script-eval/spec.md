@@ -294,3 +294,85 @@ under an older surface.
   capability is absent
 - **THEN** the script can report its own error instead of the server refusing to
   evaluate it
+
+### Requirement: Reply conversion depth is bounded
+
+Lua value conversion SHALL be depth-bounded: a value nested deeper than 200 tables or arrays — including a table that contains itself — SHALL be rejected with an error instead of being recursed into, so no script reply or `json.encode` call can exhaust the Go stack. Values within the bound SHALL convert exactly as before.
+
+#### Scenario: Cyclic table is rejected
+
+- **WHEN** a script returns a table that contains itself (`local t={} t[1]=t return t`)
+- **THEN** the request replies with an error and the process keeps serving
+
+#### Scenario: Deep but bounded nesting converts
+
+- **WHEN** a script returns a table nested within the bound
+- **THEN** the reply converts exactly as before
+
+### Requirement: Scripted inference is bounded by the admission deadline
+
+Host inference invoked from a script (`emb.embed`, `emb.run`, `emb.run_batch`, `emb.image.embed`) SHALL run under the command's admission context, so `admission_timeout` bounds its wait for CPU admission exactly as it does for `EMB`. The wall-clock deadline SHALL continue to bound VM execution. An admitted run SHALL still complete, as documented.
+
+#### Scenario: Scripted embed cannot wait past admission_timeout
+
+- **WHEN** `admission_timeout` is set, the CPU gate is saturated, and a script calls `emb.embed`
+- **THEN** the gate wait ends at the deadline and the request replies with the busy admission error
+
+#### Scenario: Admitted work still finishes
+
+- **WHEN** the gate admits a scripted run before the deadline
+- **THEN** the run completes even if it outlives `admission_timeout`
+
+### Requirement: Plain-data memory is bounded
+
+Each script evaluation SHALL be charged, before it allocates, for every curated library call whose output size is computable from its arguments, against a plain-data budget independent of the tensor-element budget and of the wall-clock deadline. Exceeding it SHALL fail only that evaluation with a memory-budget execution error. Language-level growth and calls whose size is known only after allocating remain bounded by the deadline, and the published limits SHALL say so.
+
+#### Scenario: Large string allocation is rejected
+
+- **WHEN** a script builds a string far larger than the per-evaluation memory budget with `string.rep` or `string.format`
+- **THEN** that request SHALL reply with an execution error
+- **AND** the server SHALL continue serving other requests
+
+#### Scenario: Growing table is rejected
+
+- **WHEN** a script grows a table beyond the per-evaluation memory budget through `table.insert`
+- **THEN** that request SHALL reply with an execution error
+- **AND** the process SHALL remain within its memory bound
+
+#### Scenario: An overflowing request is rejected, not panicked
+
+- **WHEN** a script requests a size whose total overflows the integer arithmetic of the charge
+- **THEN** that request SHALL reply with the memory-budget execution error
+- **AND** no allocation SHALL be attempted
+
+#### Scenario: Normal scripts are unaffected
+
+- **WHEN** a script's plain data stays within the budget
+- **THEN** the evaluation SHALL complete with its normal reply
+
+#### Scenario: The charged surface is enumerated
+
+- **WHEN** the published limits describe the plain-data budget
+- **THEN** they SHALL name `string.rep`, `string.format`, `table.insert`, and `table.concat`
+- **AND** they SHALL state that `..`, raw table writes, and `gsub` are bounded by the deadline
+
+### Requirement: Replaced library functions keep upstream semantics
+
+A function the sandbox replaces to charge memory SHALL produce the same result as the stock Lua function for the arguments it accepts, and SHALL reject the same inputs it rejects.
+
+#### Scenario: table.concat honours its range
+
+- **WHEN** a script calls `table.concat(t, sep, i, j)`
+- **THEN** the result SHALL contain elements `i` through `j` only
+- **AND** the charge SHALL cover that range's output
+
+#### Scenario: table.concat rejects a non-convertible element
+
+- **WHEN** an element in the joined range is not a string or number
+- **THEN** the call SHALL raise the stock error naming the element's type and index
+- **AND** no reply SHALL contain a pointer or address
+
+#### Scenario: string.rep matches Lua for a non-positive count
+
+- **WHEN** `string.rep(s, n)` is called with `n <= 0`
+- **THEN** it SHALL return the empty string, as stock Lua does

@@ -230,3 +230,28 @@ With a password configured, `SHUTDOWN` SHALL require authentication like other c
 - **GIVEN** a server with no password
 - **WHEN** a client on `127.0.0.1` sends `SHUTDOWN NOW`
 - **THEN** the server SHALL shut down
+
+### Requirement: Every close path waits for active work
+
+Closing a server through any exported path SHALL wait for in-flight requests and background work before releasing resources, so no native session is closed under live inference.
+
+#### Scenario: Close during a live request
+
+- **WHEN** `Close` is called while a request is in flight
+- **THEN** it SHALL wait for that request to finish before releasing sessions
+- **AND** the request SHALL receive a normal reply or a shutdown error, not a crash
+
+#### Scenario: Repeated close
+
+- **WHEN** `Close` is called more than once
+- **THEN** the second call SHALL return without double-releasing resources
+
+### Requirement: The bound address is readable without a race
+
+The address a server is listening on SHALL be readable concurrently with startup, and after a `:0` bind it SHALL report the port the kernel assigned.
+
+#### Scenario: Read after a goroutine start
+
+- **WHEN** the server is started in a goroutine and its address is read
+- **THEN** the read SHALL report the assigned port
+- **AND** the race detector SHALL report no race

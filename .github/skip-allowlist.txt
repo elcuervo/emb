@@ -1,0 +1,27 @@
+# Skips permitted in the required CGo test job. Each line is
+# "<package> <test> # reason"; a skip that matches no line fails the job, so a
+# new fixture-gated test cannot silently disappear from a green run.
+#
+# Fixture-dependent suites (the job downloads only the minilm fixture):
+github.com/elcuervo/emb/internal/registry TestDINOv3CommunityExport # DINOv3 fixture not downloaded
+github.com/elcuervo/emb/internal/registry TestDINOv3DefaultsFromModelMetadata # DINOv3 fixture not downloaded
+github.com/elcuervo/emb/internal/registry TestDINOv3KorniaExport # DINOv3 fixture not downloaded
+github.com/elcuervo/emb/internal/registry TestImageEmbeddingEndToEnd # vision fixture not downloaded
+github.com/elcuervo/emb/internal/registry TestSigLIP2VisionAutoconfigAndReference # vision fixture not downloaded
+github.com/elcuervo/emb/internal/script TestGLiNERGolden # GLiNER fixture not downloaded
+github.com/elcuervo/emb/internal/server TestCrossModalSmoke # vision fixture not downloaded
+github.com/elcuervo/emb/internal/server TestDINOv3ServerEndToEnd # DINOv3 fixture not downloaded
+github.com/elcuervo/emb/internal/server TestGLiNERWire # GLiNER fixture not downloaded
+github.com/elcuervo/emb/internal/server TestGLiNERWireBatchMatchesSingle # GLiNER fixture not downloaded
+github.com/elcuervo/emb/internal/server TestGLiNERWireCache # GLiNER fixture not downloaded
+github.com/elcuervo/emb/internal/server TestLayaInt8Parity # laya int8 fixture not downloaded
+github.com/elcuervo/emb/internal/server TestRedisShutdownParity # needs the two-model fixture
+github.com/elcuervo/emb/internal/tokenizer TestSiglip2TruncationKeepsEos # vision tokenizer fixture not downloaded
+# Absolute timing/RSS budgets are opt-in; the required per-change gate is the
+# EMB_BENCH_SMOKE arm, and the absolute budgets run on the reference tier.
+github.com/elcuervo/emb/internal/server TestScriptEmbedParityBudget # opt-in EMB_BENCH_BUDGETS
+github.com/elcuervo/emb/internal/server TestScriptMemoryBudget # opt-in EMB_BENCH_BUDGETS
+github.com/elcuervo/emb/internal/server TestScriptMemoryBudgetRawTensor # opt-in EMB_BENCH_BUDGETS
+github.com/elcuervo/emb/internal/server TestScriptMetalParityBudget # opt-in EMB_BENCH_BUDGETS
+github.com/elcuervo/emb/internal/server TestScriptPackedReadBudget # opt-in EMB_BENCH_BUDGETS
+github.com/elcuervo/emb/internal/server TestScriptThroughputScalingBudget # opt-in EMB_BENCH_BUDGETS

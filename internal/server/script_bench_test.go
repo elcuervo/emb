@@ -70,9 +70,9 @@ func serveScriptBenchWorkers(b testing.TB, cacheCfg string, scriptWorkers int) (
 	}
 	reg.Add("test", entry)
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", cacheCfg, nil)
-	go srv.ListenAndServe()
+	addr = startTestServer(b, srv)
 	b.Cleanup(func() {
 		_ = srv.Close()
 		_ = reg.Close()
@@ -458,9 +458,9 @@ func serveScriptScalingBench(b testing.TB, scriptWorkers int) (string, *Server) 
 	}
 	reg.Add("test", entry)
 
-	addr := getFreeAddr()
+	addr := "127.0.0.1:0"
 	srv := New(addr, reg, "", "", nil)
-	go srv.ListenAndServe()
+	addr = startTestServer(b, srv)
 	b.Cleanup(func() {
 		_ = srv.Close()
 		_ = reg.Close()

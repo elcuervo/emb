@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestCacheFlush(t *testing.T) {
@@ -223,5 +224,38 @@ func TestCacheAdmissionBudget(t *testing.T) {
 		if c.Stats().CurBytes != 2051 {
 			t.Fatal("non-positive budget semantics changed")
 		}
+	}
+}
+
+// TestCacheEvictTerminatesWhenEmpty pins that a byte-accounting discrepancy
+// cannot turn a Set into a spin over an empty cache.
+func TestCacheEvictTerminatesWhenEmpty(t *testing.T) {
+	c := NewCache(1 << 20)
+	c.curBytes.Store(2 << 20) // accounting says over budget; nothing to evict
+	for _, key := range []string{"a:one", "a:two"} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.Set(key, []byte{1})
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Set(%q) hung with an empty cache over budget", key)
+		}
+	}
+}
+
+// TestCacheFlushModelNoMatchCounts pins that a flush removing nothing is still
+// counted, as an empty Flush is.
+func TestCacheFlushModelNoMatchCounts(t *testing.T) {
+	c := NewCache(1 << 20)
+	c.Set("a:one", []byte{1})
+	before := c.Stats().Flushes
+	if got := c.FlushModel("missing"); got != 0 {
+		t.Fatalf("FlushModel removed %d entries, want 0", got)
+	}
+	if got := c.Stats().Flushes; got != before+1 {
+		t.Fatalf("Flushes = %d after a no-match flush, want %d", got, before+1)
 	}
 }

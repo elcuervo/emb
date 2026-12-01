@@ -192,7 +192,7 @@ func TestBatcherEmbedContextCancelledAtEnqueue(t *testing.T) {
 func TestBatcherDrainReportsTokenizeError(t *testing.T) {
 	tok := &slowBadTok{slowStarted: make(chan struct{}, 1), slowRelease: make(chan struct{})}
 	sess := &recordingSession{dim: 2}
-	b := NewBatcher(sess, tok, 2, 16, false, "mean", 100000, 10, 0, 0)
+	b := NewBatcher(sess, tok, 2, 16, false, "mean", 0, 10, 0, 0)
 	defer func() { _ = b.Close() }()
 
 	slowOut := make(chan Response, 1)
