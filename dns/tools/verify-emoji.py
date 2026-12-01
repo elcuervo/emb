@@ -20,7 +20,7 @@ distribution is reported over the single-vector queries and the conjunctions are
 counted apart.
 
     python3 dns/tools/verify-emoji.py                     # the dev zone
-    python3 dns/tools/verify-emoji.py --base https://dns.emb.is
+    python3 dns/tools/verify-emoji.py --base https://zone.emb.is
 
 Exit status is 0 when every example still returns what is recorded, 1 when one
 does not, and 2 when the zone cannot be reached at all.
