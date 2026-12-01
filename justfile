@@ -1290,7 +1290,7 @@ sandbox-deploy: sandbox-build
 
 # Verify the live sandbox and DNS serve this repository's version and presets.
 # Exit 1 means stale (redeploy); exit 2 means unreachable.
-deploy-check bridge="https://cli.emb.is" dns="https://dns.emb.is":
+deploy-check bridge="https://cli.emb.is" dns="https://zone.emb.is":
     python3 scripts/deploy-check.py --bridge {{bridge}} --dns {{dns}}
 
 # Verify the stamped versions match VERSION. This is what a CI job or pre-commit

@@ -98,7 +98,9 @@ def digests(status: dict) -> set[str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--bridge", default="https://cli.emb.is")
-    parser.add_argument("--dns", default="https://dns.emb.is")
+    # dns.emb.is is a delegation and carries no TLS (docs/dns.md); the HTTP
+    # surface the certificate covers is zone.emb.is.
+    parser.add_argument("--dns", default="https://zone.emb.is")
     parser.add_argument("--presets-only", action="store_true")
     parser.add_argument("--skip-dns", action="store_true")
     args = parser.parse_args()
@@ -149,7 +151,10 @@ def main() -> int:
             print(f"stale: DNS reports {dns_version}, repository is {version}")
             return 1
 
-    print(f"ok: bridge and DNS serve {version} with the {len(local)} configured presets")
+    if args.skip_dns:
+        print(f"ok: bridge serves {version} with the {len(local)} configured presets")
+    else:
+        print(f"ok: bridge and DNS serve {version} with the {len(local)} configured presets")
     return 0
 
 
