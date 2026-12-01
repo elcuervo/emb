@@ -128,6 +128,38 @@ func TestAbandonedRequestNeverRuns(t *testing.T) {
 	}
 }
 
+// TestBatcherDropsAbandonedRequestAtFlush pins the other half of that contract
+// deterministically: a request already in the window when its caller goes away
+// is answered with the caller's error at flush and never reaches inference.
+//
+// TestAbandonedRequestNeverRuns cannot cover this on every run: its cancelled
+// request races the enqueue select against ctx.Done(), and an idle worker leaves
+// both cases ready, so the request only sometimes enters the window. Enqueuing
+// the request directly takes that coin flip out of the coverage.
+func TestBatcherDropsAbandonedRequestAtFlush(t *testing.T) {
+	var runs atomic.Int64
+	sess := &countingRunSession{runs: &runs}
+	b := NewBatcher(sess, fakeTok{}, 2, 16, false, "mean", 50, 16, 0, 0)
+	defer func() { _ = b.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	result := make(chan Response, 1)
+	b.reqChan <- Request{Texts: []string{"aa"}, Result: result, Ctx: ctx, Deadline: DeadlineOf(ctx)}
+
+	select {
+	case resp := <-result:
+		if !errors.Is(resp.Err, context.Canceled) {
+			t.Fatalf("abandoned request answer = %v, want context.Canceled", resp.Err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the window never answered the abandoned request")
+	}
+	if got := runs.Load(); got != 0 {
+		t.Fatalf("the abandoned request reached inference: %d runs", got)
+	}
+}
+
 // admittingSession stands in for the CPU-gate wrapper: the wait it reports
 // travels back with the run's own result, and it optionally fails the run with
 // err so a refused admission can be exercised.
