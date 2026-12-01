@@ -31,6 +31,12 @@ models:
     model_repo: Xenova/all-MiniLM-L6-v2
     quantize: off
     workers: 1
+    # The zone builds its vocabulary index through this model before it answers
+    # anything, and run.sh waits for emb's listener rather than for a command.
+    # A lazy model accepts connections while it initializes, so the index build
+    # catches it mid-load (ERR not ready) and the zone exits; preloading loads
+    # it before emb binds, which is the readiness run.sh waits for.
+    preload: true
     onnx: /data/models/minilm/model.onnx
     tokenizer: /data/models/minilm/tokenizer.json
     # Descriptions and query names are short sentences; 64 tokens is well past
