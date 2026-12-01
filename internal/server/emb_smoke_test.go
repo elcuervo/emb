@@ -1363,7 +1363,27 @@ func embAdmissionBounded(t *testing.T, gate *embAssertions, fixture *embFixture,
 		budget:    embBudget,
 	})
 	text := fixture.Texts[len(fixture.Texts)-1]
-	_ = embEmbed(t, arm.addr, text)
+	// This arm's bound is a third of a serial request, and its first request
+	// also pays the model's one-time layout work, so that call can legitimately
+	// be refused. The assertion is about the burst, not the primer: wait for one
+	// admitted call rather than failing on the refusal that paying for the
+	// layout can produce.
+	warmDeadline := time.Now().Add(60 * time.Second)
+	for {
+		reply, err := embAsk(arm.addr, warmDeadline, "EMB", embModelName, text)
+		if err != nil {
+			t.Fatalf("warming the admission-bound arm: %v", err)
+		}
+		if reply.err == "" {
+			break
+		}
+		if !strings.Contains(reply.err, "admission timed out") {
+			t.Fatalf("warming the admission-bound arm: %s", reply.err)
+		}
+		if time.Now().After(warmDeadline) {
+			t.Fatalf("the admission-bound arm never admitted a warm-up request: %s", reply.err)
+		}
+	}
 	before := embTake(t, arm.addr)
 
 	burst := embFire(arm.addr, embSingleTextCommands(fixture, embAdmissionCommands), 60*time.Second, -1)
