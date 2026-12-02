@@ -201,11 +201,17 @@
         <dt>EMB.MULTI [BLOB|VALUES] &lt;model&gt; &lt;text&gt; [&lt;model&gt; &lt;text&gt;…]</dt>
         <dd>Embed texts across different models in one round trip. Each reply is the vector for its model; a failed pair returns null in its own slot without failing the call. Under <code>VALUES</code> each envelope also carries its <code>model</code> key, since per-pair dimensions differ.</dd>
 
+        <dt>EMB.IMG &lt;model&gt; [BLOB|VALUES] [OUTPUTS &lt;name&gt;[,&lt;name&gt;…]] &lt;bytes&gt; [&lt;bytes&gt;…]</dt>
+        <dd>Embed one or more images from their raw encoded bytes (JPEG, PNG, GIF, WebP). There is no base64, no URL, and no client-side preprocessing: RESP bulk strings are binary-safe. The reply is keyed by output name — one image is a map, several are an array of maps in request order, and a failed or truncated slot is null. <code>OUTPUTS</code> narrows the projection; absent, every configured output is served. Both keywords sit after the model, then <code>OUTPUTS</code>, all before the first image; a keyword with no following image is an image, not a keyword. An unknown output name fails the command before decode, naming the configured outputs. Image limits: <code>max_images</code>, <code>max_image_bytes</code>, <code>max_image_pixels</code>.</dd>
+
+        <dt>EMB.IMGMULTI [BLOB|VALUES] [OUTPUTS &lt;name&gt;[,&lt;name&gt;…]] &lt;model&gt; &lt;bytes&gt; [&lt;model&gt; &lt;bytes&gt;…]</dt>
+        <dd>Embed images across different models in one round trip; one keyed map per pair in request order, and a failed pair is null in its own slot. Both keywords sit at position 1, before the first model. Under <code>VALUES</code> each pair carries its <code>model</code> beside its outputs. <code>OUTPUTS</code> narrows per pair, so a name one pair's model lacks nulls only that pair.</dd>
+
         <dt>EMB.MODELS</dt>
         <dd>List the loaded models with their dimensions and status.</dd>
 
         <dt>EMB.INFO &lt;model&gt;</dt>
-        <dd>Model details: dimension, workers, requests served, average latency, batch determinism, the CPU share, thread width and spinning the process granted this model, the embedding path's dispatch, admission and run timings and runs (<code>embed_dispatch_wait_us</code>, <code>embed_admission_wait_us</code>, <code>embed_run_us</code>, <code>embed_runs</code>), the image path's <code>image_preprocess_us</code>, <code>image_dispatch_wait_us</code>, <code>image_admission_wait_us</code>, <code>image_run_us</code>, <code>image_runs</code> and <code>image_sessions_busy</code> (the opened session total is <code>image_sessions</code>), and that model's own cache counters: <code>cache_hits</code>, <code>cache_misses</code>, <code>cache_hit_rate</code>, <code>cache_evictions</code>, <code>cache_entries</code>, <code>cache_max_bytes</code>.</dd>
+        <dd>Model details: dimension, workers, requests served, average latency, batch determinism, the CPU share, thread width and spinning the process granted this model, the embedding path's dispatch, admission and run timings and runs (<code>embed_dispatch_wait_us</code>, <code>embed_admission_wait_us</code>, <code>embed_run_us</code>, <code>embed_runs</code>), the image path's <code>image_preprocess_us</code>, <code>image_dispatch_wait_us</code>, <code>image_admission_wait_us</code>, <code>image_run_us</code>, <code>image_runs</code> and <code>image_sessions_busy</code> (the opened session total is <code>image_sessions</code>), <code>image_outputs</code> (each configured product's tensor, selector, rows, dim and grid, read without running inference), <code>quantization</code> and <code>model_bytes</code>, and that model's own cache counters: <code>cache_hits</code>, <code>cache_misses</code>, <code>cache_hit_rate</code>, <code>cache_evictions</code>, <code>cache_entries</code>, <code>cache_max_bytes</code>.</dd>
 
         <dt>EMB.STATS</dt>
         <dd>Server statistics: uptime, total requests, live connections, active requests, a per-model breakdown, <code>per_model_images</code> (the image path's per-model phase totals and busy/total sessions), and process resources (RSS in MB, CPU user/system microseconds, goroutines).</dd>
@@ -270,6 +276,9 @@
         <dt>AUTH &lt;password&gt;</dt>
         <dd>Authenticate the connection. Required when <code>password</code> is set.</dd>
 
+        <dt>CLIENT SETINFO &lt;attr&gt; &lt;value&gt;</dt>
+        <dd>Acknowledge the client-library metadata a RESP3 handshake sends (<code>lib-name</code>, <code>lib-ver</code>); replies <code>+OK</code>. Any other subcommand answers <code>-ERR unknown subcommand</code>.</dd>
+
         <dt>HELLO [2|3]</dt>
         <dd>Negotiate the RESP protocol version for the connection; the default is 2. Bare <code>HELLO</code> reports the current version.</dd>
 
@@ -292,6 +301,27 @@
           position does not fail the others.
         </figcaption>
       </figure>
+
+      <h3 class="doc-h3">EMB.IMG and EMB.IMGMULTI</h3>
+      <p class="doc-prose">
+        The image commands take the file itself, not a pointer to it. The
+        server decodes PNG, JPEG, GIF, or WebP, resizes and normalizes the image
+        to the model's <code>pixel_values</code> tensor, and runs one batched
+        inference for every image in the command; every requested output is read
+        from that same run. A model's <code>image:</code> block names the
+        products it serves, and the reply is keyed by those names.
+      </p>
+      <figure class="code">
+<pre class="code__body"><span class="t-cmd">cat</span> cat.jpg | <span class="t-cmd">redis-cli</span> -x <span class="t-cmd">EMB.IMG</span> siglip2
+<span class="t-dim"># one image → a map keyed by output name</span>
+
+<span class="t-cmd">redis-cli</span> <span class="t-cmd">EMB.IMG</span> dinov3 OUTPUTS patches <span class="t-str">&lt;cat.jpg bytes&gt;</span>
+<span class="t-dim"># one product: a 14×14 patch grid, carried as grid [h, w]</span></pre>
+        <figcaption class="code__cap">
+          Bytes in, keyed outputs out. <code>OUTPUTS</code> narrows the
+          projection; without it every configured output is served.
+        </figcaption>
+      </figure>
     </div>
   </div>
   </div>
@@ -307,11 +337,13 @@
       <div class="mech" data-mech="replies"></div>
 
       <p class="doc-prose">
-        <code>EMB</code> and <code>EMB.MULTI</code> accept an optional leading
-        reply-format keyword. <code>BLOB</code> is the default: raw
-        little-endian float32 bytes as a bulk string. <code>VALUES</code>
-        returns a self-describing envelope for clients, tooling and debugging
-        that cannot decode raw float32 bytes.
+        <code>EMB</code>, <code>EMB.MULTI</code>, <code>EMB.IMG</code>, and
+        <code>EMB.IMGMULTI</code> accept an optional reply-format keyword.
+        <code>BLOB</code> is the default: raw little-endian float32 bytes as a
+        bulk string. <code>VALUES</code> returns a self-describing envelope for
+        clients, tooling and debugging that cannot decode raw float32 bytes. For
+        an image output, <code>VALUES</code> replaces that output's bytes with
+        its envelope, and the reply stays keyed by output name.
       </p>
 
       <figure class="code">
@@ -334,15 +366,18 @@
 
       <h3 class="doc-h3">Where the keyword is read</h3>
       <p class="doc-prose">
-        The keyword is detected only at its fixed position (right after the
-        model name, or before the pairs in <code>EMB.MULTI</code>) and is never
-        scanned from the tail of the text. A trailing word that happens to read
-        <code>BLOB</code> or <code>VALUES</code> embeds normally. The one
+        The keyword is detected only at its fixed position and is never scanned
+        from the tail: <code>EMB</code> and <code>EMB.IMG</code> read it right
+        after the model; <code>EMB.MULTI</code> reads it before the first
+        model; <code>EMB.IMGMULTI</code> reads it at position 1, before the
+        first model, then <code>OUTPUTS</code>. A trailing word that happens to
+        read <code>BLOB</code> or <code>VALUES</code> embeds normally. The one
         collision is a <em>first</em> text in a multi-text call:
         <code>EMB m VALUES hello</code> treats <code>VALUES</code> as the
         keyword, so write it twice (<code>EMB m VALUES VALUES hello</code>)
-        or reorder the texts. As a safety measure both words are reserved and
-        cannot be used as model names.
+        or reorder the texts. As a safety measure <code>BLOB</code>,
+        <code>VALUES</code> and <code>OUTPUTS</code> are reserved and cannot be
+        used as model names.
       </p>
 
       <h3 class="doc-h3">RESP2 by default, RESP3 on request</h3>
@@ -412,6 +447,12 @@ env = redis.call(<span class="t-str">"EMB"</span>, <span class="t-str">"minilm"<
 <span class="t-dim"># cache_restore_reserve: 10%</span>
 <span class="t-dim"># cache_save_rate_limit: 100MB/s</span>
 <span class="t-dim"># idle_timeout: 15m, max_connections: 100, max_concurrent_requests: 32</span>
+<span class="t-dim"># admission_timeout: 10s        # longest an inference command waits for CPU admission</span>
+<span class="t-dim"># max_texts: 4096, max_pairs: 4096, max_images: 4096</span>
+<span class="t-dim"># max_command_bytes: 64MB, max_image_bytes: 32MB, max_image_pixels: 33554432</span>
+<span class="t-dim"># telemetry:                    # OTLP/HTTP; disabled unless an endpoint is set</span>
+<span class="t-dim">#   endpoint: http://localhost:4318</span>
+<span class="t-dim">#   service_name: emb</span>
 <span class="t-dim"># shutdown_timeout: 0           # grace period in seconds while clients are connected (0 = stop at once)</span>
 <span class="t-dim"># shutdown_on_sigterm: default  # default|save|nosave|now|force</span>
 <span class="t-dim"># shutdown_on_sigint: default   # default|save|nosave|now|force</span></pre>
@@ -424,7 +465,15 @@ env = redis.call(<span class="t-str">"EMB"</span>, <span class="t-str">"minilm"<
       <h3 class="doc-h3">Model options</h3>
       <dl class="doc-cmds">
         <dt>onnx / tokenizer</dt>
-        <dd>A local ONNX path and tokenizer file, or <code>repo</code> to download both from Hugging Face.</dd>
+        <dd>A local ONNX path and tokenizer file, or <code>model_repo</code> to download both from Hugging Face.</dd>
+        <dt>onnx_file</dt>
+        <dd>Default <code>model.onnx</code>. The graph to fetch from <code>model_repo</code> when an export has several or a non-conventional name.</dd>
+        <dt>tokenizer_repo</dt>
+        <dd>Defaults to <code>model_repo</code>. The repository the tokenizer comes from when it differs (an ONNX-only export ships none).</dd>
+        <dt>model_subfolder</dt>
+        <dd>A folder inside <code>model_repo</code> for repositories that publish several checkpoints. The downloader resolves the graph and supporting files under it.</dd>
+        <dt>quantize</dt>
+        <dd>Default <code>auto</code>: prefer a pre-quantized sibling beside <code>onnx</code>, fall back to fp32. <code>on</code> requires one; <code>off</code> keeps fp32. Boot names the resolved file, and <code>EMB.INFO</code> reports <code>quantization</code> and <code>model_bytes</code>.</dd>
         <dt>normalize</dt>
         <dd>Default <code>false</code>. L2-normalizes the output.</dd>
         <dt>output_tensor</dt>
@@ -437,10 +486,24 @@ env = redis.call(<span class="t-str">"EMB"</span>, <span class="t-str">"minilm"<
         <dd>Auto-tuned. Number of worker goroutines.</dd>
         <dt>intra_op_threads</dt>
         <dd>Defaults to <code>cores−2</code> under <code>cpu_budget: off</code>; with the default <code>cpu_budget: auto</code> the process budget and calibration choose it. Set it explicitly to override; an explicit value is never replaced.</dd>
+        <dt>inter_op_threads</dt>
+        <dd>ORT default. ONNX inter-op threads; only used when <code>execution_mode</code> is <code>parallel</code>.</dd>
+        <dt>execution_mode</dt>
+        <dd>Default <code>sequential</code>, the right mode for mostly-serial encoder graphs. <code>parallel</code> is available for graphs with independent branches.</dd>
+        <dt>script_workers</dt>
+        <dd>Default <code>1</code> under <code>cpu_budget: auto</code>; legacy auto-tuning under <code>off</code>. Named-tensor sessions for scripted models.</dd>
+        <dt>script_preload</dt>
+        <dd>Default <code>false</code>. Warm the scripted session and tokenizer at load time instead of on the first <code>EMB.EVAL</code>.</dd>
+        <dt>image / image_preload</dt>
+        <dd>An <code>image</code> block enables <code>EMB.IMG</code>: <code>input</code>, <code>size</code>, <code>preset</code>, and the <code>outputs</code> products the reply is keyed by. <code>image_preload: true</code> warms the image session pool at startup instead of on the first <code>EMB.IMG</code>.</dd>
+        <dt>tokenize_workers</dt>
+        <dd>Default <code>min(4, cores)</code> while batching is on. Tokenizer workers feeding the batch window.</dd>
         <dt>scripts</dt>
         <dd>Default <code>[]</code>. Lua scripts to preload at boot; relative paths resolve against the config file's directory. An invalid script (bad syntax, missing file, oversized) fails startup.</dd>
         <dt>batching</dt>
-        <dd>Default <code>{timeout: 1, max_batch: 32, max_batch_tokens: 16384}</code>.</dd>
+        <dd>Default <code>{timeout: 1, max_batch: 32, max_batch_tokens: 16384}</code>. Enabled by default; <code>timeout: 0</code> uses the worker pool.</dd>
+        <dt>allow_spinning</dt>
+        <dd>Maps to ORT's <code>session.intra_op.allow_spinning</code>; off for embedding and image models under automatic budgeting, and an explicit value is honored.</dd>
         <dt>script_callers_per_session</dt>
         <dd>Default <code>4</code>. How many scripted evaluations may share one named-tensor session at once; the runtime controller adapts within it.</dd>
         <dt>capacity</dt>
@@ -729,8 +792,11 @@ env = redis.call(<span class="t-str">"EMB"</span>, <span class="t-str">"minilm"<
         transparently, a long-idle interactive session is closed and must
         reconnect. <code>max_connections</code> refuses connections at the cap,
         closing the socket immediately without counting it.
-        <code>max_concurrent_requests</code> answers <code>EMB</code> and
-        <code>EMB.MULTI</code> with <code>ERR busy …</code> at the cap, giving
+        <code>max_concurrent_requests</code> answers the six inference
+        commands — <code>EMB</code>, <code>EMB.MULTI</code>,
+        <code>EMB.IMG</code>, <code>EMB.IMGMULTI</code>, <code>EMB.EVAL</code>
+        and <code>EMB.EVSHA</code> — with <code>ERR busy …</code> at the cap,
+        giving
         consumers backpressure instead of unbounded queueing, while
         <code>PING</code>, <code>AUTH</code>, <code>EMB.READY</code>,
         <code>EMB.STATS</code>, <code>EMB.MODELS</code>, <code>EMB.INFO</code>
@@ -823,6 +889,15 @@ env = redis.call(<span class="t-str">"EMB"</span>, <span class="t-str">"minilm"<
         <dt>clients</dt>
         <dd><code>active_requests</code>.</dd>
       </dl>
+      <p class="doc-prose">
+        Metrics export over OTLP/HTTP when a <code>telemetry:</code> endpoint
+        (or <code>OTEL_EXPORTER_OTLP_ENDPOINT</code>) is set:
+        <code>endpoint</code>, <code>interval</code>, <code>service_name</code>,
+        <code>host</code>, <code>headers</code> and <code>attributes</code>. A
+        bare endpoint gets the standard <code>/v1/metrics</code> path; a flag
+        wins over the block, which wins over the environment, and
+        <code>OTEL_SDK_DISABLED=true</code> disables export outright.
+      </p>
       <p class="doc-prose">
         <code>CONFIG GET [glob]</code> reads the live registry
         (<code>CONFIG GET cache*</code>) and <code>CONFIG SET</code> tunes it at
@@ -989,6 +1064,33 @@ q quit · p pause · r reset · j/k select · enter detail · esc back · ? help
         with hit/miss/eviction rates, RSS, CPU, connections and a live event
         ticker. It supports <code>AUTH</code> and TLS, reconnects automatically,
         and has a headless <code>-once</code> mode for scripts and CI.
+      </p>
+
+      <h3 class="doc-h3">emb-sidekick</h3>
+      <p class="doc-prose">
+        <code>emb-sidekick</code> is the same operational data as a read-only
+        web page for one node or a DNS-discovered fleet. It needs neither ONNX
+        Runtime nor Ruby, and it never writes to the targets:
+      </p>
+      <figure class="code">
+<pre class="code__body"><span class="t-cmd">emb-sidekick</span> -node 127.0.0.1:6379          <span class="t-dim"># open http://127.0.0.1:8080</span>
+<span class="t-cmd">emb-sidekick</span> -nodes emb.internal:6379 -tls  <span class="t-dim"># name expands to its address records</span></pre>
+        <figcaption class="code__cap">
+          <code>-node</code> is repeatable, <code>-nodes</code> takes
+          comma-separated targets, and <code>EMB_SIDEKICK_PASSWORD</code>
+          authenticates to the upstream. HTTP is not authentication: bind it to
+          a private interface behind a VPN or authenticated proxy.
+        </figcaption>
+      </figure>
+
+      <h3 class="doc-h3">The DNS zone</h3>
+      <p class="doc-prose">
+        <code>dns.emb.is</code> asks the same server a question through DNS: an
+        emoji query name is embedded, compared against a committed corpus, and
+        answered in a <code>TXT</code> record, with <code>zone.emb.is</code>
+        serving the same surface over HTTP. The grammar, the record shape, and
+        the deployment are in <a href="https://github.com/elcuervo/emb/blob/main/docs/dns.md" rel="noopener">docs/dns.md</a>;
+        the <a href="../demos/dns.html">zone plate</a> queries it live.
       </p>
 
       <h3 class="doc-h3">emb-stress</h3>
@@ -1455,10 +1557,17 @@ emb = raw.unpack(<span class="t-str">"e*"</span>)
 <span class="t-dim"># Python — RESP3, typed doubles</span>
 <span class="t-cmd">r</span> = redis.Redis(port=<span class="t-num">6379</span>, protocol=<span class="t-num">3</span>)   <span class="t-dim"># sends HELLO 3</span>
 env = r.execute_command(<span class="t-str">"EMB"</span>, <span class="t-str">"minilm"</span>, <span class="t-str">"VALUES"</span>, <span class="t-str">"hello world"</span>)
-<span class="t-dim"># → {b"dtype": b"FLOAT", b"shape": [1, 384], b"values": [-0.1974…]}</span></pre>
+<span class="t-dim"># → {b"dtype": b"FLOAT", b"shape": [1, 384], b"values": [-0.1974…]}</span>
+
+<span class="t-dim"># Go — redis/go-redis, RESP2 binary default</span>
+<span class="t-cmd">rdb</span> := redis.NewClient(<span class="t-cmd">&amp;redis.Options</span>{Addr: <span class="t-str">"127.0.0.1:6379"</span>})
+raw, _ := rdb.Do(ctx, <span class="t-str">"EMB"</span>, <span class="t-str">"minilm"</span>, <span class="t-str">"hello world"</span>).Bytes()
+v := make([]float32, len(raw)/<span class="t-num">4</span>)
+for i := range v { v[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*<span class="t-num">4</span>:])) }</pre>
         <figcaption class="code__cap">
-          The same two calls work from <code>redis-cli</code>, Go, or anything
-          else that speaks RESP.
+          The same call works from <code>redis-cli</code>, Ruby, Python, Go, or
+          anything else that speaks RESP; <a href="https://github.com/elcuervo/emb/blob/main/docs/clients.md" rel="noopener">docs/clients.md</a>
+          carries the complete recipes.
         </figcaption>
       </figure>
 

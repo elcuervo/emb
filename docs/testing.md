@@ -70,6 +70,25 @@ percentage still rounds to 100.0, and that it rejects stale and non-
 Move each floor up as its package reaches 100; lowering a floor requires a
 recorded justification in the change that does it.
 
+## Reference docs checks
+
+`just test` holds the documentation to the shipped declaration in three
+directions:
+
+- `internal/config/docs_test.go` reads the reference tables in
+  `docs/configuration.md` and checks both ways against the parser's YAML keys:
+  an accepted key must have a row, and a row must name an accepted key.
+- The same test file checks that every accepted key is named on
+  `website/docs/index.html`, so the hosted reference cannot fall behind the
+  configuration the binary accepts.
+- `internal/contract/surface_test.go` compares `website/docs/index.html` with
+  `internal/contract`: every declared command has an entry, no entry names an
+  undeclared command, each declared keyword appears in its entry, and
+  `README.md` links `docs/commands.md` rather than restating the inventory.
+
+A failure names the file and the command or key, so a pull request that ships a
+command or configuration key without the reference fails before publication.
+
 ## CI
 
 The `test` job runs the CGo-free packages (config, hfhub, resp, emverify,

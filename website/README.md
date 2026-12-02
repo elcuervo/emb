@@ -137,7 +137,7 @@ website/
 │   │                       the run (`just website-stressviz`, see its
 │   │                       README). Its `runs/` hold the recording, the
 │   │                       run's own report and the frames
-├── demos/                  the gallery: index + eleven plates, and the only
+├── demos/                  the gallery: index + fifteen plates, and the only
 │                           surface whose live part costs a download
 ├── repl/                   the sandbox: NOT the site (see § the sandbox)
 │   ├── *.go                the bridge — the sandbox's only public surface
@@ -166,10 +166,9 @@ stays the source of truth for all three.
 
 ### The demos gallery
 
-Six plates, three tiers: what a vector is (the vector, the similarity), why
-vectors help (the search, the atlas), and why emb — and why more than one model
-(the model lens, the model is a function). Each plate carries the same five
-sections in the same order — what you are looking at, try it, what just
+Fifteen plates across the gallery's tiers — what a vector is, why vectors
+help, how a script decides beside the model, and what the media and the zone
+add. Each plate carries the same five sections in the same order — what you are looking at, try it, what just
 happened, why it matters, the exact commands — so the gallery reads as one
 curriculum rather than six toys.
 
@@ -186,10 +185,11 @@ just website-demos           # embed it and write assets/demo/ (needs ./models)
 just website-demos-vendor    # re-vendor the pinned sqlite-vec build for the browser
 ```
 
-Four Lua presets back the plates, all preloaded by `repl/sandbox.yaml` and
-called by digest: `embed.lua` (dimension, norm, optional similarity),
+Fourteen Lua presets live under `repl/presets/`, loaded by `repl/sandbox.yaml`
+and called by digest: `embed.lua` (dimension, norm, optional similarity),
 `classify.lua` (label, confidence, scores), `rank.lua` (rerank candidates by
-cosine) and `between.lua` (the midpoint of two passages). `just website-presets`
+cosine), `between.lua` (the midpoint of two passages), the Laya and game loops,
+and the CLAP/CLIP text and media presets. `just website-presets`
 stamps each digest into the pages from the script bytes, so a plate cannot name
 a script the sandbox was not told to load, and `EMB.EVAL` stays refused — the
 sandbox runs **its** scripts.

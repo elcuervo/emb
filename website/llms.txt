@@ -1,11 +1,11 @@
 # emb
 
 > emb is a self-hosted embedding server that speaks the Redis protocol, so any Redis client is already a client. `EMB` returns raw little-endian float32 bytes by default, or a self-describing `VALUES` envelope; `HELLO 3` opts a connection into RESP3.
-> The reply's shape depends on how many texts you send: one text is a bulk string, several are an array of bulk strings.
+> Text replies follow how many texts you send: one is a bulk string, several are an array. Image commands reply a keyed map per image, or an array of maps for several.
 
 ## Reference
 
-- [Documentation](https://emb.is/docs/): install, every command (`EMB`, `EMB.MULTI`, `EMB.IMG`, `EMB.MODELS`, `EMB.READY`, `INFO`, `CONFIG`, `SHUTDOWN`), both reply formats, model configuration, operations
+- [Documentation](https://emb.is/docs/): install, the complete command surface, both reply formats, model configuration, and operations
 - [Scripting](https://emb.is/scripting/): `EMB.EVAL`, `EMB.EVSHA`, `EMB.SCRIPT`, the sandbox, the complete `emb.*` host API, and the Lua-to-RESP reply grammar
 - [Ruby client](https://emb.is/gem/): the four call-site shapes and the wire command each one sends
 
@@ -14,11 +14,13 @@
 Readable versions of the pages above, tracking the repository's `main` branch.
 
 - [README](https://raw.githubusercontent.com/elcuervo/emb/main/README.md): what emb is, quick start, Docker
-- [commands.md](https://raw.githubusercontent.com/elcuervo/emb/main/docs/commands.md): the command table, `BLOB` vs `VALUES`, RESP3 differences, error replies
+- [commands.md](https://raw.githubusercontent.com/elcuervo/emb/main/docs/commands.md): the command inventory, `BLOB` vs `VALUES`, RESP3 differences, image replies, error replies
+- [image-models.md](https://raw.githubusercontent.com/elcuervo/emb/main/docs/image-models.md): image model catalog, dialects, named outputs, presets
 - [configuration.md](https://raw.githubusercontent.com/elcuervo/emb/main/docs/configuration.md): config file, models, batching, cache, CPU plan, shutdown
 - [scripting.md](https://raw.githubusercontent.com/elcuervo/emb/main/docs/scripting.md): the scripting engine in depth
 - [operations.md](https://raw.githubusercontent.com/elcuervo/emb/main/docs/operations.md): health checks, limits, observability, `emb-top`
 - [clients.md](https://raw.githubusercontent.com/elcuervo/emb/main/docs/clients.md): Ruby, Python and Go recipes
+- [dns.md](https://raw.githubusercontent.com/elcuervo/emb/main/docs/dns.md): the `dns.emb.is` query grammar, TXT replies, HTTP surface
 
 ## Install and run
 

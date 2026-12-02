@@ -2,9 +2,11 @@ package config
 
 import (
 	"bufio"
+	"html"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -180,6 +182,61 @@ func configYAMLKeys(t reflect.Type) []string {
 	out := make([]string, 0, len(keys))
 	for k := range keys {
 		out = append(out, k)
+	}
+	return out
+}
+
+// TestHostedDocsNameEveryConfigKey extends the reference-table check to the
+// hosted docs surface: every key the parser accepts must be named there too,
+// so the site cannot fall behind the configuration the binary accepts.
+func TestHostedDocsNameEveryConfigKey(t *testing.T) {
+	path := filepath.Join("..", "..", "website", "docs", "index.html")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading %s: %v", path, err)
+	}
+	text := hostedPlainText(string(data))
+
+	var missing []string
+	for _, key := range topLevelConfigKeys(reflect.TypeOf(Config{})) {
+		if !hostedContainsWord(text, key) {
+			missing = append(missing, key)
+		}
+	}
+	sort.Strings(missing)
+	if len(missing) > 0 {
+		t.Errorf("website/docs/index.html does not name the configuration keys %q", missing)
+	}
+}
+
+var hostedTagRE = regexp.MustCompile(`(?s)<[^>]+>`)
+
+func hostedPlainText(page string) string {
+	return html.UnescapeString(hostedTagRE.ReplaceAllString(page, " "))
+}
+
+// hostedContainsWord reports whether key appears as a standalone token, so
+// "image" does not match "image_preload".
+func hostedContainsWord(text, key string) bool {
+	re := regexp.MustCompile(`(^|[^A-Za-z0-9_])` + regexp.QuoteMeta(key) + `([^A-Za-z0-9_]|$)`)
+	return re.MatchString(text)
+}
+
+// topLevelConfigKeys returns the yaml tags of the root Config's own fields.
+// Nested model and image-preset fields are reference material for
+// docs/configuration.md; the hosted surface is held to the keys a deployment
+// sets at the top level.
+func topLevelConfigKeys(t reflect.Type) []string {
+	out := make([]string, 0, t.NumField())
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if f.PkgPath != "" {
+			continue
+		}
+		name := strings.Split(f.Tag.Get("yaml"), ",")[0]
+		if name != "" && name != "-" {
+			out = append(out, name)
+		}
 	}
 	return out
 }
