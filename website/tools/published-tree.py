@@ -129,7 +129,7 @@ SERVED = frozenset(
         "demos/laya.html",
         "demos/dns.html",
         "demos/multilingual.html",
-        "demos/monitor.html",
+        "demos/sidekick.html",
         "demos/samples/raven.jpg",
         "demos/samples/storm.jpg",
         "demos/samples/portrait.jpg",
@@ -176,7 +176,8 @@ SERVED = frozenset(
         "assets/img/terrain-slope.png",
         "assets/img/terrain-west.png",
         "assets/img/og.png",
-        "assets/img/sidekick-node.png",
+        "assets/img/sidekick-head.png",
+        "assets/img/sidekick-fleet.png",
         "assets/img/speckle.svg",
     }
 )

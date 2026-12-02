@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+<!-- meta:start -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>emb · demos: the sidekick · a dashboard that answers under load</title>
+<link rel="canonical" href="https://emb.is/demos/sidekick.html">
+<meta name="description" content="emb-sidekick is a read-only web monitor for an emb node or a DNS-discovered fleet. It reads requests, tokens, errors, in-flight work, cache and session pressure, per-model percentiles, memory and CPU, keeps five minutes of one-second samples in memory, and shows each fleet member's share.">
+<meta name="theme-color" content="#F3F0E8">
+<meta property="og:type" content="website">
+<meta property="og:title" content="emb · demos: the sidekick · a dashboard that answers under load">
+<meta property="og:site_name" content="emb">
+<meta property="og:description" content="A read-only dashboard for an emb node: rates, errors, in-flight work, cache and session meters, per-model latency and resource use, streamed live.">
+<meta property="og:url" content="https://emb.is/demos/sidekick.html">
+<meta property="og:image" content="https://emb.is/assets/img/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="emb · demos: the sidekick · a dashboard that answers under load">
+<meta name="twitter:description" content="A read-only dashboard for an emb node: rates, errors, in-flight work, cache and session meters, per-model latency and resource use, streamed live.">
+<meta name="twitter:image" content="https://emb.is/assets/img/og.png">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23F3F0E8'/%3E%3Crect x='0' y='0' width='32' height='32' fill='none' stroke='%230B0B0B' stroke-width='2'/%3E%3Crect x='14' y='4' width='4' height='24' fill='%23FF5A1F'/%3E%3C/svg%3E">
+<!-- meta:end -->
+
+<link rel="preload" href="../assets/fonts/public-sans-var-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="../assets/fonts/archivo-var-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="../assets/fonts/jetbrains-mono-var-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body class="sidekick">
+
+<a class="skip" href="#main">Skip to content</a>
+
+<!-- ══════════════════════════════════════════════════════════ MASTHEAD -->
+<header class="masthead">
+  <div class="shell masthead__inner">
+    <div class="masthead__brand">
+      <a class="brand" href="../index.html" aria-label="emb home">emb</a>
+      <span class="vrule" aria-hidden="true"></span>
+      <p class="masthead__tagline" aria-hidden="true">BYTES&nbsp;IN.<br>VECTORS&nbsp;OUT.</p>
+    </div>
+
+    <nav class="nav" aria-label="Primary">
+      <a href="../docs/index.html">Docs</a>
+      <a href="index.html">Demos</a>
+      <a href="../gem/index.html">Gem</a>
+      <a href="https://github.com/elcuervo/emb" rel="noopener">GitHub</a>
+    </nav>
+
+    <details class="mobile-nav">
+      <summary>Menu <span aria-hidden="true">+</span></summary>
+      <nav aria-label="Mobile">
+        <a href="../docs/index.html">Docs <span aria-hidden="true">&#8594;</span></a>
+        <a href="index.html">Demos <span aria-hidden="true">&#8594;</span></a>
+        <a href="../gem/index.html">Gem <span aria-hidden="true">&#8594;</span></a>
+        <a href="https://github.com/elcuervo/emb" rel="noopener">GitHub <span aria-hidden="true">&#8599;</span></a>
+      </nav>
+    </details>
+
+    <div class="masthead__cta">
+      <a class="btn btn--dark btn--sm" href="../docs/index.html#install">Get Started <span aria-hidden="true">&#8594;</span></a>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+  <noscript>
+    <div class="shell"><p class="rig__state">The live sidekick is a separate page and needs JavaScript. This page is static and complete.</p></div>
+  </noscript>
+  <div class="shell">
+    <div class="tldr-bar">
+      <p class="tldr-bar__label">Read mode</p>
+      <button class="tldr-toggle" type="button" data-tldr-toggle aria-pressed="false" hidden>TL;DR</button>
+    </div>
+
+    <section class="plate plate--stage" aria-labelledby="plate-h">
+      <div class="plate__head">
+        <nav class="plate__next" aria-label="The next demo"><a href="index.html"><span>Gallery</span> <b>All the plates</b> <span aria-hidden="true">&#8594;</span></a></nav>
+        <div>
+          <h1 class="plate__title" id="plate-h"><span class="plate__num">VIII.</span>The sidekick</h1>
+          <p class="plate__teaches">
+            A read-only dashboard for one emb node under load. It reads the
+            server's counters and request stream, then draws rates, errors,
+            in-flight work, cache and session pressure, per-model latency, and
+            resource use as they change.
+          </p>
+          <p class="tldr">A read-only dashboard for one emb node. The browser reads the sidekick's samples and cannot control the node.</p>
+        </div>
+        <div class="plate__ledger">
+          <p class="fig fig--as-written"><b>THE SIDEKICK</b>
+            · <b>READ-ONLY</b>
+            · <b>1</b>&nbsp;SECOND POLL
+            · <b>5</b>&nbsp;MINUTES IN MEMORY
+            · <b>NO</b>&nbsp;PAYLOADS</p>
+        </div>
+      </div>
+    </section>
+
+    <nav class="plate-toc" aria-label="On this page">
+      <a href="#how-it-reads-h"><span>01</span>How it reads</a>
+      <a href="#read-the-screen-h"><span>02</span>The screen</a>
+      <a href="#what-it-measures-h"><span>03</span>What it measures</a>
+      <a href="#limits-h"><span>04</span>Limits and run</a>
+    </nav>
+  </div>
+
+  <section class="block block--dark sec" aria-labelledby="open-h">
+    <div class="shell block__inner"><div class="block__body">
+      <h2 class="sec__h" id="open-h">OPEN THE SIDEKICK</h2>
+      <p class="block__deck">The sandbox serves a live instance at <a href="https://cli.emb.is/sidekick/" rel="noopener">https://cli.emb.is/sidekick/</a>, watching the node these demos use.</p>
+      <p><a class="btn btn--accent" href="https://cli.emb.is/sidekick/" rel="noopener">Open the live sidekick <span aria-hidden="true">&#8594;</span></a></p>
+      <p class="block__deck">The captures below come from local nodes under load. With more than one target, the same page opens on the fleet view.</p>
+    </div></div>
+  </section>
+
+  <section class="block block--paper sec" aria-labelledby="how-it-reads-h">
+    <div class="shell block__inner"><div class="block__body">
+      <h2 class="sec__h" id="how-it-reads-h">HOW IT READS A NODE</h2>
+
+      <p class="block__deck">Once per second, the sidekick opens one Redis connection per target and pipelines four commands into a single round trip: <span class="t-cmd">EMB.MODELS</span>, <span class="t-cmd">EMB.INFO</span> for each loaded model, <span class="t-cmd">EMB.STATS</span>, and <span class="t-cmd">MONITOR</span> from the last sequence it read. It sends no <span class="t-cmd">EMB</span>, <span class="t-cmd">CONFIG</span>, or write command.</p>
+      <p class="block__deck">The browser reads snapshots from the sidekick. <span class="t-cmd">GET /api/snapshot</span> returns a full snapshot, and a stream carries the next ones, so redrawing a chart moves data the sidekick already holds. A DNS name expands to its address records and is re-resolved while watching; an IP literal or <span class="t-cmd">localhost</span> stays one node; at most 64 targets are retained.</p>
+
+      <figure class="pfig pfig--wide flow">
+        <p class="flow__hint" aria-hidden="true">swipe for the whole path &#8594;</p>
+        <div class="flow__wrap">
+          <svg class="flow__svg" viewBox="0 0 760 210" role="img" aria-labelledby="flow-t">
+            <title id="flow-t">One Redis connection per target, polled once per second. The sidekick holds five minutes of one-second samples and the newest 128 events; the browser reads snapshots and a stream. Nothing is written back to the node.</title>
+            <rect class="flow__box" x="1" y="46" width="158" height="106"/>
+            <text class="flow__title" x="18" y="74">EMB NODE</text>
+            <text x="18" y="98">127.0.0.1:6379</text>
+            <text x="18" y="122">RESP</text>
+
+            <rect class="flow__box" x="301" y="46" width="158" height="106"/>
+            <text class="flow__title" x="318" y="74">SIDEKICK</text>
+            <text x="318" y="98">:8080</text>
+            <text x="318" y="122">5 min ring</text>
+            <text x="318" y="138">128 events</text>
+
+            <rect class="flow__box" x="601" y="46" width="158" height="106"/>
+            <text class="flow__title" x="618" y="74">BROWSER</text>
+            <text x="618" y="98">charts</text>
+            <text x="618" y="122">no commands</text>
+
+            <line class="flow__signal" x1="159" y1="99" x2="290" y2="99"/>
+            <polygon class="flow__signal-fill" points="290,99 280,94 280,104"/>
+            <text x="230" y="34" text-anchor="middle">1 poll / second</text>
+
+            <line class="flow__ink" x1="459" y1="99" x2="590" y2="99"/>
+            <polygon class="flow__ink-fill" points="590,99 580,94 580,104"/>
+            <text x="530" y="78" text-anchor="middle">snapshot +</text>
+            <text x="530" y="92" text-anchor="middle">stream</text>
+
+            <line class="flow__dash" x1="301" y1="136" x2="170" y2="136"/>
+            <polygon class="flow__dash-fill" points="170,136 180,131 180,141"/>
+            <line class="flow__dash" x1="229" y1="129" x2="241" y2="143"/>
+            <line class="flow__dash" x1="229" y1="143" x2="241" y2="129"/>
+            <text x="235" y="162" text-anchor="middle">no writes</text>
+          </svg>
+        </div>
+        <figcaption class="pfig__cap">The sidekick holds the ring; the browser reads from it and never talks to the node.</figcaption>
+      </figure>
+    </div></div>
+  </section>
+
+  <section class="block block--paper sec" aria-labelledby="read-the-screen-h">
+    <div class="shell block__inner"><div class="block__body">
+      <h2 class="sec__h" id="read-the-screen-h">READ THE SCREEN</h2>
+
+      <p class="block__deck">Two captures from live instances: the node view under load, then the fleet view with two targets.</p>
+
+      <div class="pfigs pfigs--stack">
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">the current second</h3>
+          </div>
+          <a class="pfig__zoom" href="../assets/img/sidekick-head.png" aria-label="Open the full-size node capture">
+            <img class="pfig__c pfig__c--smooth" src="../assets/img/sidekick-head.png" width="823" height="560" alt="The sidekick node view under load: 4,476 requests per second, 13,428 tokens per second, 0 errors, 40 requests in flight, and a five-minute request sparkline for node 127.0.0.1:16379" decoding="async" loading="lazy">
+          </a>
+          <figcaption class="pfig__cap">Node totals for the selected window, with the last five minutes as a sparkline. A gap is a sample the sidekick did not receive. Captured 2026-12-02 from a local build. The live dashboard carries memory, CPU, connections and uptime below this band; all come from <span class="t-cmd">INFO</span> and <span class="t-cmd">EMB.STATS</span>.</figcaption>
+        </figure>
+      </div>
+
+      <h3 class="pfigs__head">If you run a fleet</h3>
+      <p class="block__deck">With more than one target the page opens on the fleet overview. Run <span class="t-cmd">emb-sidekick -nodes …</span> against your own nodes; the sandbox is a single node.</p>
+
+      <div class="pfigs pfigs--stack">
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">the fleet, right now</h3>
+          </div>
+          <a class="pfig__zoom" href="../assets/img/sidekick-fleet.png" aria-label="Open the full-size fleet capture">
+            <img class="pfig__c pfig__c--smooth" src="../assets/img/sidekick-fleet.png" width="1440" height="496" alt="The sidekick fleet overview during a two-node run: 4,596 requests per second, 13,788 tokens per second and p95 27 ms across two discovered nodes, with the fleet health line and a five-minute sparkline" decoding="async" loading="lazy">
+          </a>
+          <figcaption class="pfig__cap">Totals across every discovered node, the fleet's health, and its last five minutes. Captured 2026-12-02 from two local nodes. The same request, token and tail-latency history the node view draws is aggregated here over the fleet.</figcaption>
+        </figure>
+
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">the membership ledger</h3>
+          </div>
+          <div class="fleet-ledger">
+            <table>
+              <caption class="sr-only">Fleet membership during a two-node run</caption>
+              <thead>
+                <tr><th scope="col">node</th><th scope="col">state</th><th scope="col">requests</th><th scope="col">share</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>127.0.0.1:16379</td><td>connected</td><td>3,076 /s</td><td>67%</td></tr>
+                <tr><td>127.0.0.1:16380</td><td>connected</td><td>1,520 /s</td><td>33%</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <figcaption class="pfig__cap">The fleet view adds a row per discovered node: reachability, measured requests, and share of the fleet total. This run is two local nodes driven with <span class="t-cmd">redis-benchmark</span>. See the <a href="https://github.com/elcuervo/emb/blob/main/docs/operations.md#monitoring-emb-sidekick" rel="noopener">operations guide</a> for the flags.</figcaption>
+        </figure>
+      </div>
+    </div></div>
+  </section>
+
+  <section class="block block--paper sec" aria-labelledby="what-it-measures-h">
+    <div class="shell block__inner"><div class="block__body">
+      <h2 class="sec__h" id="what-it-measures-h">WHAT IT MEASURES</h2>
+
+      <p class="block__deck">Every number comes from the node's replies to <span class="t-cmd">EMB.MODELS</span>, <span class="t-cmd">EMB.INFO</span>, <span class="t-cmd">EMB.STATS</span> and <span class="t-cmd">MONITOR</span>.</p>
+
+      <dl class="metric-ledger">
+        <div><dt>rates</dt><dd>requests and tokens per second, with the last five minutes as a sparkline</dd></div>
+        <div><dt>errors</dt><dd>failed requests per second</dd></div>
+        <div><dt>in flight</dt><dd>requests the node has accepted and not finished</dd></div>
+        <div><dt>cache</dt><dd>hits, misses and evictions</dd></div>
+        <div><dt>sessions</dt><dd>model sessions busy against the number held</dd></div>
+        <div><dt>latency</dt><dd>p50, p95 and p99 per model, plus the sidekick's p95 over the newest 128 events</dd></div>
+        <div><dt>resources</dt><dd>memory, CPU, connections and uptime</dd></div>
+      </dl>
+
+      <p class="block__deck">A counter the node does not expose reads <span class="t-cmd">Unavailable</span>. The sidekick does not print zero for a measurement it lacks.</p>
+
+      <figure class="pfig pfig--wide timeline">
+        <p class="flow__hint" aria-hidden="true">swipe for the full window &#8594;</p>
+        <div class="flow__wrap" tabindex="0" aria-label="Latency window diagram, scrollable">
+          <svg class="timeline__svg" viewBox="0 0 760 210" role="img" aria-labelledby="timeline-t">
+            <title id="timeline-t">Two latency windows over five minutes: the node's p50, p95 and p99 cover its retained event window; the sidekick's p95 covers only the newest 128 events, so a short spike appears in one and not the other.</title>
+            <text x="50" y="24">NODE p50 / p95 / p99 · retained window</text>
+            <text x="720" y="24" text-anchor="end">SIDEKICK p95 · newest 128</text>
+
+            <rect class="timeline__band" x="600" y="34" width="120" height="126"/>
+            <line class="timeline__bracket" x1="600" y1="40" x2="720" y2="40"/>
+            <line class="timeline__bracket" x1="600" y1="34" x2="600" y2="46"/>
+            <line class="timeline__bracket" x1="720" y1="34" x2="720" y2="46"/>
+
+            <path class="timeline__area" d="M50,132 L120,128 L190,134 L260,130 L330,136 L400,128 L470,132 L540,126 L590,130 L620,126 L640,70 L660,120 L690,128 L720,126 L720,160 L50,160 Z"/>
+            <path class="timeline__line" d="M50,132 L120,128 L190,134 L260,130 L330,136 L400,128 L470,132 L540,126 L590,130 L620,126 L640,70 L660,120 L690,128 L720,126"/>
+            <circle class="timeline__point" cx="640" cy="70" r="4"/>
+
+            <line class="timeline__axis" x1="50" y1="160" x2="720" y2="160"/>
+            <text x="50" y="182" text-anchor="middle">-5m</text>
+            <text x="218" y="182" text-anchor="middle">-3m</text>
+            <text x="386" y="182" text-anchor="middle">-2m</text>
+            <text x="554" y="182" text-anchor="middle">-1m</text>
+            <text x="720" y="182" text-anchor="middle">now</text>
+          </svg>
+        </div>
+        <figcaption class="pfig__cap">The node's p50, p95 and p99 cover the events it retains, up to five minutes or 4096 per node. The sidekick computes its own p95 from the newest 128 events in the snapshot. A burst shorter than those 128 requests can sit in one window and not the other.</figcaption>
+      </figure>
+    </div></div>
+  </section>
+
+  <section class="block block--paper sec" aria-labelledby="limits-h">
+    <div class="shell block__inner"><div class="block__body">
+      <h2 class="sec__h" id="limits-h">LIMITS AND RUNNING IT</h2>
+
+      <ul class="limits">
+        <li><strong>Read-only.</strong> There is no browser command endpoint; selecting a node or model changes the view only.</li>
+        <li><strong>No texts.</strong> Request payloads are never displayed.</li>
+        <li><strong>Memory only.</strong> Five minutes of one-second samples; request events are capped at five minutes or 4096 per node, a snapshot carries the newest 128, and the table shows the newest eight.</li>
+        <li><strong>Own page.</strong> The sidekick sends <span class="t-cmd">X-Frame-Options: DENY</span>, so this site links to it instead of framing it.</li>
+      </ul>
+
+      <p class="warn" role="note"><strong>EXPOSED LISTENER</strong> The dashboard has no login. The node's password does not authenticate browser viewers, so bind to loopback or a private interface behind an ACL, VPN or authenticated proxy.</p>
+
+      <figure class="code">
+<pre class="code__body"><code># one node; open http://127.0.0.1:8080
+emb-sidekick -node 127.0.0.1:6379
+
+# a DNS-discovered fleet, re-resolved while watching
+emb-sidekick -nodes emb.internal:6379</code></pre>
+        <figcaption class="code__cap">The binary needs no ONNX Runtime and no Ruby. The full flag set, including <span class="t-cmd">-tls</span> and <span class="t-cmd">EMB_SIDEKICK_PASSWORD</span>, is in the <a href="https://github.com/elcuervo/emb/blob/main/docs/operations.md#monitoring-emb-sidekick" rel="noopener">operations guide</a>.</figcaption>
+      </figure>
+
+      <p class="plate-cta"><a class="btn btn--dark" href="https://cli.emb.is/sidekick/" rel="noopener">Open the live sidekick <span aria-hidden="true">&#8594;</span></a></p>
+    </div></div>
+  </section>
+
+  <div class="shell">
+    <nav class="plate-nav" aria-label="The gallery">
+      <a class="plate-nav__link" href="perception.html"><span class="plate-nav__k">Previous</span><span class="plate-nav__t">The perception</span></a>
+      <a class="plate-nav__link plate-nav__link--next" href="index.html"><span class="plate-nav__k">Next</span><span class="plate-nav__t">The demos gallery</span></a>
+    </nav>
+  </div>
+</main>
+
+<!-- ══════════════════════════════════════════════════════════════ FOOTER -->
+<footer class="footer">
+  <div class="shell footer__inner">
+    <p class="footer__copy mono">&#169; 2026 emb. made with ☠️ by <a href="https://github.com/elcuervo" rel="noopener">elcuervo</a></p>
+    <p class="footer__mark mono">BYTES IN. VECTORS OUT.&nbsp;&nbsp;/&nbsp;&nbsp;EMB</p>
+  </div>
+</footer>
+
+<script src="../assets/js/nav.js" defer></script>
+<script src="../assets/js/tldr.js" defer></script>
+</body>
+</html>

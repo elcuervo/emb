@@ -1029,6 +1029,7 @@ html.js .pipeline.is-live .sig-hole.is-hot{ translate: 0 -6px; }
   text-underline-offset: 3px;
 }
 .block--dark .block__deck a{ color: var(--accent); }
+.block--dark .pfig__t{ color: var(--accent); }
 
 /* the block's unit of argument: a hairline, a mono label, a short claim.
    Not a card -- the rule is the only container it ever gets. */
@@ -1283,6 +1284,12 @@ html.js .pipeline.is-live .sig-hole.is-hot{ translate: 0 -6px; }
   line-height: 1.6;
   color: var(--muted);
 }
+.code__cap a{
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.block--dark .code__cap a{ color: var(--accent); }
 /* Four token classes. Emphasis is weight and colour-role, never a second hue:
    the page has exactly one accent and this does not spend it twice.
    Paper: --fg 17.3:1, --accent-ink 4.66:1, --muted 4.82:1.
@@ -2898,6 +2905,12 @@ html.js.is-ready .hero__prose{
   margin-top: clamp(22px, 2.6vw, 34px);
 }
 .pfigs[hidden]{ display: none; }
+/* A stack of wide figures: each takes the reading measure rather than a
+   auto-fit column, so a raster of a dashboard is never squeezed into a third
+   of the page or upscaled past the measure it was drawn for. */
+.pfigs.pfigs--stack{ grid-template-columns: minmax(0, 96ch); }
+.pfigs--stack .pfig__cap{ max-width: 74ch; }
+.pfig--wide{ grid-column: 1 / -1; }
 .pfig{
   display: grid; gap: 10px; align-content: start; margin: 0;
   border-top: 1px solid var(--rule); padding-top: 12px;
@@ -2906,7 +2919,6 @@ html.js.is-ready .hero__prose{
    wide screen it takes the full row under the raster and the matrix. */
 @media (min-width: 1100px){
   .pfigs{ grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .pfig--wide{ grid-column: 1 / -1; }
 }
 .pfig__head{ display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .pfig__t{
@@ -2940,6 +2952,17 @@ html.js.is-ready .hero__prose{
   margin: 0; font-family: var(--mono); font-size: 12px; line-height: 1.5;
   letter-spacing: .02em; color: var(--muted);
 }
+.pfig__cap a{
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.block--dark .pfig__cap a{ color: var(--accent); }
+/* The committed mobile floor: figure labels and captions are technical text,
+   so a phone gets 14px rather than the desktop's 12. */
+@media (max-width: 1000px){
+  .pfig__t, .pfig__cap, .pfig__read{ font-size: 14px; }
+}
 .pfig__pick{
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
   font-family: var(--mono); font-size: 12px; letter-spacing: .02em; color: var(--muted);
@@ -2956,6 +2979,153 @@ html.js.is-ready .hero__prose{
 /* The tuning labels were written for the dark stage; inside the paper figures
    they take the paper's own caption colour, or they read as disabled. */
 .pfig__pick .perception__count{ color: var(--muted); }
+
+/* ── the sidekick demo ─────────────────────────────────────────────────
+   Page-scoped refinements only (`body.sidekick`). The demo pages share one
+   world; this page carries more prose than a plate, so its body copy takes a
+   larger mono step and its section heads get the rule that separates them. */
+.sidekick .block__deck{
+  max-width: 60ch;
+  font-size: clamp(15px, 1.15vw, 16px);
+  line-height: 1.6;
+}
+.sidekick .sec__h{
+  font-family: var(--display);
+  font-weight: 750;
+  font-size: clamp(18px, 1.8vw, 22px);
+  letter-spacing: .01em;
+  color: var(--fg);
+  border-top: 1.5px solid var(--fg);
+  padding-top: 10px;
+  margin-bottom: 12px;
+}
+.sidekick .block--dark .sec__h{ color: var(--rule); border-top-color: var(--rule); }
+.sidekick .pfig__t{ font-size: 14px; }
+.sidekick .pfig__cap{ font-size: 13px; line-height: 1.55; }
+
+/* the page map, under the plate */
+.plate-toc{
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0 clamp(16px, 2vw, 32px);
+  margin-top: clamp(18px, 2.2vw, 30px);
+  border-top: 1.5px solid var(--fg);
+}
+.plate-toc a{
+  display: flex; align-items: baseline; gap: 10px;
+  padding-block: 12px;
+  border-bottom: 1px solid var(--rule-soft);
+  font-family: var(--mono); font-size: 13px;
+}
+.plate-toc span{ color: var(--muted); font-size: 12px; letter-spacing: .06em; }
+.plate-toc a:hover{ color: var(--accent-ink); }
+
+/* the read path and the two latency windows: drawn in the plate vocabulary */
+.flow, .timeline{ margin: clamp(20px, 2.4vw, 32px) 0 0; }
+.flow__wrap{ overflow-x: auto; }
+.flow__hint{
+  display: none;
+  margin: 0 0 6px;
+  font-family: var(--mono); font-size: 12px; letter-spacing: .04em;
+  color: var(--muted);
+}
+.flow__svg, .timeline__svg{
+  display: block; width: 100%; min-width: 760px; max-width: 900px; height: auto;
+}
+.flow__svg text, .timeline__svg text{
+  font-family: var(--mono); font-size: 12px; fill: var(--fg);
+  letter-spacing: .02em;
+}
+.flow__title{ font-weight: 700; letter-spacing: .06em; }
+.flow__box{ fill: none; stroke: var(--fg); stroke-width: 1.5; }
+.flow__signal{ stroke: var(--accent); stroke-width: 2.5; }
+.flow__signal-fill{ fill: var(--accent); }
+.flow__ink{ stroke: var(--fg); stroke-width: 1.5; }
+.flow__ink-fill{ fill: var(--fg); }
+.flow__dash{ stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 4 4; }
+.flow__dash-fill{ fill: var(--muted); }
+.timeline__axis{ stroke: var(--fg); stroke-width: 1.5; }
+.timeline__band{ fill: var(--accent); opacity: .08; }
+.timeline__bracket{ stroke: var(--accent); stroke-width: 1.5; }
+.timeline__line{ fill: none; stroke: var(--fg); stroke-width: 2; }
+.timeline__area{ fill: var(--fg); opacity: .08; }
+.timeline__point{ fill: var(--accent); }
+.pfig__zoom{ display: block; }
+.pfig__zoom:focus-visible{ outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* the fleet subhead and its data view */
+.pfigs__head{
+  margin: clamp(28px, 3vw, 42px) 0 0;
+  padding-top: 12px;
+  border-top: 1.5px solid var(--fg);
+  font-family: var(--mono); font-size: 12px; letter-spacing: .14em;
+  text-transform: uppercase;
+}
+.fleet-ledger{ overflow-x: auto; }
+.fleet-ledger table{
+  width: 100%; min-width: 560px; border-collapse: collapse;
+  font-family: var(--mono); font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.fleet-ledger th, .fleet-ledger td{
+  padding: 10px 14px 10px 0; text-align: left;
+  border-bottom: 1px solid var(--rule-soft);
+}
+.fleet-ledger th{
+  font-size: 12px; font-weight: 500; letter-spacing: .08em;
+  text-transform: uppercase; color: var(--muted);
+  border-bottom: 1.5px solid var(--fg);
+}
+.fleet-ledger th:last-child, .fleet-ledger td:last-child{ text-align: right; padding-right: 0; }
+
+/* the metrics ledger and the limits list */
+.metric-ledger{ margin: clamp(18px, 2vw, 28px) 0 0; max-width: 72ch; }
+.metric-ledger div{
+  display: grid; grid-template-columns: 14ch minmax(0, 1fr);
+  gap: 16px; padding: 10px 0; border-top: 1px solid var(--rule-soft);
+}
+.metric-ledger dt{
+  font-family: var(--mono); font-size: 12px; letter-spacing: .06em;
+  text-transform: uppercase; color: var(--muted);
+}
+.metric-ledger dd{ margin: 0; font-family: var(--mono); font-size: 14px; line-height: 1.55; }
+.metric-ledger + .block__deck{ margin-top: 14px; }
+.limits{ list-style: none; margin: clamp(16px, 2vw, 24px) 0 0; padding: 0; max-width: 72ch; }
+.limits li{
+  border-top: 1px solid var(--rule-soft);
+  padding: 10px 0;
+  font-family: var(--mono); font-size: 13px; line-height: 1.6;
+}
+.limits strong{ color: var(--fg); letter-spacing: .04em; }
+.warn{
+  margin: clamp(20px, 2.4vw, 30px) 0 0;
+  padding: 12px 0;
+  border-top: 2px solid var(--accent);
+  border-bottom: 1px solid var(--rule);
+  max-width: 72ch;
+  font-family: var(--mono); font-size: 13px; line-height: 1.6;
+}
+.warn strong{
+  display: block; margin-bottom: 4px;
+  color: var(--accent-ink); font-size: 12px; letter-spacing: .08em;
+}
+.plate-cta{ margin: clamp(24px, 3vw, 38px) 0 0; }
+
+@media (max-width: 1000px){
+  .sidekick .pfig__cap{ font-size: 14px; }
+  .sidekick .sec__h{ font-size: 18px; }
+  .metric-ledger div{ grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .metric-ledger dt, .metric-ledger dd, .limits li, .warn, .fleet-ledger table, .fleet-ledger th{ font-size: 14px; }
+  .warn strong{ font-size: 14px; }
+  .plate-toc a, .plate-toc span{ font-size: 14px; }
+  .flow__svg text, .timeline__svg text{ font-size: 14px; }
+}
+@media (max-width: 760px){
+  .flow__hint{ display: block; font-size: 14px; }
+}
+@media (max-width: 700px){
+  .plate-toc{ grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 
 /* The photograph picker keeps each sample's own shape: the frame is letterboxed
    on the dark ground instead of cropped, so a portrait stays a portrait. */
