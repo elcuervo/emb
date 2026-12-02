@@ -294,11 +294,6 @@ maintained reference: it reads its logits tensor in packed form and decodes with
 [`examples/scripts/README.md`](../examples/scripts/README.md) for the full
 table.
 
-For the whole loop rather than one construct, see
-[`examples/kitchensink/`](../examples/kitchensink/): a runnable application that
-embeds a corpus with an `emb` instance, stores the vectors in a Redis vector
-set, and answers ranked queries — `emb` computing, Redis storing and searching,
-two servers and one protocol between them.
 
 ## Writing your own script
 

@@ -12,16 +12,17 @@ proof it offers — including the live console it drives from the sandbox.
 ### Requirement: README is the source of truth for every claim
 
 Every capability, command, reply shape, number, or output rendered on the site
-MUST be traceable to `README.md`, `BENCHMARK.md`, `examples/scripts/`, or the
-shipped code. The site MUST NOT introduce a claim the repository does not
-support. A claim about an input path, model branch, or distribution channel MUST
-be implemented by the shipped scripts or the server; a claim that a shipped
-script explicitly documents as unavailable MUST NOT appear.
+MUST be traceable to the repository's Markdown reference — `README.md` and
+`docs/*.md` — or to `BENCHMARK.md`, `examples/scripts/`, or the shipped code.
+The site MUST NOT introduce a claim the repository does not support. A claim
+about an input path, model branch, or distribution channel MUST be implemented
+by the shipped scripts or the server; a claim that a shipped script explicitly
+documents as unavailable MUST NOT appear.
 
 #### Scenario: A rendered command exists in the reference
 
 - **WHEN** the site displays a Redis command and its reply
-- **THEN** that command and that reply shape appear in `README.md`
+- **THEN** that command and that reply shape appear in `docs/commands.md`, which `README.md` links
 
 #### Scenario: A number carries its provenance
 

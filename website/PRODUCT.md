@@ -9,7 +9,7 @@ web
 ## Users
 
 Backend, platform, and application engineers who **already operate Redis** and
-need to turn text (and, via scripts, images) into vectors.
+need to turn text and images into vectors, and typed decisions through scripts.
 
 The situation: their client, tooling, connection pools, auth, and monitoring are
 already Redis-shaped. They need embeddings without adding a second service, a
@@ -58,16 +58,17 @@ embedded:
 - Distribution: `install.sh` (curl-to-`/usr/local/bin`), Docker Hub
   (`elcuervo/emb`), RubyGems (`emb` client, `emb-server` precompiled binary).
 - Operations through Redis-shaped commands: `INFO`, `CONFIG GET`/`SET`,
-  `EMB.READY` health checks, `EMB.STATS`, `MONITOR`, and the `emb-top` TUI.
+  `EMB.READY` health checks, `EMB.STATS`, `MONITOR`, the `emb-top` TUI, the
+  `emb-sidekick` web monitor, and `emb-stress` for fleet load.
 - Evaluation through `BENCHMARK.md` (measured, reproducible `redis-benchmark`
   runs) and the Lua examples in `examples/scripts/`.
 
 ## Capabilities and Constraints
 
-Confirmed surfaces: `EMB`, `EMB.MULTI`, `EMB.MODELS`, `EMB.INFO`, `EMB.STATS`,
-`MONITOR`, `EMB.READY`, `EMB.EVAL`, `EMB.EVSHA`, `EMB.SCRIPT *`,
-`EMB.CACHE.FLUSH`, `EMB.SAVE`, `EMB.HELP`, `INFO`, `CONFIG GET`/`SET`, `AUTH`,
-`HELLO`, `PING`.
+Confirmed surfaces: `EMB`, `EMB.MULTI`, `EMB.IMG`, `EMB.IMGMULTI`,
+`EMB.MODELS`, `EMB.INFO`, `EMB.STATS`, `MONITOR`, `EMB.READY`, `EMB.EVAL`,
+`EMB.EVSHA`, `EMB.SCRIPT *`, `EMB.CACHE.FLUSH`, `EMB.SAVE`, `EMB.HELP`, `INFO`,
+`CONFIG GET`/`SET`, `SHUTDOWN`, `AUTH`, `CLIENT SETINFO`, `HELLO`, `PING`.
 
 Constraints and facts future work must preserve:
 
@@ -117,9 +118,9 @@ Real, usable in future work:
 - `examples/scripts/reference/` — the maintained GLiNER2 extractor; `examples/scripts/snippets/` — illustrative `siglip2.lua`, `sst2.lua`, `qa.lua`, `rerank.lua`, `image_zeroshot.lua`.
 - `gems/emb` — Ruby client with unit/integration specs; `gems/emb-server` —
   precompiled server distribution.
-- `cmd/` — server, `emb-top` dashboard, and the performance verification tool.
+- `cmd/` — server, `emb-top` dashboard, `emb-stress` load driver, `emb-sidekick` web monitor, `emb-dns`, and the performance verification tool.
 - `.github/workflows/ci.yml` and `release.yml` — build, test, and release paths.
-- `README.md` — the full command, configuration, and operations reference.
+- `README.md` and `docs/` — product overview and the command, configuration, image, scripting, operations, and Laya reference.
 
 Absences that must **not** be fabricated: customers, logo walls, testimonials,
 case studies, press mentions, funding, adoption metrics, pricing, service-level

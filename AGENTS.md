@@ -4,7 +4,7 @@ Guidance for coding agents working in this repository.
 
 ## What this is
 
-`emb` — a Redis-protocol text-embeddings server in Go (ONNX Runtime via CGo; RESP2 by default with opt-in RESP3 via `HELLO 3`, and `BLOB|VALUES` reply formats on `EMB`/`EMB.MULTI`), with Ruby client gems (`gems/emb`, `gems/emb-server`). Models: `internal/{onnx,pipeline,registry,server,config,tokenizer,hfhub}`, entrypoint `cmd/emb`, binary `bin/emb`, version in `VERSION`. OpenSpec change proposals live in `openspec/changes/` (see `.pi/skills/` for the workflow).
+`emb` — a Redis-protocol text-embeddings server in Go (ONNX Runtime via CGo; RESP2 by default with opt-in RESP3 via `HELLO 3`, and `BLOB|VALUES` reply formats on `EMB`/`EMB.MULTI`), with Ruby client gems (`gems/emb`, `gems/emb-server`). Models: `internal/{onnx,pipeline,registry,server,config,tokenizer,hfhub}`, entrypoint `cmd/emb`, binary `bin/emb`, version in `VERSION`. OpenSpec change proposals live in `openspec/changes/` (see `.agents/skills/` for the workflow).
 
 ## The single most important thing: run everything inside `nix develop`
 
@@ -121,7 +121,7 @@ wall-clock assertions there.
 ## Working with OpenSpec changes
 
 - Active changes: `openspec list`; per-change status/artifacts: `openspec status --change <name> --json`; validate: `openspec validate <name>`.
-- Skills in `.pi/skills/`: `openspec-propose` (create changes), `openspec-apply-change` (implement tasks, mark `- [ ]` → `- [x]` in `tasks.md`), `openspec-archive-change` (sync delta specs → `openspec/specs/`, move to `openspec/changes/archive/`), `openspec-explore`, `openspec-sync-specs`.
+- Skills in `.agents/skills/`: `openspec-propose` (create changes), `openspec-apply-change` (implement tasks, mark `- [ ]` → `- [x]` in `tasks.md`), `openspec-archive-change` (sync delta specs → `openspec/specs/`, move to `openspec/changes/archive/`), `openspec-explore`, `openspec-sync-specs`.
 - Implemented-but-uncommitted work is the norm mid-change; commit as a bundle with the change's artifacts.
 
 ## Quick reference

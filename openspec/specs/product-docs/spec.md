@@ -12,18 +12,19 @@ site, and a reader who is still deciding is not asked to read a manual.
 ### Requirement: The docs surface is the hosted form of the reference
 
 The site SHALL carry a documentation surface at `website/docs/index.html`.
-`README.md` remains the source of truth; the docs surface MUST NOT introduce a
-capability, command, reply shape, configuration key, or number the repository
-does not support, and it MUST NOT contradict `README.md`, `BENCHMARK.md`,
-`examples/scripts/`, or the shipped code. The reference it carries SHALL name the
-same fields and the same scope the shipped `docs/commands.md` and
-`docs/operations.md` name for each command and counter, so a surface entry cannot
-describe an older wire shape than the version the surface stamps.
+The repository's Markdown reference — `README.md` and `docs/*.md` — remains the
+source of truth; the docs surface MUST NOT introduce a capability, command,
+reply shape, configuration key, or number the repository does not support, and
+it MUST NOT contradict that reference, `BENCHMARK.md`, `examples/scripts/`, or
+the shipped code. The reference it carries SHALL name the same fields and the
+same scope the shipped `docs/commands.md` and `docs/operations.md` name for each
+command and counter, so a surface entry cannot describe an older wire shape than
+the version the surface stamps.
 
 #### Scenario: A documented command exists in the reference
 
 - **WHEN** the docs surface presents a Redis command, its arity, or its reply shape
-- **THEN** that command, arity, and reply shape appear in `README.md`
+- **THEN** that command, arity, and reply shape appear in `docs/commands.md`, and `README.md` links that reference
 
 #### Scenario: A documented number carries provenance
 
@@ -55,8 +56,8 @@ describe an older wire shape than the version the surface stamps.
 The docs surface SHALL present its sections in this order: **Install → first
 vector**, **Commands**, **Replies and protocol**, **Configuration**, **Lua API**,
 **Operations**, **Benchmarks**, **Clients and framework integration**, **Status
-and version**. Each section MUST be reachable by an in-page anchor so the landing
-page can link to the section it means.
+and version**, **Laya decision models**. Each section MUST be reachable by an
+in-page anchor so the landing page can link to the section it means.
 
 #### Scenario: A reader gets a vector without leaving the page
 
@@ -218,7 +219,7 @@ Example scripts SHALL be classified as **reference** (maintained, exercised by C
 
 ### Requirement: The docs document the Laya decision-model integration
 
-The docs surface SHALL document the Laya decision-model path: mounting an export bundle as a scripted model, preloading the `laya.lua` preset, and the `EMB.EVSHA` wire contract — state as `KEYS` text (Python-style serialization for structured states), questions as a JSON object whose criteria label order is significant, the optional config envelope (`max_len`, `head_max_len`, `min_seq`, `min_markers`, `temperature`, `temperature_by_options`), the question schema (`choice`/`score`/`noul`), and the calibration clamps (temperatures outside [0.5, 5.0] clamp; non-numeric values answer with 1.0). It SHALL state the parity basis (the vendored corpus pins the preset byte-for-byte) and SHALL note that the website sandbox serves a miniature stand-in whose numbers are not judgments.
+The docs surface SHALL document the Laya decision-model path: mounting an export bundle as a scripted model, preloading the `laya.lua` preset, and the `EMB.EVSHA` wire contract — state as `KEYS` text (Python-style serialization for structured states), questions as a JSON object whose criteria label order is significant, the optional config envelope (`max_len`, `head_max_len`, `min_seq`, `min_markers`, `temperature`, `temperature_by_options`), the question schema (`choice`/`score`/`noul`), and the calibration clamps (temperatures outside [0.5, 5.0] clamp; non-numeric values answer with 1.0). It SHALL state the parity basis (the vendored corpus pins the preset's answers within 1.5e-4 and its token counts exactly) and SHALL note that the website sandbox serves a miniature stand-in whose numbers are not judgments.
 
 #### Scenario: A reader can reproduce the command
 
@@ -383,7 +384,7 @@ section SHALL be introduced.
 
 ### Requirement: Documentation matches the implemented surface
 
-The reference documentation SHALL list every configuration key the parser accepts in its reference table, and SHALL NOT document a key the parser rejects. A docs check SHALL verify both directions by reading the reference table.
+The reference documentation SHALL list every configuration key the parser accepts in its reference table, and SHALL NOT document a key the parser rejects. A docs check SHALL verify both directions by reading the reference table. A command-surface check SHALL verify that every command in the server's declaration appears on `website/docs/index.html`, that the hosted surface names no command the declaration does not carry, that each declared keyword appears in that command's hosted entry, and that every accepted top-level configuration key is named on the hosted surface. `README.md` SHALL link the reference that carries the command inventory rather than restate it, and the check SHALL fail when that link is absent. Both checks SHALL run in the repository's ordinary test target, so a pull request fails before publication.
 
 #### Scenario: Undocumented key
 
@@ -399,6 +400,31 @@ The reference documentation SHALL list every configuration key the parser accept
 #### Scenario: Documented key the parser rejects
 
 - **WHEN** the reference table documents a key the parser does not accept
+- **THEN** the docs check SHALL fail naming the key
+
+#### Scenario: A declared command reaches the hosted surface
+
+- **WHEN** the server declares a command and the hosted surface omits it
+- **THEN** the command-surface check SHALL fail naming the command
+
+#### Scenario: The README points at the inventory
+
+- **WHEN** `README.md` is reviewed for its command coverage
+- **THEN** it links the reference that carries the inventory, and the check SHALL fail when the link is absent
+
+#### Scenario: A removed command leaves the surface
+
+- **WHEN** the hosted surface names a command the declaration no longer carries
+- **THEN** the command-surface check SHALL fail naming the stale entry
+
+#### Scenario: A keyword reaches its entry
+
+- **WHEN** a command declares `BLOB`, `VALUES`, or `OUTPUTS`
+- **THEN** that command's hosted entry SHALL name the declared keywords, and the check SHALL fail when one is absent
+
+#### Scenario: An accepted key reaches the hosted surface
+
+- **WHEN** the configuration parser accepts a top-level key and the hosted surface never names it
 - **THEN** the docs check SHALL fail naming the key
 
 #### Scenario: Unimplemented capability claim
