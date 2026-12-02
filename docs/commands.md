@@ -120,7 +120,7 @@ configured`.
 
 `EMB.MULTI` embeds texts against different models in a single round trip and
 answers with MGET-style partial failures: each reply is the vector for its
-model, and a failed pair yields an error in its slot without failing the rest.
+model, and a failed pair yields null in its slot without failing the rest.
 
 ```
 redis-cli EMB.MULTI minilm "hello" siglip2 "a photo of a cat"
