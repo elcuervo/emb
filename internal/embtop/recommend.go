@@ -254,7 +254,7 @@ func RecommendFleet(nodes []FleetNodeRecInput) FleetRecommendation {
 	if first == "" {
 		first = slowPeerNode(nodes)
 	}
-	headroom, uniform, headroomKnown := fleetCPUHeadroom(nodes)
+	headroom, uniform, headroomKnown := FleetCPUHeadroom(nodes)
 
 	// A node's own repair outranks capacity: entries the cache dropped, a
 	// layout that serializes or a model whose runs hold the tail are all
@@ -388,10 +388,10 @@ func slowPeerNode(nodes []FleetNodeRecInput) string {
 	return best
 }
 
-// fleetCPUHeadroom is the fleet's remaining CPU budget across the nodes that
+// FleetCPUHeadroom is the fleet's remaining CPU budget across the nodes that
 // report a plan, as a percentage, plus whether every one of those nodes is
 // nearly out. known is false when no node reports a plan.
-func fleetCPUHeadroom(nodes []FleetNodeRecInput) (pct float64, uniform, known bool) {
+func FleetCPUHeadroom(nodes []FleetNodeRecInput) (pct float64, uniform, known bool) {
 	var budget, active int64
 	uniform = true
 	for _, n := range nodes {

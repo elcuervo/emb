@@ -41,6 +41,13 @@
     return value >= 1000 ? measure(value / 1000, 'ms') : measure(value, 'µs');
   }
   function memory(value) { return measure(value, 'MB'); }
+  function bytes(value) {
+    if (!valid(value)) return 'Unavailable';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let size = Math.max(0, value), unit = 0;
+    while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit += 1; }
+    return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: size < 10 ? 1 : 0 }).format(size)} ${units[unit]}`;
+  }
   function percent(value) { return measure(valid(value) ? value * 100 : null, '%'); }
   function percentage(value) { return measure(value, '%'); }
   function stamp(value) {
@@ -298,15 +305,19 @@
   }
   function tailSection(node, recent) {
     const rolling = eventP95(recent);
-    const tail = section('Tail latency', 'Server percentiles and recent events');
-    tail.append(element('p', 'note', 'p50, p95 and p99 come from the node. The event figure is computed from measured request events.'));
+    const diagnostics = node.diagnostics || {};
+    const tail = section('Tail latency', 'Server percentiles, cache share and recent events');
+    tail.append(element('p', 'note', 'p50, p95 and p99 come from the node. The event figure is computed from measured request events. Executed percentiles cover requests that actually ran.'));
     const grid = element('div', 'stat-grid');
     append(grid,
       stat('p50 latency', latency(node.p50_us), 'Server percentile'),
       stat('p95 latency', latency(node.p95_us), 'Server percentile'),
       stat('p99 latency', latency(node.p99_us), 'Server percentile'),
       stat('p95 of recent events', rolling.count >= 10 ? latency(rolling.value) : 'Unavailable',
-        rolling.count >= 10 ? `p95 of the last ${number(rolling.count)} measured requests in ${windowMinutes} min` : `${number(rolling.count)} measured requests in ${windowMinutes} min; 10 needed`));
+        rolling.count >= 10 ? `p95 of the last ${number(rolling.count)} measured requests in ${windowMinutes} min` : `${number(rolling.count)} measured requests in ${windowMinutes} min; 10 needed`),
+      stat('Cached share', valid(diagnostics.cached_pct) ? percentage(diagnostics.cached_pct) : 'Unavailable', 'Of attributed requests in window'),
+      stat('Executed p50 / p95 / p99', `${latency(diagnostics.uncached_p50_us)} / ${latency(diagnostics.uncached_p95_us)} / ${latency(diagnostics.uncached_p99_us)}`, 'Requests that ran, not cache-served'),
+      stat('Executed requests', number(diagnostics.uncached_n), 'Attributed requests that actually ran'));
     tail.append(grid);
     return tail;
   }
@@ -342,6 +353,113 @@
     rows.forEach(row => pressure.append(row));
     return pressure;
   }
+  function diagnosticsSection(node) {
+    const diagnostics = node.diagnostics || {};
+    const gate = [];
+    if (typeof diagnostics.cpu_budget_enabled === 'boolean') gate.push(['CPU budget', diagnostics.cpu_budget_enabled ? 'Enabled' : 'Disabled']);
+    if (valid(diagnostics.cpu_admission_waiters)) gate.push(['Admission waiters', number(diagnostics.cpu_admission_waiters)]);
+    if (valid(diagnostics.cpu_admission_timeouts)) gate.push(['Admission timeouts', number(diagnostics.cpu_admission_timeouts)]);
+    if (valid(diagnostics.cpu_admission_wait_us)) gate.push(['Cumulative admission wait', latency(diagnostics.cpu_admission_wait_us)]);
+    if (valid(diagnostics.cpu_peak_tokens)) gate.push(['Peak CPU tokens', number(diagnostics.cpu_peak_tokens)]);
+    if (valid(diagnostics.cpu_allowance)) {
+      const source = diagnostics.cpu_allowance_src ? ` · ${diagnostics.cpu_allowance_src}` : '';
+      gate.push(['CPU allowance', `${number(diagnostics.cpu_allowance)} cores${source}`]);
+    }
+    const host = [];
+    if (valid(diagnostics.cpu_throttled_periods) && diagnostics.cpu_throttled_periods > 0) {
+      const periods = valid(diagnostics.cpu_throttle_periods) ? ` / ${number(diagnostics.cpu_throttle_periods)}` : '';
+      host.push(['Throttled periods', `${number(diagnostics.cpu_throttled_periods)}${periods}`]);
+    }
+    if (valid(diagnostics.cpu_throttle_us) && diagnostics.cpu_throttle_us > 0) host.push(['Throttled time', latency(diagnostics.cpu_throttle_us)]);
+    if (valid(diagnostics.cpu_steal_us) && diagnostics.cpu_steal_us > 0) host.push(['Stolen time', latency(diagnostics.cpu_steal_us)]);
+    if (!gate.length && !host.length) return null;
+    const block = element('div', 'detail-block');
+    block.append(element('h2', '', 'CPU gate and host'));
+    if (gate.length) block.append(facts(gate));
+    if (host.length) {
+      if (gate.length) block.append(element('h3', '', 'Host pressure'));
+      block.append(facts(host));
+    }
+    return block;
+  }
+  function historyHas(history, key) {
+    return (Array.isArray(history) ? history : []).some(point => valid(point?.[key]));
+  }
+  function fleetCapacity(fleet, nodes) {
+    const headroom = fleet.headroom || {};
+    const saturation = fleet.saturation || {};
+    const skew = fleet.skew || {};
+    const bindings = Array.isArray(fleet.bindings) ? fleet.bindings.filter(binding => binding && binding.resource) : [];
+    const first = fleet.first_node || null;
+    const headRows = [];
+    if (valid(headroom.pct)) headRows.push(['Fleet headroom', percentage(headroom.pct)]);
+    if (valid(headroom.min_pct)) headRows.push(['Minimum node', `${percentage(headroom.min_pct)}${headroom.min_node ? ` · ${headroom.min_node}` : ''}`]);
+    if (headroom.uniform_low === true) headRows.push(['Uniform low', 'Every reporting node is below the small-headroom threshold']);
+    if (valid(headroom.nodes_reporting)) headRows.push(['Reporting nodes', number(headroom.nodes_reporting)]);
+    const satRows = [];
+    if (valid(saturation.admission_waiters)) satRows.push(['Admission waiters', number(saturation.admission_waiters)]);
+    if (valid(saturation.admission_timeouts)) satRows.push(['Admission timeouts', number(saturation.admission_timeouts)]);
+    if (valid(saturation.sessions_busy) && valid(saturation.sessions_total)) satRows.push(['Sessions busy / total', `${number(saturation.sessions_busy)} / ${number(saturation.sessions_total)}`]);
+    else if (valid(saturation.sessions_total)) satRows.push(['Sessions total', number(saturation.sessions_total)]);
+    if (valid(saturation.nodes_reporting)) satRows.push(['Reporting nodes', number(saturation.nodes_reporting)]);
+    const skewRows = [];
+    if (valid(skew.ratio)) skewRows.push(['Imbalance ratio', `${number(skew.ratio)}× peers`]);
+    if (valid(skew.max_share)) skewRows.push(['Largest share', percent(skew.max_share)]);
+    if (skew.busiest) skewRows.push(['Busiest node', skew.busiest]);
+    if (typeof skew.settled === 'boolean') skewRows.push(['Window', skew.settled ? 'Settled' : 'Collecting samples']);
+    const bindingRows = bindings.map(binding => {
+      const names = Array.isArray(binding.nodes) && binding.nodes.length ? ` · ${binding.nodes.join(', ')}` : '';
+      return [binding.resource, `${number(binding.count)} ${binding.count === 1 ? 'node' : 'nodes'}${names}`];
+    });
+    const hasSkew = fleet.skew && skewRows.length > 0;
+    if (!headRows.length && !satRows.length && !hasSkew && !bindingRows.length && !first) return null;
+    const capacity = section('Fleet capacity', 'CPU-budget headroom, saturation, skew and bindings');
+    const grid = element('div', 'detail-grid');
+    if (headRows.length) {
+      const block = element('div', 'detail-block');
+      block.append(element('h2', '', 'CPU-budget headroom'));
+      block.append(element('p', 'note', 'Headroom in CPU admission tokens, not guaranteed throughput reserve.'));
+      if (valid(headroom.pct)) block.append(meterRow('CPU-budget headroom', percentage(headroom.pct), headroom.pct / 100, pressureTone(1 - headroom.pct / 100)));
+      block.append(facts(headRows));
+      grid.append(block);
+    }
+    if (satRows.length) {
+      const block = element('div', 'detail-block');
+      append(block, element('h2', '', 'Saturation'), facts(satRows));
+      grid.append(block);
+    }
+    if (hasSkew) {
+      const block = element('div', 'detail-block');
+      block.append(element('h2', '', 'Load skew'));
+      block.append(element('p', 'note', 'Request-share skew; heterogeneous nodes can correctly differ by share.'));
+      block.append(facts(skewRows));
+      grid.append(block);
+    }
+    if (bindingRows.length || first) {
+      const block = element('div', 'detail-block');
+      block.append(element('h2', '', 'Bindings and first node'));
+      if (bindingRows.length) block.append(facts(bindingRows));
+      if (first) {
+        const name = first.name || first.id || 'First node';
+        const target = nodes.find(node => node.id === first.id);
+        const item = element(target ? 'button' : 'div', 'first-node');
+        if (target) {
+          item.type = 'button';
+          item.dataset.focusKey = `node-${first.id}`;
+          item.setAttribute('aria-label', `Open ${name}, the first node to inspect.`);
+        }
+        const detail = [first.action, first.phase, valid(first.share) ? `${percent(first.share)} of tail` : null].filter(Boolean).join(' · ');
+        append(item, element('span', 'row-name', name), element('span', 'row-sub', detail || 'Inspect first'));
+        if (target) {
+          item.addEventListener('click', () => { userNavigated = true; view = 'node'; nodeID = first.id; modelName = null; render(true); });
+        }
+        block.append(item);
+      }
+      grid.append(block);
+    }
+    capacity.append(grid);
+    return capacity;
+  }
   function fleetView(fleet, nodes) {
     const content = document.createDocumentFragment();
     content.append(hero([
@@ -351,40 +469,73 @@
       metric('Nodes', number(fleet.discovered), 'Discovered members')
     ], fleet.history));
     content.append(titleBand('Fleet overview', 'Every discovered node. Select a row to inspect its measured history.', fleet.health, fleet.reason || snapshot.error, [
-      ['Membership', `${number(fleet.discovered)} discovered · ${number(fleet.active)} active · ${number(fleet.idle)} idle`],
+      ['Membership', `${number(fleet.discovered)} discovered · ${number(fleet.active_nodes)} active · ${number(fleet.idle)} idle`],
       ['Orphaned', number(fleet.orphaned)],
       ['Snapshot', `${stamp(snapshot.at)} local`]
     ]));
+    const capacity = element('div', 'metric-line');
+    append(capacity,
+      metric('Error rate', rate(fleet.err_rate, 'err'), 'Fleet failures'),
+      metric('Active requests', number(fleet.active), 'In flight now'),
+      metric('Connections', number(fleet.conns), 'Open client connections'),
+      metric('Unreachable / stale', valid(fleet.unreachable) && valid(fleet.stale) ? `${number(fleet.unreachable)} / ${number(fleet.stale)}` : 'Unavailable', 'Lost capacity'));
+    content.append(capacity);
+    if (fleet.advice) content.append(advice(fleet.advice));
+    const capacitySection = fleetCapacity(fleet, nodes);
+    if (capacitySection) content.append(capacitySection);
     const trends = section('Fleet history', `${windowMinutes} min window · measured points only`);
     const graph = element('div', 'chart-grid');
     append(graph,
       chart('Request throughput', fleet.history, [{ key: 'req_rate', label: 'Requests/s' }], 'req/s', value => rate(value, 'req')),
       chart('Token throughput', fleet.history, [{ key: 'tok_rate', label: 'Tokens/s' }], 'tok/s', value => rate(value, 'tok')),
       chart('Tail latency', fleet.history, [{ key: 'p95_us', label: 'Fleet p95' }], 'µs', latency));
+    if (historyHas(fleet.history, 'headroom_pct')) {
+      graph.append(chart('CPU-budget headroom', fleet.history, [{ key: 'headroom_pct', label: 'Headroom' }], '%', percentage));
+    }
+    if (historyHas(fleet.history, 'imbalance_ratio')) {
+      graph.append(chart('Request-share skew', fleet.history, [{ key: 'imbalance_ratio', label: 'Imbalance ratio' }], '×', value => `${number(value)}×`));
+    }
     trends.append(graph);
     content.append(trends);
     const membership = section('Fleet membership', `${nodes.length} ${nodes.length === 1 ? 'node' : 'nodes'} · discovery order`);
     if (!nodes.length) membership.append(warning('No nodes discovered yet. Check configured targets and DNS; discovery continues automatically.'));
     else {
-      const table = element('div', 'table');
+      const table = element('div', 'table fleet-table');
       const header = element('div', 'table-head');
-      ['NODE / ADDRESS', 'REACHABILITY', 'REQUESTS', 'SHARE', 'LAST SAMPLE'].forEach(text => header.append(element('span', '', text)));
+      ['NODE / ADDRESS', 'REACHABILITY', 'REQUESTS', 'SHARE', 'P95', 'CPU', 'CACHE HIT', 'ERRORS', 'LAST SAMPLE'].forEach(text => header.append(element('span', '', text)));
       table.append(header);
       const total = fleet.req_rate;
       nodes.forEach(node => {
         const state = node.state || 'starting';
         const name = node.name || node.address || 'Unnamed node';
+        const signals = Array.isArray(node.signals) ? node.signals.filter(Boolean) : [];
         const row = element('button', 'node-row');
         row.type = 'button';
         row.dataset.focusKey = `node-${node.id}`;
-        row.setAttribute('aria-label', `Open ${name}. State ${state.replaceAll('_', ' ')}. Requests ${rate(node.point?.req_rate, 'req')}.`);
+        row.setAttribute('aria-label', [
+          `Open ${name}.`,
+          `State ${state.replaceAll('_', ' ')}.`,
+          `Requests ${rate(node.point?.req_rate, 'req')}.`,
+          `p95 ${latency(node.p95_us)}.`,
+          node.reason && node.reason !== 'Connected' ? `Reason ${node.reason}.` : null,
+          signals.length ? `Signals ${signals.join(', ')}.` : null
+        ].filter(Boolean).join(' '));
         const identity = element('span');
         append(identity, element('span', 'row-name', name), element('span', 'row-sub', `${node.address || 'Address unavailable'}${node.orphaned ? ' · orphaned' : ''}`));
+        if (node.reason && node.reason !== 'Connected') identity.append(element('span', 'row-sub', `Reason: ${node.reason}`));
+        if (signals.length) identity.append(element('span', 'row-sub', `Signals: ${signals.join(' · ')}`));
         const reach = element('span', 'row-value');
         const pill = element('span', 'pill', state.replaceAll('_', ' '));
         pill.dataset.tone = stateTone(state);
         append(reach, element('span', 'cell-label', 'Reachability'), badge(node.health), pill);
-        append(row, identity, reach, rowCell('Requests', rate(node.point?.req_rate, 'req'), 'row-value'), rowCell('Share of measured requests', valid(total) && total > 0 && ['connected', 'idle'].includes(node.state) && valid(node.point?.req_rate) ? percent(node.point.req_rate / total) : 'Unavailable', 'row-value'), rowCell('Last sample', node.last_ok ? `${stamp(node.last_ok)} · ${timeAgo(node.last_ok)}` : 'No successful sample', 'row-value'));
+        append(row, identity, reach,
+          rowCell('Requests', rate(node.point?.req_rate, 'req'), 'row-value'),
+          rowCell('Share of measured requests', valid(total) && total > 0 && ['connected', 'idle'].includes(node.state) && valid(node.point?.req_rate) ? percent(node.point.req_rate / total) : 'Unavailable', 'row-value'),
+          rowCell('p95 latency', latency(node.p95_us), 'row-value'),
+          rowCell('CPU usage', percentage(node.point?.cpu_pct), 'row-value'),
+          rowCell('Cache hit ratio', percentage(node.point?.cache_hit_rate), 'row-value'),
+          rowCell('Error rate', rate(node.point?.err_rate, 'err'), 'row-value'),
+          rowCell('Last sample', node.last_ok ? `${stamp(node.last_ok)} · ${timeAgo(node.last_ok)}` : 'No successful sample', 'row-value'));
         row.addEventListener('click', () => { userNavigated = true; view = 'node'; nodeID = node.id; modelName = null; render(true); });
         table.append(row);
       });
@@ -409,17 +560,26 @@
       chart('Cache hit ratio', model.history, [{ key: 'cache_hit_rate', label: 'Cache hit' }], '%', percentage));
     detail.append(plots);
     const blocks = element('div', 'detail-grid');
-    const latencyBlock = element('div', 'detail-block');
-    append(latencyBlock, element('h2', '', 'Latency and scheduling'), facts([
+    const diagnostics = model.diagnostics || {};
+    const latencyFacts = [
       ['p50 / p95 / p99', `${latency(model.p50_us)} / ${latency(model.p95_us)} / ${latency(model.p99_us)}`],
       ['Cumulative dispatch wait', latency(model.point?.dispatch_wait_us)], ['Cumulative admission wait', latency(model.point?.admission_wait_us)], ['Cumulative inference run', latency(model.point?.run_us)], ['Lifetime runs', number(model.point?.runs)],
       ['Busy / total sessions', `${number(model.point?.sessions_busy)} / ${number(model.point?.sessions_total)}`]
-    ]));
-    const cacheBlock = element('div', 'detail-block');
-    append(cacheBlock, element('h2', '', 'Cache and freshness'), facts([
+    ];
+    if (valid(diagnostics.dispatch_wait_mean_us)) latencyFacts.push(['Mean dispatch wait / run', latency(diagnostics.dispatch_wait_mean_us)]);
+    if (valid(diagnostics.admission_wait_mean_us)) latencyFacts.push(['Mean admission wait / run', latency(diagnostics.admission_wait_mean_us)]);
+    if (valid(diagnostics.run_mean_us)) latencyFacts.push(['Mean inference / run', latency(diagnostics.run_mean_us)]);
+    const latencyBlock = element('div', 'detail-block');
+    append(latencyBlock, element('h2', '', 'Latency and scheduling'), facts(latencyFacts));
+    const cacheFacts = [
       ['Cache hit ratio', percentage(model.point?.cache_hit_rate)], ['Attribution', model.point?.stale === true ? 'Stale measurement' : model.point?.stale === false ? 'Current measurement' : 'Unavailable'],
       ['Latest point', model.point?.at ? `${stamp(model.point.at)} local` : 'Unavailable']
-    ]));
+    ];
+    if (valid(diagnostics.cache_entries)) cacheFacts.push(['Cache entries', number(diagnostics.cache_entries)]);
+    if (valid(diagnostics.cache_bytes)) cacheFacts.push(['Cache memory', bytes(diagnostics.cache_bytes)]);
+    if (valid(diagnostics.cache_max_bytes)) cacheFacts.push(['Cache maximum', bytes(diagnostics.cache_max_bytes)]);
+    const cacheBlock = element('div', 'detail-block');
+    append(cacheBlock, element('h2', '', 'Cache and freshness'), facts(cacheFacts));
     if (model.advice) cacheBlock.append(advice(model.advice));
     append(blocks, latencyBlock, cacheBlock);
     detail.append(blocks);
@@ -451,13 +611,16 @@
       if (event.error) result.dataset.tone = 'hot';
       append(summary, element('span', 'event-time', stamp(event.at_us / 1000)), element('span', '', latency(event.latency_us)), element('span', 'event-model', event.model || 'Unattributed model'), result);
       const body = element('div', 'event-facts');
-      body.append(facts([
+      const factsList = [
         ['Cache path', valid(event.cached_texts) ? event.cached_texts > 0 ? `${number(event.cached_texts)} cached texts` : 'No cached texts' : 'Unavailable'],
+        ['Text count', valid(event.texts) ? `${number(event.texts)} texts` : 'Unavailable'],
         ['Attribution', event.attributed === true ? 'Measured' : 'Unavailable'],
         ['Dispatch', event.attributed === true ? latency(event.dispatch_us) : 'Unavailable'],
-        ['Admission', event.attributed === true ? latency(event.admit_us) : 'Unavailable'],
-        ['Run', event.attributed === true ? latency(event.run_us) : 'Unavailable']
-      ]));
+        ['Admission', event.attributed === true ? latency(event.admit_us) : 'Unavailable']
+      ];
+      if (valid(event.preprocess_us)) factsList.push(['Preprocess', latency(event.preprocess_us)]);
+      factsList.push(['Run', event.attributed === true ? latency(event.run_us) : 'Unavailable']);
+      body.append(facts(factsList));
       append(details, summary, body);
       table.append(details);
     });
@@ -499,22 +662,43 @@
       chart('Active requests', node.history, [{ key: 'active', label: 'In flight' }], 'requests', value => number(value)));
     traffic.append(charts);
     content.append(traffic);
-    const diagnostics = element('section', 'detail-grid');
-    diagnostics.setAttribute('aria-label', 'Node signals');
-    const service = element('div', 'detail-block');
-    append(service, element('h2', '', 'Cache traffic'), facts([
+    const signalsBlock = element('section', 'detail-grid');
+    signalsBlock.setAttribute('aria-label', 'Node signals');
+    const nodeDiagnostics = node.diagnostics || {};
+    const cacheFacts = [
       ['Cache hits', rate(point.cache_hit_ps, 'hits')],
       ['Cache misses', rate(point.cache_miss_ps, 'misses')],
       ['Cache evictions', rate(point.cache_evict_ps, 'evictions')]
-    ]));
-    const compute = element('div', 'detail-block');
-    append(compute, element('h2', '', 'Compute budget'), facts([
+    ];
+    if (valid(nodeDiagnostics.cache_bytes)) cacheFacts.push(['Cache occupancy', bytes(nodeDiagnostics.cache_bytes)]);
+    if (valid(nodeDiagnostics.cache_restore_limit_bytes) && nodeDiagnostics.cache_restore_limit_bytes > 0) {
+      cacheFacts.push(['Restore limit', bytes(nodeDiagnostics.cache_restore_limit_bytes)]);
+      if (valid(nodeDiagnostics.cache_restore_headroom_bytes)) cacheFacts.push(['Restore headroom', bytes(nodeDiagnostics.cache_restore_headroom_bytes)]);
+      if (valid(nodeDiagnostics.cache_restore_skipped)) cacheFacts.push(['Restore skipped', number(nodeDiagnostics.cache_restore_skipped)]);
+    }
+    const service = element('div', 'detail-block');
+    append(service, element('h2', '', 'Cache traffic'), facts(cacheFacts));
+    const truncation = [];
+    if (valid(nodeDiagnostics.truncated_texts) && nodeDiagnostics.truncated_texts > 0) truncation.push(['Dropped texts', number(nodeDiagnostics.truncated_texts)]);
+    if (valid(nodeDiagnostics.truncated_pairs) && nodeDiagnostics.truncated_pairs > 0) truncation.push(['Dropped pairs', number(nodeDiagnostics.truncated_pairs)]);
+    if (valid(nodeDiagnostics.truncated_images) && nodeDiagnostics.truncated_images > 0) truncation.push(['Dropped images', number(nodeDiagnostics.truncated_images)]);
+    if (valid(nodeDiagnostics.truncated_window) && nodeDiagnostics.truncated_window > 0) truncation.push(['Dropped this window', number(nodeDiagnostics.truncated_window)]);
+    if (truncation.length) {
+      service.append(element('h3', '', 'Dropped inputs'), facts(truncation));
+      if (nodeDiagnostics.truncated_window > 0) service.append(warning(`${number(nodeDiagnostics.truncated_window)} inputs were dropped by the per-command limit in this window.`));
+    }
+    const computeFacts = [
       ['CPU token budget', point.cpu_plan_known === true ? number(point.cpu_budget) : 'Unavailable'],
       ['Active CPU tokens', point.cpu_plan_known === true ? number(point.cpu_active_tokens) : 'Unavailable']
-    ]));
+    ];
+    if (valid(node.headroom_pct)) computeFacts.push(['CPU-budget headroom', percentage(node.headroom_pct)]);
+    const compute = element('div', 'detail-block');
+    append(compute, element('h2', '', 'Compute budget'), facts(computeFacts));
     if (node.advice) compute.append(advice(node.advice));
-    append(diagnostics, service, compute);
-    content.append(diagnostics);
+    append(signalsBlock, service, compute);
+    const gateBlock = diagnosticsSection(node);
+    if (gateBlock) signalsBlock.append(gateBlock);
+    content.append(signalsBlock);
     const models = Array.isArray(node.models) ? node.models : [];
     const modelSection = section('Loaded models', `${models.length} ${models.length === 1 ? 'model' : 'models'}`);
     if (!models.length) modelSection.append(warning('No models reported by this node.'));
