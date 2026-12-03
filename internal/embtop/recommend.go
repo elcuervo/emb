@@ -254,7 +254,7 @@ func RecommendFleet(nodes []FleetNodeRecInput) FleetRecommendation {
 	if first == "" {
 		first = slowPeerNode(nodes)
 	}
-	headroom, uniform, headroomKnown := fleetCPUHeadroom(nodes)
+	headroom, uniform, headroomKnown := FleetCPUHeadroom(nodes)
 
 	// A node's own repair outranks capacity: entries the cache dropped, a
 	// layout that serializes or a model whose runs hold the tail are all
@@ -321,8 +321,13 @@ func RecommendFleet(nodes []FleetNodeRecInput) FleetRecommendation {
 		// binds and no node stands out, so it must not read as a dangling
 		// separator.
 		a := advice[repairLabel]
-		rec.Action = repairAction
-		rec.Phase, rec.Share = a.Phase, a.Share
+		// The sentence may name a repair on a node other than First; the
+		// structured fields describe First, so they stay empty rather than
+		// publishing another node's action under First's label.
+		if first == "" || repairLabel == first {
+			rec.Action = repairAction
+			rec.Phase, rec.Share = a.Phase, a.Share
+		}
 		clause := repairLabel + ": " + AdviceHead(a)
 		if a.Phase != PhaseNone && a.Share > 0 {
 			clause += fmt.Sprintf(" (its tail is %.0f%% %s wait)", a.Share*100, a.Phase)
@@ -388,10 +393,10 @@ func slowPeerNode(nodes []FleetNodeRecInput) string {
 	return best
 }
 
-// fleetCPUHeadroom is the fleet's remaining CPU budget across the nodes that
+// FleetCPUHeadroom is the fleet's remaining CPU budget across the nodes that
 // report a plan, as a percentage, plus whether every one of those nodes is
 // nearly out. known is false when no node reports a plan.
-func fleetCPUHeadroom(nodes []FleetNodeRecInput) (pct float64, uniform, known bool) {
+func FleetCPUHeadroom(nodes []FleetNodeRecInput) (pct float64, uniform, known bool) {
 	var budget, active int64
 	uniform = true
 	for _, n := range nodes {

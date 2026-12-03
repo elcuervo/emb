@@ -129,7 +129,7 @@ SERVED = frozenset(
         "demos/laya.html",
         "demos/dns.html",
         "demos/multilingual.html",
-        "demos/monitor.html",
+        "demos/sidekick.html",
         "demos/samples/raven.jpg",
         "demos/samples/storm.jpg",
         "demos/samples/portrait.jpg",
@@ -176,18 +176,20 @@ SERVED = frozenset(
         "assets/img/terrain-slope.png",
         "assets/img/terrain-west.png",
         "assets/img/og.png",
-        "assets/img/sidekick-node.png",
+        "assets/img/sidekick-head.png",
+        "assets/img/sidekick-fleet.png",
         "assets/img/speckle.svg",
     }
 )
 
 # In the folder, never served, and never named in `.assetsignore`: the uploader
-# reads both as configuration and reports "Ignoring asset" for each on its own.
-# Verified with `wrangler deploy --dry-run`: "Ignoring asset: .assetsignore",
-# "Ignoring asset: _headers". Modelling them as a third set rather than folding
-# them into SERVED keeps the check honest about what a reader can fetch — a
-# `_headers` that ships as a static file is a bug, not a success.
-PLATFORM_FILES = frozenset({".assetsignore", "_headers"})
+# reads them as configuration and reports "Ignoring asset" for each on its own.
+# Verified with `wrangler deploy --dry-run` for `.assetsignore` and `_headers`;
+# Cloudflare documents `_redirects` as the same kind of config file. Modelling
+# them as a third set rather than folding them into SERVED keeps the check
+# honest about what a reader can fetch — a `_headers` that ships as a static
+# file is a bug, not a success.
+PLATFORM_FILES = frozenset({".assetsignore", "_headers", "_redirects"})
 
 # The sandbox service lives under the site directory and is not the site: its
 # source, server configuration, preset Lua, image build, and terminal page are a

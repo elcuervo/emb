@@ -1068,20 +1068,56 @@ q quit · p pause · r reset · j/k select · enter detail · esc back · ? help
 
       <h3 class="doc-h3">emb-sidekick</h3>
       <p class="doc-prose">
-        <code>emb-sidekick</code> is the same operational data as a read-only
-        web page for one node or a DNS-discovered fleet. It needs neither ONNX
-        Runtime nor Ruby, and it never writes to the targets:
+        A standalone, read-only web monitor for one <code>emb</code> node or a
+        DNS-discovered fleet. Its snapshot is the same one-second pipeline as
+        <code>emb-top</code>, served as JSON from <code>/api/snapshot</code> and
+        streamed to the browser. It needs neither ONNX Runtime nor Ruby, and it
+        listens on <code>127.0.0.1:8080</code> by default. <code>-node</code> is
+        repeatable; <code>-nodes</code> takes comma-separated targets, and a
+        bare host uses port 6379. A DNS name expands to its address records and
+        is re-resolved while watching, while an IP literal or
+        <code>localhost</code> stays one node; at most 64 node targets are
+        accepted.
       </p>
       <figure class="code">
-<pre class="code__body"><span class="t-cmd">emb-sidekick</span> -node 127.0.0.1:6379          <span class="t-dim"># open http://127.0.0.1:8080</span>
-<span class="t-cmd">emb-sidekick</span> -nodes emb.internal:6379 -tls  <span class="t-dim"># name expands to its address records</span></pre>
+<pre class="code__body"># one node, loopback
+emb-sidekick -node 127.0.0.1:6379
+
+# a DNS-discovered fleet, re-resolved while watching
+emb-sidekick -nodes emb.internal:6379
+
+# AUTH upstream, verifying the server certificate
+EMB_SIDEKICK_PASSWORD='your-upstream-password' emb-sidekick -node emb.internal:6379 -tls
+
+# a private interface, behind an ACL, VPN or authenticated proxy
+emb-sidekick -nodes emb.internal:6379 -listen 10.0.1.20:8080</pre>
         <figcaption class="code__cap">
-          <code>-node</code> is repeatable, <code>-nodes</code> takes
-          comma-separated targets, and <code>EMB_SIDEKICK_PASSWORD</code>
-          authenticates to the upstream. HTTP is not authentication: bind it to
-          a private interface behind a VPN or authenticated proxy.
+          <span class="t-cmd">EMB_SIDEKICK_PASSWORD</span> authenticates the
+          upstream only; <span class="t-cmd">-tls</span> verifies its
+          certificate and <span class="t-cmd">-tls-server-name</span> overrides
+          the name for IP literals.
         </figcaption>
       </figure>
+      <p class="doc-prose">
+        Each poll pipelines <code>EMB.MODELS</code>, <code>EMB.INFO
+        &lt;model&gt;</code>, <code>EMB.STATS</code> and <code>MONITOR</code>.
+        Histories hold five minutes of one-second samples in memory only, the
+        snapshot carries the newest 128 events, request texts are not displayed,
+        and a measurement the node does not provide is shown as unavailable,
+        never zero. It is read-only: there is no browser command endpoint, and
+        selecting a node or model changes only the browser view. HTTP is not
+        authentication, and the upstream password does not authenticate browser
+        viewers: bind to loopback or a private interface behind an ACL, VPN or
+        authenticated proxy.
+      </p>
+      <p class="doc-prose">
+        The sandbox serves an instance at
+        <a href="https://cli.emb.is/sidekick/">cli.emb.is/sidekick</a>; see
+        <a href="../demos/sidekick.html">the sidekick plate</a> for what it
+        renders, and the
+        <a href="https://github.com/elcuervo/emb/blob/main/docs/operations.md#monitoring-emb-sidekick">operations guide</a>
+        for the full flag reference.
+      </p>
 
       <h3 class="doc-h3">The DNS zone</h3>
       <p class="doc-prose">

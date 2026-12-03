@@ -104,7 +104,9 @@ type PollResult struct {
 	CPUAllowanceSrc   string
 	CPUPlanKnown      bool // the node reported the EMB.STATS CPU plan fields
 	// Admission pressure at the CPU gate: cumulative wait, waiters now, and
-	// waits that ended without a grant. Absent from older servers, so zero.
+	// waits that ended without a grant. Added after the plan fields, so a node
+	// can report the plan without these; CPUAdmissionKnown is the presence test.
+	CPUAdmissionKnown    bool
 	CPUAdmissionWaitUs   int64
 	CPUAdmissionWaiters  int64
 	CPUAdmissionTimeouts int64
@@ -484,6 +486,9 @@ func parseStats(r Reply) *PollResult {
 	}
 	if _, ok := m["cpu_budget_enabled"]; ok {
 		res.CPUPlanKnown = true
+	}
+	if _, ok := m["cpu_admission_waiters"]; ok {
+		res.CPUAdmissionKnown = true
 	}
 	if raw := strField(m, "cpu_allowance"); raw != "" {
 		if allowance, err := strconv.ParseFloat(raw, 64); err == nil {

@@ -161,3 +161,118 @@ The sidekick SHALL document its invocation for one node and a fleet, secure upst
 #### Scenario: Restart loses recent history
 - **WHEN** the sidekick is restarted
 - **THEN** it starts a new recent window, and the UI does not claim that pre-restart samples are available
+
+### Requirement: The fleet overview carries the sizing advice
+The sidekick SHALL show, on the fleet overview, the fleet-level sizing advice derived from the monitored nodes' measured evidence — the same advisory sentence the `emb-top` fleet view states for the same nodes. It SHALL show no advice when that evidence supports none.
+
+#### Scenario: A resource binds somewhere in the fleet
+- **WHEN** one or more reachable nodes' measured evidence makes a resource or the node count the fleet's constraint
+- **THEN** the fleet overview shows the advisory sentence naming what to change and, when one exists, the node to inspect first
+
+#### Scenario: Quiet fleet
+- **WHEN** no reachable node's measured evidence supports a sizing action and no node stands out from its peers
+- **THEN** the fleet overview shows no advice block rather than an empty or placeholder note
+
+### Requirement: The node view exposes saturation and host pressure
+The sidekick SHALL show, per node, CPU admission waiters, timeouts and cumulative wait, the budget-enabled state, peak tokens and allowance source, and the host's throttled time and stolen time. Values an older node does not report SHALL be unavailable, never zero.
+
+#### Scenario: The gate refuses work
+- **WHEN** a node's admission waiters or timeouts rise
+- **THEN** the node view shows queue depth and refusals distinctly from inference latency
+
+#### Scenario: The host is the constraint
+- **WHEN** throttled or stolen time is nonzero while the node carries work
+- **THEN** the node view shows host contention rather than attributing the delay to the model
+
+#### Scenario: Older node omits the plan
+- **WHEN** the node reports no CPU plan or host-pressure counters
+- **THEN** those fields read unavailable and no contention claim is shown
+
+### Requirement: The node view exposes cache occupancy and truncation
+The sidekick SHALL show cache bytes, the cache-restore limit and headroom, skipped restore entries, and counts of inputs dropped because a command exceeded the server's text, pair or image limit, with the window's increase. A rising dropped-input count SHALL be visible as such.
+
+#### Scenario: Cache is near its restore limit
+- **WHEN** restore headroom is nearly spent and entries were skipped
+- **THEN** the node view shows the headroom and the skipped entries
+
+#### Scenario: A command exceeds the server's limit
+- **WHEN** inputs are dropped because a command exceeded the per-command text, pair or image limit
+- **THEN** the node view shows the counts and their increase rather than only a healthy request rate
+
+#### Scenario: No cache or dropped inputs reported
+- **WHEN** the node reports neither cache restore data nor dropped-input counters
+- **THEN** the view omits the block instead of showing zeros
+
+### Requirement: Latency separates cache-served from executed work
+The node view SHALL show the window's share of cache-served requests beside the p50, p95 and p99 and the count of requests that actually ran, and SHALL mark them unavailable when request attribution is missing.
+
+#### Scenario: A warm cache masks the tail
+- **WHEN** cache-served traffic dominates the window
+- **THEN** the executed requests' percentiles and count are shown beside the server percentiles and the cached share
+
+#### Scenario: No phase attribution
+- **WHEN** the node reports no per-request attribution
+- **THEN** the cached share and executed percentiles are unavailable, not derived from total latentcy
+
+### Requirement: Model and event views expose per-run phases and batch shape
+The model view SHALL show per-run dispatch, admission and run means and its cache entries and current/max bytes. The event view SHALL show the request's text count and measured preprocessing time where the node reports them.
+
+#### Scenario: Busy model
+- **WHEN** a model serves runs in the window
+- **THEN** its per-run phase means and cache occupancy are shown alongside its rates
+
+#### Scenario: Image request
+- **WHEN** an attributed image event carries preprocessing time
+- **THEN** the event shows that time as its own phase
+
+### Requirement: The fleet overview exposes headroom and saturation
+The fleet overview SHALL show CPU-budget headroom as an aggregate, the minimum node, a uniform-low flag and the number of reporting nodes, with a five-minute series. It SHALL show saturation as active requests, admission waiters, admission timeouts and sessions busy/total. Headroom SHALL be labelled as CPU-budget headroom, not guaranteed throughput reserve.
+
+#### Scenario: Every node is nearly out of budget
+- **WHEN** all reporting nodes sit below the small-headroom threshold
+- **THEN** the fleet overview states uniform low headroom and names the minimum node
+
+#### Scenario: One node is constrained inside a healthy fleet
+- **WHEN** the aggregate headroom looks healthy but one node is nearly out
+- **THEN** that node's headroom is visible and not hidden by the average
+
+#### Scenario: Queueing without high utilisation
+- **WHEN** admission waiters or timeouts rise while CPU headroom remains
+- **THEN** the fleet overview shows saturation as the binding signal
+
+### Requirement: The fleet overview exposes load skew and membership loss
+The fleet overview SHALL show each node's request share, an imbalance ratio against its peers, the busiest node, and a five-minute skew series once the fleet has settled. It SHALL distinguish unreachable, stale and orphaned members.
+
+#### Scenario: Sustained imbalance
+- **WHEN** one node carries well above its peers' mean for the window
+- **THEN** the overview names the busiest node and shows the ratio over time, separate from adding capacity
+
+#### Scenario: Capacity is lost to reachability
+- **WHEN** nodes are unreachable or stale
+- **THEN** they are counted as lost capacity, distinct from an orphaned node that still answers
+
+### Requirement: Fleet rows carry per-node diagnosis
+The fleet membership view SHALL show each reachable node's p95 latency, CPU, cache hit ratio, error rate, reason and full health signal list, keeping the drill-down to its detail.
+
+#### Scenario: Degraded node in the fleet
+- **WHEN** a node is degraded
+- **THEN** its row states the driving reason and signals without opening the node
+
+#### Scenario: Peer comparison
+- **WHEN** several nodes serve traffic
+- **THEN** their latency, CPU, cache and error values are comparable in the rows
+
+#### Scenario: Idle node
+- **WHEN** a reachable node serves no traffic
+- **THEN** its row says idle and is not presented as faulty
+
+### Requirement: Fleet advice is accompanied by structured bindings
+The fleet overview SHALL expose binding-resource counts and the first node's identity, action, dominant phase and share beside the existing advice sentence, without repeating that sentence's prose.
+
+#### Scenario: Several nodes bind on the same resource
+- **WHEN** more than one node binds on CPU
+- **THEN** the overview shows the count and the node to inspect first
+
+#### Scenario: Quiet fleet
+- **WHEN** no node binds and none stands out
+- **THEN** no binding entries and no first node are shown

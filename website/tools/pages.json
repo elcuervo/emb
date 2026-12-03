@@ -158,11 +158,11 @@
       "social_description": "One corpus under two models: the same query returns different neighbours, because each model defines its own space."
     },
     {
-      "file": "demos/monitor.html",
-      "path": "/demos/monitor.html",
+      "file": "demos/sidekick.html",
+      "path": "/demos/sidekick.html",
       "indexable": true,
       "title": "emb \u00b7 demos: the sidekick \u00b7 a dashboard that answers under load",
-      "description": "emb-sidekick is a read-only web monitor for an emb node. It reads requests, tokens, errors, in-flight work, cache and session pressure, per-model percentiles, memory and CPU, and keeps five minutes of one-second samples in memory.",
+      "description": "emb-sidekick is a read-only web monitor for an emb node or a DNS-discovered fleet. It reads requests, tokens, errors, in-flight work, cache and session pressure, per-model percentiles, memory and CPU, keeps five minutes of one-second samples in memory, and shows each fleet member's share.",
       "social_description": "A read-only dashboard for an emb node: rates, errors, in-flight work, cache and session meters, per-model latency and resource use, streamed live."
     },
     {

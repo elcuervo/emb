@@ -1,0 +1,4 @@
+# Keep the retired monitor demo address resolving after it became the sidekick
+# plate. Cloudflare Workers static assets reads this file as configuration and
+# does not serve it.
+/demos/monitor.html /demos/sidekick.html 301

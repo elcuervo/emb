@@ -284,7 +284,7 @@ func TestSlowPeerNeedsPeersWithLoad(t *testing.T) {
 }
 
 func TestFleetCPUHeadroomWithoutHistory(t *testing.T) {
-	if _, _, known := fleetCPUHeadroom([]FleetNodeRecInput{{}}); known {
+	if _, _, known := FleetCPUHeadroom([]FleetNodeRecInput{{}}); known {
 		t.Fatal("a node with no history reported a known headroom")
 	}
 }
