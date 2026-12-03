@@ -445,7 +445,7 @@
         const item = element(target ? 'button' : 'div', 'first-node');
         if (target) {
           item.type = 'button';
-          item.dataset.focusKey = `node-${first.id}`;
+          item.dataset.focusKey = `first-node-${first.id}`;
           item.setAttribute('aria-label', `Open ${name}, the first node to inspect.`);
         }
         const detail = [first.action, first.phase, valid(first.share) ? `${percent(first.share)} of tail` : null].filter(Boolean).join(' · ');

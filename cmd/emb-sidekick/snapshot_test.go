@@ -33,7 +33,7 @@ func TestNodeDiagnosticsPresentAndAbsent(t *testing.T) {
 	}
 	first := &embtop.PollResult{
 		UptimeSecs: 10, CPUBudgetEnabled: true, CPUBudget: 10, CPUActiveTokens: 8, CPUPeakTokens: 9,
-		CPUAllowance: 2.5, CPUAllowanceSrc: "cgroup", CPUPlanKnown: true,
+		CPUAllowance: 2.5, CPUAllowanceSrc: "cgroup", CPUPlanKnown: true, CPUAdmissionKnown: true,
 		CPUAdmissionWaitUs: 1234, CPUAdmissionWaiters: 3, CPUAdmissionTimeouts: 0,
 		CPUThrottlePeriods: 5, CPUThrottledPeriods: 1, CPUThrottleUsec: 500, CPUStealUsec: 200,
 		CacheRestoreLimitBytes: 1000, CacheRestoreHeadroomBytes: 100, CacheRestoreSkippedMemory: 2,
@@ -47,7 +47,7 @@ func TestNodeDiagnosticsPresentAndAbsent(t *testing.T) {
 	at = at.Add(time.Second)
 	second := &embtop.PollResult{
 		UptimeSecs: 11, TotalRequests: 10, CPUBudgetEnabled: true, CPUBudget: 10, CPUActiveTokens: 8,
-		CPUPeakTokens: 9, CPUAllowance: 2.5, CPUAllowanceSrc: "cgroup", CPUPlanKnown: true,
+		CPUPeakTokens: 9, CPUAllowance: 2.5, CPUAllowanceSrc: "cgroup", CPUPlanKnown: true, CPUAdmissionKnown: true,
 		CPUAdmissionWaitUs: 2234, CPUAdmissionWaiters: 3, CPUAdmissionTimeouts: 1,
 		CPUThrottlePeriods: 5, CPUThrottledPeriods: 1, CPUThrottleUsec: 500, CPUStealUsec: 200,
 		CacheHits: 1, CacheRestoreLimitBytes: 1000, CacheRestoreHeadroomBytes: 100, CacheRestoreSkippedMemory: 2,
@@ -132,7 +132,7 @@ func TestFleetCapacityProjection(t *testing.T) {
 		s := specs[i]
 		m.applyPoll(pollResult{n: n, result: &embtop.PollResult{
 			UptimeSecs: 10, CPUBudgetEnabled: true, CPUBudget: 100, CPUActiveTokens: s.activeTokens,
-			CPUPlanKnown: true, CPUAdmissionWaiters: s.waiters, ActiveRequests: 2, Connections: 3,
+			CPUPlanKnown: true, CPUAdmissionKnown: true, CPUAdmissionWaiters: s.waiters, ActiveRequests: 2, Connections: 3,
 			Models:   []embtop.ModelListEntry{{Name: "m", Status: "ready"}},
 			PerModel: models(),
 		}})
@@ -142,7 +142,7 @@ func TestFleetCapacityProjection(t *testing.T) {
 		s := specs[i]
 		m.applyPoll(pollResult{n: n, result: &embtop.PollResult{
 			UptimeSecs: 11, TotalRequests: s.reqs, CPUBudgetEnabled: true, CPUBudget: 100,
-			CPUActiveTokens: s.activeTokens, CPUPlanKnown: true, CPUAdmissionWaiters: s.waiters,
+			CPUActiveTokens: s.activeTokens, CPUPlanKnown: true, CPUAdmissionKnown: true, CPUAdmissionWaiters: s.waiters,
 			CPUAdmissionTimeouts: s.timeouts, ActiveRequests: 2, Connections: 3,
 			Models:   []embtop.ModelListEntry{{Name: "m", Status: "ready"}},
 			PerModel: models(),
@@ -197,5 +197,42 @@ func TestFleetCapacityProjection(t *testing.T) {
 	}
 	if qf.Unreachable != 1 || qf.Stale != 0 {
 		t.Fatalf("membership = unreachable %d stale %d", qf.Unreachable, qf.Stale)
+	}
+}
+
+// A node that reports a CPU plan but predates the admission fields must not
+// contribute fabricated zero admission pressure, and a sessions-only node must
+// not fabricate an admission group.
+func TestFleetSaturationKeepsGroupsIndependent(t *testing.T) {
+	m := newMonitor(nil, "", false, "")
+	at := time.Unix(50000, 0)
+	m.now = func() time.Time { return at }
+	planOnly := addTestNode(m, "plan", m.now)
+	both := addTestNode(m, "both", m.now)
+	m.applyPoll(pollResult{n: planOnly, result: &embtop.PollResult{
+		TotalRequests: 10, CPUBudgetEnabled: true, CPUBudget: 10, CPUPlanKnown: true,
+	}})
+	model := &embtop.ModelStats{EmbedPhasesKnown: true, EmbedSessionsBusy: 3, EmbedSessionsTotal: 4}
+	m.applyPoll(pollResult{n: both, result: &embtop.PollResult{
+		TotalRequests: 10, CPUAdmissionKnown: true, CPUAdmissionWaiters: 2,
+		Models:   []embtop.ModelListEntry{{Name: "m", Status: "ready"}},
+		PerModel: map[string]*embtop.ModelStats{"m": model},
+	}})
+
+	s := m.buildSnapshot()
+	sat := s.Fleet.Saturation
+	if sat == nil || sat.AdmissionWaiters == nil || *sat.AdmissionWaiters != 2 {
+		t.Fatalf("reported admission group missing: %+v", sat)
+	}
+	if sat.SessionsBusy == nil || *sat.SessionsBusy != 3 || sat.SessionsTotal == nil || *sat.SessionsTotal != 4 {
+		t.Fatalf("reported session group missing: %+v", sat)
+	}
+	if sat.NodesReporting != 1 {
+		t.Fatalf("nodes reporting = %d, want only the node with a satellite group", sat.NodesReporting)
+	}
+	if plan := s.Nodes[0].Diagnostics; plan == nil || plan.CPUBudgetEnabled == nil {
+		t.Fatalf("plan-only node lost its budget rows: %+v", plan)
+	} else if plan.CPUAdmissionWaiters != nil {
+		t.Fatalf("plan-only node fabricated admission pressure: %+v", plan)
 	}
 }

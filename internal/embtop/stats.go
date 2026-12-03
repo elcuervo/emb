@@ -44,7 +44,9 @@ type Point struct {
 	CPUAllowanceSrc  string
 	CPUPlanKnown     bool // the node reported the EMB.STATS CPU plan fields
 	// Admission pressure: the wait callers spent queueing at the CPU gate, the
-	// queue depth now, and the waits that ended without a grant.
+	// queue depth now, and the waits that ended without a grant. CPUAdmissionKnown
+	// is false on nodes whose STATS predates these fields.
+	CPUAdmissionKnown    bool
 	CPUAdmissionWaitUs   int64
 	CPUAdmissionWaiters  int64
 	CPUAdmissionTimeouts int64
@@ -249,6 +251,7 @@ func (s *Sampler) Push(res *PollResult) Point {
 		CPUAllowanceSrc:  res.CPUAllowanceSrc,
 		CPUPlanKnown:     res.CPUPlanKnown,
 
+		CPUAdmissionKnown:    res.CPUAdmissionKnown,
 		CPUAdmissionWaitUs:   res.CPUAdmissionWaitUs,
 		CPUAdmissionWaiters:  res.CPUAdmissionWaiters,
 		CPUAdmissionTimeouts: res.CPUAdmissionTimeouts,

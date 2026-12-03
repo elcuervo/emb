@@ -321,8 +321,13 @@ func RecommendFleet(nodes []FleetNodeRecInput) FleetRecommendation {
 		// binds and no node stands out, so it must not read as a dangling
 		// separator.
 		a := advice[repairLabel]
-		rec.Action = repairAction
-		rec.Phase, rec.Share = a.Phase, a.Share
+		// The sentence may name a repair on a node other than First; the
+		// structured fields describe First, so they stay empty rather than
+		// publishing another node's action under First's label.
+		if first == "" || repairLabel == first {
+			rec.Action = repairAction
+			rec.Phase, rec.Share = a.Phase, a.Share
+		}
 		clause := repairLabel + ": " + AdviceHead(a)
 		if a.Phase != PhaseNone && a.Share > 0 {
 			clause += fmt.Sprintf(" (its tail is %.0f%% %s wait)", a.Share*100, a.Phase)

@@ -271,6 +271,32 @@ func TestRecommendFleetScenarios(t *testing.T) {
 	})
 }
 
+// A slow peer named first must not inherit another node's repair action: the
+// structured fields describe First, while the sentence still names the repair.
+func TestRecommendFleetStructuredActionBelongsToFirst(t *testing.T) {
+	repair := &AdviceInput{Window: recSeries(6, nil), Split: PhaseSplit{RunUs: 900, DispatchWaitUs: 100, Runs: 6}}
+	got := RecommendFleet([]FleetNodeRecInput{
+		{Label: "a", Hist: recSeries(6, nil), P95Us: 1000, Advice: repair},
+		{Label: "b", Hist: recSeries(6, nil), P95Us: 9000},
+		{Label: "c", Hist: recSeries(6, nil), P95Us: 1000},
+	})
+	if got.First != "b" {
+		t.Fatalf("First = %q, want the slow peer b", got.First)
+	}
+	if got.Action != "" || got.Phase != PhaseNone || got.Share != 0 {
+		t.Fatalf("another node's repair was published under First: %+v", got)
+	}
+	if !strings.Contains(got.Text, "a: take work off the model") {
+		t.Fatalf("the repair clause lost its node: %q", got.Text)
+	}
+
+	// With no First, the repair still owns its structured action.
+	solo := RecommendFleet([]FleetNodeRecInput{{Label: "a", Hist: recSeries(6, nil), Advice: repair}})
+	if solo.Action != ActionModel {
+		t.Fatalf("a sole repair node lost its action: %+v", solo)
+	}
+}
+
 // A slow peer with healthy headroom is still worth naming: the recommendation
 // must not require the fleet to be out of capacity.
 func TestRecommendFleetSlowPeerWithHealthyHeadroom(t *testing.T) {

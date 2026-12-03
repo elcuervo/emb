@@ -293,6 +293,9 @@ func nodeDiagnosticsOf(p embtop.Point, hist []embtop.Point, hasCache bool, paths
 			d.CPUAllowance = &p.CPUAllowance
 		}
 		d.CPUAllowanceSrc = p.CPUAllowanceSrc
+		present = true
+	}
+	if p.CPUAdmissionKnown {
 		timeouts := int64(0)
 		if len(hist) >= 2 {
 			timeouts = flooredDelta(hist[0].CPUAdmissionTimeouts, p.CPUAdmissionTimeouts)
@@ -539,7 +542,7 @@ func (m *monitor) buildSnapshot() snapshot {
 	minNode := ""
 	headroomNodes := 0
 	var waiters, timeouts, busy, sessions int64
-	saturationNodes := 0
+	admissionNodes, sessionNodes, saturationNodes := 0, 0, 0
 	for _, n := range m.nodes {
 		v, in := m.nodeView(n, now)
 		s.Nodes = append(s.Nodes, v)
@@ -579,19 +582,25 @@ func (m *monitor) buildSnapshot() snapshot {
 			}
 		}
 		reported := false
-		if p.CPUPlanKnown {
+		if p.CPUAdmissionKnown {
 			waiters += p.CPUAdmissionWaiters
 			if window := n.sampler.Window; len(window) >= 2 {
 				timeouts += flooredDelta(window[0].CPUAdmissionTimeouts, window[len(window)-1].CPUAdmissionTimeouts)
 			}
+			admissionNodes++
 			reported = true
 		}
+		sessionReported := false
 		for _, mp := range n.sampler.LatestModels {
 			if mp.PhasesKnown {
 				busy += mp.SessionsBusy
 				sessions += mp.SessionsTotal
-				reported = true
+				sessionReported = true
 			}
+		}
+		if sessionReported {
+			sessionNodes++
+			reported = true
 		}
 		if reported {
 			saturationNodes++
@@ -626,8 +635,16 @@ func (m *monitor) buildSnapshot() snapshot {
 		f.Headroom = headroom
 	}
 	if saturationNodes > 0 {
-		w, t, b, st := waiters, timeouts, busy, sessions
-		f.Saturation = &fleetSaturation{AdmissionWaiters: &w, AdmissionTimeouts: &t, SessionsBusy: &b, SessionsTotal: &st, NodesReporting: saturationNodes}
+		sat := &fleetSaturation{NodesReporting: saturationNodes}
+		if admissionNodes > 0 {
+			w, t := waiters, timeouts
+			sat.AdmissionWaiters, sat.AdmissionTimeouts = &w, &t
+		}
+		if sessionNodes > 0 {
+			b, st := busy, sessions
+			sat.SessionsBusy, sat.SessionsTotal = &b, &st
+		}
+		f.Saturation = sat
 	}
 	settled := len(stats) > 0
 	var fleetRate float64
