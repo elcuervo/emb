@@ -214,6 +214,121 @@
           <figcaption class="pfig__cap">The fleet view adds a row per discovered node: reachability, measured requests, and share of the fleet total. This run is two local nodes driven with <span class="t-cmd">redis-benchmark</span>. See the <a href="https://github.com/elcuervo/emb/blob/main/docs/operations.md#monitoring-emb-sidekick" rel="noopener">operations guide</a> for the flags.</figcaption>
         </figure>
       </div>
+
+      <h3 class="pfigs__head">A high-traffic fleet, as a demo</h3>
+      <p class="block__deck">The sandbox is one node, so the cluster view at scale is a demo. Twelve simulated nodes, about 67,000 requests/s and 204,000 tokens/s, two models, five minutes of history, an action panel naming what to change, a node graph and load distribution of where the work lands, a simulated membership table, the full node view and its own action panel, and a node composition of where a request's time goes. The page generates every figure in the browser and contacts no node. <a href="https://cli.emb.is/sidekick/demo.html" rel="noopener">Open the cluster demo</a>.</p>
+
+      <div class="pfigs pfigs--stack">
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">the cluster, simulated</h3>
+          </div>
+          <a class="pfig__zoom" href="../assets/img/sidekick-cluster-demo.png" aria-label="Open the full-size simulated cluster capture">
+            <img class="pfig__c pfig__c--smooth" src="../assets/img/sidekick-cluster-demo.png" width="1086" height="1050" alt="The sidekick cluster demo: an orange DEMO band, a simulated twelve-node fleet at roughly 67,000 requests per second, and a What to do panel naming cpu_budget on 10.0.20.19 with a button to inspect that node" decoding="async" loading="lazy">
+          </a>
+          <figcaption class="pfig__cap">Simulated, not measured: the twelve nodes and their figures are generated in the browser, and the demo band is carried on every screen. The capture is one frame of that demo; it is not a benchmark. The orange action panel names the resource to change and the node to inspect first. The link opens the interactive version.</figcaption>
+        </figure>
+
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">what to do</h3>
+          </div>
+          <a class="pfig__zoom" href="../assets/img/sidekick-action-panel.png" aria-label="Open the full-size simulated action panel">
+            <img class="pfig__c pfig__c--smooth" src="../assets/img/sidekick-action-panel.png" width="1315" height="253" alt="The What to do panel from the simulated cluster: a CPU BUDGET tag, the sentence Raise cpu_budget on 10.0.20.19:6379 with the queue-bound evidence, an Inspect 10.0.20.19:6379 button, and its action, phase and tail share" decoding="async" loading="lazy">
+          </a>
+          <figcaption class="pfig__cap">The lead action block: the binding resource in the tag, the advisory sentence verbatim, a control that opens the first node, and the phase and tail share behind that choice. Orange is the action, not a health fill. Simulated data.</figcaption>
+        </figure>
+
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">the nodes, as a graph</h3>
+          </div>
+          <a class="pfig__zoom" href="../assets/img/sidekick-cluster-graph.png" aria-label="Open the full-size simulated node graph">
+            <img class="pfig__c pfig__c--smooth" src="../assets/img/sidekick-cluster-graph.png" width="1052" height="857" alt="A radial node graph from the simulated cluster: twelve node marks on a ring around the fleet's request total, with the first node to inspect labelled and its lane highlighted orange" decoding="async" loading="lazy">
+          </a>
+          <figcaption class="pfig__cap">Every node gets one mark on the ring; spoke width and mark size are its share of requests, and fill is health. The orange ring and lane mark the first node to inspect, not a selection. The graph invents no peer links. The live demo moves a pulse along each lane toward the fleet total; the highlighted lane is brightest. Selecting a node in the graph or the membership table opens that node's view; hovering or focusing a node adds its last five minutes of traffic below the graph. Simulated data.</figcaption>
+        </figure>
+
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">load distribution</h3>
+          </div>
+          <a class="pfig__zoom" href="../assets/img/sidekick-load-distribution.png" aria-label="Open the full-size simulated load distribution capture">
+            <img class="pfig__c pfig__c--smooth" src="../assets/img/sidekick-load-distribution.png" width="1052" height="175" alt="A load distribution bar with one segment per node in the simulated twelve-node fleet, filled paper for healthy nodes and striped orange for the first node to inspect, above a legend for healthy, degraded, critical, lost and inspect first" decoding="async" loading="lazy">
+          </a>
+          <figcaption class="pfig__cap">One segment per measured node: width is its share of requests and fill is health. The orange stripe and the foot name the first node to inspect; nodes with no measured share are given no traffic. The legend above the bar is the same mapping used by the graph and the membership badges. Simulated data.</figcaption>
+        </figure>
+
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">the membership, simulated</h3>
+          </div>
+          <a class="pfig__zoom" href="../assets/img/sidekick-membership-table.png" aria-label="Open the full-size simulated membership table">
+            <img class="pfig__c pfig__c--smooth" src="../assets/img/sidekick-membership-table.png" width="1052" height="1055" alt="Twelve simulated membership rows with health, reachability, requests, share, p95, CPU, cache hit, errors and last sample; 10.0.20.19:6379 carries the orange Inspect first marker" decoding="async" loading="lazy">
+          </a>
+          <figcaption class="pfig__cap">One row per simulated node: health, reachability, measured requests and share, p95, CPU, cache hit, errors and the last sample. The orange ring marks the first node to inspect; every row opens that node's view. Simulated data.</figcaption>
+        </figure>
+
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">the node view, simulated</h3>
+          </div>
+          <a class="pfig__zoom" href="../assets/img/sidekick-node-full.png" aria-label="Open the full-size simulated node view">
+            <img class="pfig__c pfig__c--smooth" src="../assets/img/sidekick-node-full.png" width="1086" height="4299" alt="The full simulated node view for the first node to inspect: hero rates, tail latency, where the time goes, seven history charts, cache traffic, compute budget, loaded models and the newest completed requests" decoding="async" loading="lazy">
+          </a>
+          <figcaption class="pfig__cap">The full node view behind the first-node button: its own What to do panel first, then rates and errors, tail latency, the time composition, seven history charts, cache traffic, the CPU gate and budget, both loaded models, and the newest completed requests. Simulated data.</figcaption>
+        </figure>
+
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">what to do on a node</h3>
+          </div>
+          <a class="pfig__zoom" href="../assets/img/sidekick-node-action.png" aria-label="Open the full-size simulated node action panel">
+            <img class="pfig__c pfig__c--smooth" src="../assets/img/sidekick-node-action.png" width="1052" height="174" alt="The node view's What to do panel for the simulated CPU-bound node: CPU BUDGET tag, the raise cpu_budget advice sentence, and headroom, admission timeouts and p95" decoding="async" loading="lazy">
+          </a>
+          <figcaption class="pfig__cap">Each node view leads with its own action: the resource tag, the node's advice and the headroom, admission-timeout and p95 facts behind it. A node with no advice states that instead of leaving the panel empty. Simulated data.</figcaption>
+        </figure>
+
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">when there is nothing to do</h3>
+          </div>
+          <a class="pfig__zoom" href="../assets/img/sidekick-node-action-quiet.png" aria-label="Open the full-size simulated quiet node action capture">
+            <img class="pfig__c pfig__c--smooth" src="../assets/img/sidekick-node-action-quiet.png" width="1052" height="111" alt="The quiet node action panel from the simulated node view: No action from current evidence, because the node names no repair and its health and measured budget provide no action" decoding="async" loading="lazy">
+          </a>
+          <figcaption class="pfig__cap">The quiet state on a node with nothing to fix: no fake recommendation, no empty card. It states that the node names no repair and its health and measured budget support no action. Simulated data.</figcaption>
+        </figure>
+
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">loaded models</h3>
+          </div>
+          <a class="pfig__zoom" href="../assets/img/sidekick-loaded-models.png" aria-label="Open the full-size simulated loaded models capture">
+            <img class="pfig__c pfig__c--smooth" src="../assets/img/sidekick-loaded-models.png" width="1052" height="270" alt="The loaded models table from the simulated node view: minilm and bge, each with requests per second, lifetime average latency, error rate and sessions busy over total" decoding="async" loading="lazy">
+          </a>
+          <figcaption class="pfig__cap">Both models on the simulated node: requests per second, lifetime average latency, error rate and sessions busy over total. Selecting a model expands its rates, percentile and lifetime cache evidence. Simulated data.</figcaption>
+        </figure>
+
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">completed requests</h3>
+          </div>
+          <a class="pfig__zoom" href="../assets/img/sidekick-completed-requests.png" aria-label="Open the full-size simulated completed requests capture">
+            <img class="pfig__c pfig__c--smooth" src="../assets/img/sidekick-completed-requests.png" width="1052" height="485" alt="The completed requests table from the simulated node view: newest 8 of 128 in a five-minute window, with time, latency, model and result, and no payloads" decoding="async" loading="lazy">
+          </a>
+          <figcaption class="pfig__cap">The newest eight of 128 simulated completed requests: time, latency, model and result, with no request payloads. Each row expands for cache path, text count and measured phases when the node attributes them. Simulated data.</figcaption>
+        </figure>
+
+        <figure class="pfig pfig--wide">
+          <div class="pfig__head">
+            <h3 class="pfig__t">where the time goes</h3>
+          </div>
+          <a class="pfig__zoom" href="../assets/img/sidekick-node-time.png" aria-label="Open the full-size simulated node composition">
+            <img class="pfig__c pfig__c--smooth" src="../assets/img/sidekick-node-time.png" width="1052" height="183" alt="A stacked bar titled Where the time goes from the simulated busiest node, splitting an executed request's mean time into dispatch wait, admission wait and inference run, with the cache-served share stated beside it" decoding="async" loading="lazy">
+          </a>
+          <figcaption class="pfig__cap">The demo's busiest node, executed requests only: dispatch wait, admission wait and inference run, with the share of lookups the cache served. The bar exists to separate a slow model from a queue. Simulated data.</figcaption>
+        </figure>
+      </div>
     </div></div>
   </section>
 

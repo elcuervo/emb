@@ -21,7 +21,7 @@ func TestHTTPReadOnlyAndBoundedViewers(t *testing.T) {
 	server := httptest.NewServer(m.handler())
 	defer server.Close()
 	client := server.Client()
-	for _, path := range []string{"/", "/api/snapshot", "/assets/app.js", "/health"} {
+	for _, path := range []string{"/", "/demo.html", "/api/snapshot", "/assets/app.js", "/assets/demo.js", "/health"} {
 		resp, err := client.Get(server.URL + path)
 		if err != nil {
 			t.Fatal(err)
@@ -35,7 +35,7 @@ func TestHTTPReadOnlyAndBoundedViewers(t *testing.T) {
 			t.Fatalf("unsafe GET %s", path)
 		}
 	}
-	for _, path := range []string{"/", "/api/snapshot", "/api/stream", "/assets/app.js", "/health"} {
+	for _, path := range []string{"/", "/demo.html", "/api/snapshot", "/api/stream", "/assets/app.js", "/assets/demo.js", "/health"} {
 		req, _ := http.NewRequest(http.MethodPost, server.URL+path, strings.NewReader("target=http://169.254.169.254"))
 		resp, err := client.Do(req)
 		if err != nil {
@@ -66,6 +66,44 @@ func TestHTTPReadOnlyAndBoundedViewers(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("unbounded SSE viewers: %d", resp.StatusCode)
+	}
+}
+
+func TestDemoPageIsLabelledAndSeparate(t *testing.T) {
+	spec, _ := embtop.ParseNodeSpec("127.0.0.1:6379")
+	m := newMonitor([]embtop.NodeSpec{spec}, "", false, "")
+	server := httptest.NewServer(m.handler())
+	defer server.Close()
+	client := server.Client()
+
+	get := func(path string) string {
+		resp, err := client.Get(server.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: %d", path, resp.StatusCode)
+		}
+		return string(body)
+	}
+
+	demo := get("/demo.html")
+	for _, want := range []string{`name="robots" content="noindex, nofollow"`, "Simulated fleet", "no node or monitor data is used", "assets/demo.js", "not a benchmark"} {
+		if !strings.Contains(demo, want) {
+			t.Fatalf("demo page is missing %q", want)
+		}
+	}
+	if strings.Contains(demo, "api/snapshot") || strings.Contains(demo, "api/stream") {
+		t.Fatal("demo page references the live data endpoints")
+	}
+	if live := get("/"); strings.Contains(live, "demo.js") {
+		t.Fatal("live page loads the demo source")
+	}
+	script := get("/assets/demo.js")
+	if strings.Contains(script, "api/snapshot") || strings.Contains(script, "api/stream") || strings.Contains(script, "new EventSource") || strings.Contains(script, "fetch(") {
+		t.Fatal("demo source reaches for the live data path")
 	}
 }
 

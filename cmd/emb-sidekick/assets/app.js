@@ -5,6 +5,13 @@
   const connection = document.getElementById('connection');
   const rangeButtons = document.querySelectorAll('[data-range]');
   const svgNS = 'http://www.w3.org/2000/svg';
+  // The page marker decides demo mode, not the generator: if demo.js fails to
+  // load, demo.html must report that instead of silently fetching live data.
+  const demoMode = document.body.classList.contains('demo');
+  const demo = demoMode ? window.sidekickDemo || null : null;
+  const demoCopy = demo && demo.copy ? demo.copy : {};
+  const sampleWord = demoMode ? 'simulated' : 'measured';
+  const percentileLabel = demoMode ? 'Simulated percentile' : 'Server percentile';
   const shortTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   let snapshot = null;
   let view = null;
@@ -49,6 +56,8 @@
     return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: size < 10 ? 1 : 0 }).format(size)} ${units[unit]}`;
   }
   function percent(value) { return measure(valid(value) ? value * 100 : null, '%'); }
+  function ratio(value) { return valid(value) ? new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(value) : 'Unavailable'; }
+  function axisNumber(value) { return valid(value) ? new Intl.NumberFormat(undefined, { maximumFractionDigits: Math.abs(value) < 10 ? 2 : 0 }).format(value) : 'Unavailable'; }
   function percentage(value) { return measure(value, '%'); }
   function stamp(value) {
     const time = typeof value === 'number' ? value : Date.parse(value);
@@ -99,7 +108,16 @@
   }
   function metric(label, value, note) {
     const cell = element('div', 'metric');
-    append(cell, element('span', 'label', label), element('strong', '', value));
+    const read = element('strong');
+    const text = String(value);
+    const cut = text.indexOf(' ');
+    const unit = cut > 0 ? text.slice(cut + 1) : '';
+    if (cut > 0 && /^[A-Za-zµ%/]+$/.test(unit)) {
+      read.append(element('span', 'metric-number', text.slice(0, cut)), document.createTextNode(' '), element('span', 'metric-unit', text.slice(cut + 1)));
+    } else {
+      read.textContent = text;
+    }
+    append(cell, element('span', 'label', label), read);
     if (note) cell.append(element('small', '', note));
     return cell;
   }
@@ -140,7 +158,7 @@
     svg.setAttribute('role', 'img');
     svg.setAttribute('aria-label', readings.length
       ? `Requests per second over the last ${windowMinutes} min. Latest ${rate(latest, 'req')}. Peak ${rate(Math.max(...readings), 'req')}.`
-      : `No measured requests per second in the last ${windowMinutes} min.`);
+      : `No ${sampleWord} requests per second in the last ${windowMinutes} min.`);
     if (!readings.length) return svg;
     const times = points.map(point => Date.parse(point.at));
     const max = Math.max(...readings) || 1;
@@ -223,7 +241,7 @@
       const value = values.length ? values[values.length - 1] : null;
       return `${field.label} ${display(value)}`;
     }).join(' · ');
-    const summary = count ? `${count} measured ${count === 1 ? 'sample' : 'samples'} · ${first} to ${last} local · ${latest}` : 'No measured samples in this window.';
+    const summary = count ? `${count} ${sampleWord} ${count === 1 ? 'sample' : 'samples'} · ${first} to ${last} local · ${latest}` : `No ${sampleWord} samples in this window.`;
     figure.append(element('p', 'chart-summary', summary));
     if (!readings.length) return figure;
     const svg = document.createElementNS(svgNS, 'svg');
@@ -247,7 +265,7 @@
     }
     [top, (top + bottom) / 2, bottom].forEach((row, index) => {
       svgItem('line', { class: 'gridline', x1: left, x2: right, y1: row, y2: row });
-      svgItem('text', { class: 'axis', x: left - 9, y: row + 4, 'text-anchor': 'end' }, number(max * (1 - index / 2)));
+      svgItem('text', { class: 'axis', x: left - 9, y: row + 4, 'text-anchor': 'end' }, axisNumber(max * (1 - index / 2)));
     });
     svgItem('text', { class: 'axis', x: left, y: 199 }, first);
     svgItem('text', { class: 'axis', x: right, y: 199, 'text-anchor': 'end' }, last);
@@ -306,24 +324,75 @@
   function tailSection(node, recent) {
     const rolling = eventP95(recent);
     const diagnostics = node.diagnostics || {};
-    const tail = section('Tail latency', 'Server percentiles, cache share and recent events');
-    tail.append(element('p', 'note', 'p50, p95 and p99 come from the node. The event figure is computed from measured request events. Executed percentiles cover requests that actually ran.'));
+    const tail = section('Tail latency', `${demo ? 'Simulated percentiles' : 'Server percentiles'}, cache share and recent events`);
+    tail.append(element('p', 'note', demo ? 'Percentiles are simulated for this demo fleet. The event figure covers the newest simulated request events.' : 'p50, p95 and p99 come from the node. The event figure is computed from measured request events. Executed percentiles cover requests that actually ran.'));
     const grid = element('div', 'stat-grid');
     append(grid,
-      stat('p50 latency', latency(node.p50_us), 'Server percentile'),
-      stat('p95 latency', latency(node.p95_us), 'Server percentile'),
-      stat('p99 latency', latency(node.p99_us), 'Server percentile'),
+      stat('p50 latency', latency(node.p50_us), percentileLabel),
+      stat('p95 latency', latency(node.p95_us), percentileLabel),
+      stat('p99 latency', latency(node.p99_us), percentileLabel),
       stat('p95 of recent events', rolling.count >= 10 ? latency(rolling.value) : 'Unavailable',
-        rolling.count >= 10 ? `p95 of the last ${number(rolling.count)} measured requests in ${windowMinutes} min` : `${number(rolling.count)} measured requests in ${windowMinutes} min; 10 needed`),
+        rolling.count >= 10 ? `p95 of the last ${number(rolling.count)} ${sampleWord} requests in ${windowMinutes} min` : `${number(rolling.count)} ${sampleWord} requests in ${windowMinutes} min; 10 needed`),
       stat('Cached share', valid(diagnostics.cached_pct) ? percentage(diagnostics.cached_pct) : 'Unavailable', 'Of attributed requests in window'),
       stat('Executed p50 / p95 / p99', `${latency(diagnostics.uncached_p50_us)} / ${latency(diagnostics.uncached_p95_us)} / ${latency(diagnostics.uncached_p99_us)}`, 'Requests that ran, not cache-served'),
       stat('Executed requests', number(diagnostics.uncached_n), 'Attributed requests that actually ran'));
     tail.append(grid);
     return tail;
   }
+  function pathSection(node) {
+    const diagnostics = node.diagnostics || {};
+    const models = Array.isArray(node.models) ? node.models : [];
+    let runs = 0, dispatch = 0, admit = 0, run = 0;
+    models.forEach(model => {
+      const means = model.diagnostics || {};
+      const count = valid(means.runs) ? means.runs : 0;
+      if (!count) return;
+      runs += count;
+      dispatch += (valid(means.dispatch_wait_mean_us) ? means.dispatch_wait_mean_us : 0) * count;
+      admit += (valid(means.admission_wait_mean_us) ? means.admission_wait_mean_us : 0) * count;
+      run += (valid(means.run_mean_us) ? means.run_mean_us : 0) * count;
+    });
+    const block = section('Where the time goes', `${demo ? 'Simulated ' : ''}mean per executed request · cache-served requests excluded`);
+    block.id = 'node-time';
+    const meanTotal = runs ? (dispatch + admit + run) / runs : 0;
+    if (!runs || !(meanTotal > 0)) {
+      block.append(warning('No per-run phase means in this window, so the composition is unavailable.'));
+      return block;
+    }
+    const parts = [
+      { kind: 'dispatch', label: 'Dispatch wait', value: dispatch / runs },
+      { kind: 'admit', label: 'Admission wait', value: admit / runs },
+      { kind: 'run', label: 'Inference run', value: run / runs }
+    ];
+    const bar = element('div', 'pathbar');
+    bar.setAttribute('role', 'img');
+    bar.setAttribute('aria-label', `Mean per executed request: ${parts.map(part => `${part.label} ${latency(part.value)}`).join(', ')}.`);
+    parts.forEach(part => {
+      const segment = element('span');
+      segment.dataset.kind = part.kind;
+      segment.style.width = `${Math.max(0, part.value / meanTotal * 100).toFixed(2)}%`;
+      segment.title = `${part.label} · ${latency(part.value)}`;
+      bar.append(segment);
+    });
+    const legend = element('div', 'pathlegend');
+    parts.forEach(part => {
+      const row = element('div');
+      const dot = element('span', 'pathlegend__dot');
+      dot.dataset.kind = part.kind;
+      append(row, dot, element('span', 'pathlegend__label', part.label), element('strong', '', latency(part.value)), element('small', '', percentage(part.value / meanTotal * 100)));
+      legend.append(row);
+    });
+    block.append(bar, legend);
+    if (valid(diagnostics.cached_pct)) {
+      block.append(element('p', 'note', `Cache served ${percentage(diagnostics.cached_pct)} of lookups; the bar covers the ${percentage(100 - diagnostics.cached_pct)} that ran.`));
+    } else {
+      block.append(element('p', 'note', 'The window did not report a cached share; the bar still covers executed requests only.'));
+    }
+    return block;
+  }
   function pressureSection(node) {
     const point = node.point || {};
-    const pressure = section('Cache, sessions and compute', 'Latest measured point');
+    const pressure = section('Cache, sessions and compute', `Latest ${sampleWord} point`);
     const rows = [];
     if (valid(point.cache_hit_rate)) {
       const hit = point.cache_hit_rate;
@@ -390,7 +459,6 @@
     const saturation = fleet.saturation || {};
     const skew = fleet.skew || {};
     const bindings = Array.isArray(fleet.bindings) ? fleet.bindings.filter(binding => binding && binding.resource) : [];
-    const first = fleet.first_node || null;
     const headRows = [];
     if (valid(headroom.pct)) headRows.push(['Fleet headroom', percentage(headroom.pct)]);
     if (valid(headroom.min_pct)) headRows.push(['Minimum node', `${percentage(headroom.min_pct)}${headroom.min_node ? ` · ${headroom.min_node}` : ''}`]);
@@ -403,7 +471,7 @@
     else if (valid(saturation.sessions_total)) satRows.push(['Sessions total', number(saturation.sessions_total)]);
     if (valid(saturation.nodes_reporting)) satRows.push(['Reporting nodes', number(saturation.nodes_reporting)]);
     const skewRows = [];
-    if (valid(skew.ratio)) skewRows.push(['Imbalance ratio', `${number(skew.ratio)}× peers`]);
+    if (valid(skew.ratio)) skewRows.push(['Imbalance ratio', `${ratio(skew.ratio)}× peers`]);
     if (valid(skew.max_share)) skewRows.push(['Largest share', percent(skew.max_share)]);
     if (skew.busiest) skewRows.push(['Busiest node', skew.busiest]);
     if (typeof skew.settled === 'boolean') skewRows.push(['Window', skew.settled ? 'Settled' : 'Collecting samples']);
@@ -412,7 +480,7 @@
       return [binding.resource, `${number(binding.count)} ${binding.count === 1 ? 'node' : 'nodes'}${names}`];
     });
     const hasSkew = fleet.skew && skewRows.length > 0;
-    if (!headRows.length && !satRows.length && !hasSkew && !bindingRows.length && !first) return null;
+    if (!headRows.length && !satRows.length && !hasSkew && !bindingRows.length) return null;
     const capacity = section('Fleet capacity', 'CPU-budget headroom, saturation, skew and bindings');
     const grid = element('div', 'detail-grid');
     if (headRows.length) {
@@ -435,31 +503,432 @@
       block.append(facts(skewRows));
       grid.append(block);
     }
-    if (bindingRows.length || first) {
+    if (bindingRows.length) {
       const block = element('div', 'detail-block');
-      block.append(element('h2', '', 'Bindings and first node'));
-      if (bindingRows.length) block.append(facts(bindingRows));
-      if (first) {
-        const name = first.name || first.id || 'First node';
-        const target = nodes.find(node => node.id === first.id);
-        const item = element(target ? 'button' : 'div', 'first-node');
-        if (target) {
-          item.type = 'button';
-          item.dataset.focusKey = `first-node-${first.id}`;
-          item.setAttribute('aria-label', `Open ${name}, the first node to inspect.`);
-        }
-        const detail = [first.action, first.phase, valid(first.share) ? `${percent(first.share)} of tail` : null].filter(Boolean).join(' · ');
-        append(item, element('span', 'row-name', name), element('span', 'row-sub', detail || 'Inspect first'));
-        if (target) {
-          item.addEventListener('click', () => { userNavigated = true; view = 'node'; nodeID = first.id; modelName = null; render(true); });
-        }
-        block.append(item);
-      }
+      block.append(element('h2', '', 'Bindings'));
+      block.append(facts(bindingRows));
       grid.append(block);
     }
     capacity.append(grid);
     return capacity;
   }
+  let graphCache = null;
+  const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+  function graphLabel(node, narrow) {
+    let text = (node.name || node.address || '').replace(/:\d+$/, '');
+    if (narrow && /^\d+\.\d+\.\d+\.\d+$/.test(text)) text = `…${text.split('.').slice(-2).join('.')}`;
+    return text;
+  }
+
+  function openNode(id) {
+    userNavigated = true;
+    view = 'node';
+    nodeID = id;
+    modelName = null;
+    render(true);
+  }
+
+  function trafficSparkline(history, first) {
+    const points = (Array.isArray(history) ? history : []).filter(point => valid(point?.req_rate)).slice(-300);
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('class', 'graph-peek__spark');
+    svg.setAttribute('viewBox', '0 0 340 46');
+    svg.setAttribute('role', 'img');
+    const values = points.map(point => point.req_rate);
+    const latest = values.length ? values[values.length - 1] : null;
+    const peak = values.length ? Math.max(...values) : null;
+    svg.setAttribute('aria-label', values.length ? `Requests per second over the last five minutes. Latest ${rate(latest, 'req')}. Peak ${rate(peak, 'req')}.` : 'No measured traffic in the last five minutes.');
+    if (values.length < 2) return svg;
+    const max = Math.max(...values, 1);
+    const step = 330 / (values.length - 1);
+    const x = index => 5 + index * step;
+    const y = value => 40 - (value / max) * 32;
+    const line = values.map((value, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(value).toFixed(1)}`).join(' ');
+    function add(tag, attrs) {
+      const item = document.createElementNS(svgNS, tag);
+      Object.entries(attrs).forEach(([name, value]) => item.setAttribute(name, value));
+      svg.append(item);
+      return item;
+    }
+    add('path', { class: 'graph-peek__area', d: `M5,42 ${line.replace(/^M/, 'L')} L${x(values.length - 1).toFixed(1)},42 Z` });
+    add('path', { class: 'graph-peek__trace', d: line, 'data-tone': first ? 'first' : 'base' });
+    add('circle', { class: 'graph-peek__dot', cx: x(values.length - 1), cy: y(latest), r: 2.5, 'data-tone': first ? 'first' : 'base' });
+    return svg;
+  }
+
+  function renderGraphPeek(cache) {
+    if (!cache.peek) return;
+    const part = cache.hoveredId ? cache.parts.find(item => item.id === cache.hoveredId) : null;
+    const node = part?.nodeData;
+    cache.peek.replaceChildren();
+    const head = element('div', 'graph-peek__head');
+    let spark, facts;
+    if (!node) {
+      head.append(element('span', 'graph-peek__idle', 'Hover or focus a node to see its last five minutes of traffic.'));
+      spark = trafficSparkline(null, false);
+      facts = 'Select a node to open its full view.';
+    } else {
+      const point = node.point || {};
+      const share = valid(cache.total) && cache.total > 0 && valid(point.req_rate) ? point.req_rate / cache.total : null;
+      append(head,
+        element('strong', 'graph-peek__name', node.name || node.address || 'Node'),
+        element('span', 'graph-peek__meta', `${rate(point.req_rate, 'req')} · ${share === null ? 'share unavailable' : percent(share)} · p95 ${latency(node.p95_us)}`));
+      spark = trafficSparkline(node.history, node.id === cache.firstId);
+      facts = `${(node.health || 'unknown').replaceAll('_', ' ')} · ${(node.state || 'starting').replaceAll('_', ' ')} · select to open`;
+    }
+    cache.peek.append(head, spark, element('p', 'graph-peek__facts', facts));
+  }
+
+  function showGraphPeek(id) {
+    if (!graphCache) return;
+    clearTimeout(graphCache.hoverTimer);
+    graphCache.hoveredId = id;
+    renderGraphPeek(graphCache);
+  }
+
+  function hideGraphPeek(id) {
+    if (!graphCache || graphCache.hoveredId !== id) return;
+    clearTimeout(graphCache.hoverTimer);
+    graphCache.hoverTimer = setTimeout(() => {
+      if (graphCache && graphCache.hoveredId === id) {
+        graphCache.hoveredId = null;
+        renderGraphPeek(graphCache);
+      }
+    }, 400);
+  }
+
+  function buildGraph(nodes, narrow, key) {
+    const width = narrow ? 380 : 720, height = narrow ? 380 : 360;
+    const cx = width / 2, cy = narrow ? 190 : 170, ring = narrow ? 105 : 120;
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('class', 'fleet-graph');
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', `Node graph. ${nodes.length} clickable nodes around the fleet total. Spoke width and mark size are each node's share of ${demo ? 'simulated ' : ''}requests; node fill is health, and the first node to inspect is drawn with an orange ring and lane. Choosing a node opens its view; the membership table carries the same rows.`);
+    function add(tag, attrs, text, parent = svg) {
+      const mark = document.createElementNS(svgNS, tag);
+      Object.entries(attrs).forEach(([name, value]) => mark.setAttribute(name, value));
+      if (text !== undefined) mark.textContent = text;
+      parent.append(mark);
+      return mark;
+    }
+    add('circle', { class: 'fleet-graph__ring', cx, cy, r: ring });
+    add('circle', { class: 'fleet-graph__hub', cx, cy, r: 46 });
+    add('text', { class: 'fleet-graph__meta', x: cx, y: cy - 19, 'text-anchor': 'middle' }, `${number(nodes.length)} nodes`);
+    const hubTotal = add('text', { class: 'fleet-graph__total', x: cx, y: cy + 3, 'text-anchor': 'middle' }, '');
+    add('text', { class: 'fleet-graph__meta', x: cx, y: cy + 21, 'text-anchor': 'middle' }, 'req/s');
+    const parts = nodes.map((node, index) => {
+      const angle = -Math.PI / 2 + index * 2 * Math.PI / nodes.length;
+      const group = add('g', { class: 'fleet-graph__node-group', role: 'button', tabindex: '0', 'aria-label': 'Open node' });
+      const spoke = add('line', { class: 'fleet-graph__spoke' }, undefined, group);
+      const hit = add('line', { class: 'fleet-graph__hit' }, undefined, group);
+      const flow = add('line', { class: 'fleet-graph__flow', 'stroke-dasharray': '3 9' }, undefined, group);
+      const packet = add('circle', { class: 'fleet-graph__packet', r: '2.2', opacity: '0' }, undefined, group);
+      const halo = add('circle', { class: 'fleet-graph__halo', opacity: '0' }, undefined, group);
+      const hitDot = add('circle', { class: 'fleet-graph__hit-dot' }, undefined, group);
+      const mark = add('circle', { class: 'fleet-graph__node' }, undefined, group);
+      const title = document.createElementNS(svgNS, 'title');
+      mark.append(title);
+      const label = add('text', { class: 'fleet-graph__label' }, undefined, group);
+      const cos = Math.cos(angle), sin = Math.sin(angle);
+      label.setAttribute('x', cx + cos * (ring + 34));
+      label.setAttribute('y', cy + sin * (ring + 34) + (sin > 0.35 ? 4 : sin < -0.35 ? -4 : 0));
+      label.setAttribute('text-anchor', cos > 0.35 ? 'start' : cos < -0.35 ? 'end' : 'middle');
+      label.textContent = graphLabel(node, narrow);
+      const part = { id: node.id, index, cos, sin, group, spoke, hit, hitDot, flow, packet, halo, mark, label, title, hot: false, nodeX: 0, nodeY: 0, radius: 5 };
+      group.addEventListener('click', () => openNode(part.id));
+      group.addEventListener('pointerenter', () => showGraphPeek(part.id));
+      group.addEventListener('focus', () => showGraphPeek(part.id));
+      group.addEventListener('pointerleave', () => hideGraphPeek(part.id));
+      group.addEventListener('blur', () => hideGraphPeek(part.id));
+      group.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          openNode(part.id);
+        }
+      });
+      return part;
+    });
+    return { key, narrow, svg, parts, hubTotal, cx, cy, ring, raf: 0, hotIndex: -1, visible: true, observer: null, peek: null, hoveredId: null, hoverTimer: null, total: 0, firstId: null };
+  }
+
+  function updateGraph(cache, fleet, nodes) {
+    const total = fleet.req_rate;
+    const shares = nodes.map(node => valid(total) && total > 0 && valid(node.point?.req_rate) && ['connected', 'idle'].includes(node.state) ? node.point.req_rate / total : null);
+    const maxShare = Math.max(...shares.filter(valid), 0.0001);
+    const first = fleet.first_node;
+    cache.hubTotal.textContent = number(total);
+    nodes.forEach((node, index) => {
+      const part = cache.parts[index];
+      const share = shares[index];
+      const lost = share === null;
+      const radius = lost ? 5 : 5 + (share / maxShare) * 13;
+      const width = 1.2 + (lost ? 0 : share / maxShare) * 7;
+      const nx = cache.cx + part.cos * cache.ring, ny = cache.cy + part.sin * cache.ring;
+      const hot = Boolean(first && (node.name === first.name || node.id === first.id));
+      part.mark.setAttribute('cx', nx);
+      part.mark.setAttribute('cy', ny);
+      part.mark.setAttribute('r', radius);
+      part.spoke.setAttribute('x1', cache.cx + part.cos * 51);
+      part.spoke.setAttribute('y1', cache.cy + part.sin * 51);
+      part.spoke.setAttribute('x2', cache.cx + part.cos * (cache.ring - radius - 3));
+      part.spoke.setAttribute('y2', cache.cy + part.sin * (cache.ring - radius - 3));
+      part.spoke.setAttribute('stroke-width', width.toFixed(1));
+      part.spoke.classList.toggle('fleet-graph__spoke--lost', lost);
+      part.hit.setAttribute('x1', cache.cx + part.cos * 81);
+      part.hit.setAttribute('y1', cache.cy + part.sin * 81);
+      part.hit.setAttribute('x2', cache.cx + part.cos * (cache.ring - radius - 3));
+      part.hit.setAttribute('y2', cache.cy + part.sin * (cache.ring - radius - 3));
+      part.flow.setAttribute('x1', nx - part.cos * (radius + 3));
+      part.flow.setAttribute('y1', ny - part.sin * (radius + 3));
+      part.flow.setAttribute('x2', cache.cx + part.cos * 51);
+      part.flow.setAttribute('y2', cache.cy + part.sin * 51);
+      part.flow.setAttribute('stroke-width', Math.max(1, width * 0.45).toFixed(1));
+      part.flow.style.display = lost ? 'none' : '';
+      part.packet.setAttribute('r', (lost ? 0 : 1.8 + (share / maxShare) * 1.6).toFixed(1));
+      part.packet.setAttribute('opacity', lost ? '0' : '1');
+      part.packet.dataset.tone = hot ? 'hot' : 'base';
+      part.nodeX = nx;
+      part.nodeY = ny;
+      part.radius = radius;
+      part.hitDot.setAttribute('cx', nx);
+      part.hitDot.setAttribute('cy', ny);
+      part.hitDot.setAttribute('r', radius + 8);
+      part.halo.setAttribute('cx', nx);
+      part.halo.setAttribute('cy', ny);
+      part.halo.setAttribute('r', radius + 5);
+      part.halo.setAttribute('opacity', hot ? '0.55' : '0');
+      const labelText = graphLabel(node, cache.narrow);
+      part.label.textContent = hot && !cache.narrow ? `${labelText} · inspect first` : labelText;
+      part.group.dataset.focusKey = `graph-node-${node.id}`;
+      part.group.setAttribute('aria-label', `Open ${node.name || node.address}. State ${(node.state || 'starting').replaceAll('_', ' ')}. ${rate(node.point?.req_rate, 'req')}. ${lost ? 'Share unavailable' : `${percent(share)} of requests`}.${hot ? ' First node to inspect.' : ''}`);
+      part.hot = hot;
+      part.mark.dataset.health = severity(node.health);
+      if (['connected', 'idle'].includes(node.state)) delete part.mark.dataset.state;
+      else part.mark.dataset.state = 'lost';
+      delete part.mark.dataset.tone;
+      [part.spoke, part.flow].forEach(mark => {
+        if (hot) mark.dataset.tone = 'hot'; else delete mark.dataset.tone;
+      });
+      part.label.classList.toggle('fleet-graph__label--hot', hot);
+      part.title.textContent = `${node.name || node.address} · ${lost ? 'share unavailable' : `${percent(share)} of requests`} · ${(node.health || 'unknown').replaceAll('_', ' ')}`;
+      part.nodeData = node;
+    });
+    cache.hotIndex = nodes.findIndex(node => Boolean(first && (node.name === first.name || node.id === first.id)));
+    cache.total = total;
+    cache.firstId = first?.id || null;
+    if (cache.hoveredId) renderGraphPeek(cache);
+  }
+
+  function graphStill(cache) {
+    cache.parts.forEach(part => {
+      part.flow.setAttribute('stroke-dashoffset', '0');
+      part.packet.setAttribute('opacity', '0');
+    });
+    if (cache.hotIndex >= 0) cache.parts[cache.hotIndex].halo.setAttribute('opacity', '0.55');
+  }
+
+  function graphPulse(cache) {
+    if (motionQuery.matches || !cache.svg.isConnected || cache.visible === false) {
+      cache.raf = 0;
+      graphStill(cache);
+      return;
+    }
+    const now = performance.now();
+    const period = 12;
+    cache.parts.forEach(part => {
+      const offset = -((now / 1000 * 7) + part.index * (period / cache.parts.length)) % period;
+      part.flow.setAttribute('stroke-dashoffset', offset.toFixed(2));
+      if (!part.packet.getAttribute('r') || part.packet.getAttribute('r') === '0') return;
+      const travel = (now / 2400 + part.index * 0.11) % 1;
+      const startX = part.nodeX - part.cos * (part.radius + 3);
+      const startY = part.nodeY - part.sin * (part.radius + 3);
+      const endX = cache.cx + part.cos * 51;
+      const endY = cache.cy + part.sin * 51;
+      part.packet.setAttribute('cx', (startX + (endX - startX) * travel).toFixed(1));
+      part.packet.setAttribute('cy', (startY + (endY - startY) * travel).toFixed(1));
+      part.packet.setAttribute('opacity', (Math.sin(Math.PI * travel) * 0.95).toFixed(2));
+    });
+    if (cache.hotIndex >= 0) {
+      const hot = cache.parts[cache.hotIndex];
+      const pulse = 0.5 + 0.5 * Math.sin(now / 520);
+      hot.halo.setAttribute('opacity', (0.25 + pulse * 0.4).toFixed(2));
+      hot.halo.setAttribute('r', (Number(hot.mark.getAttribute('r')) + 4 + pulse * 2.5).toFixed(1));
+    }
+    cache.raf = requestAnimationFrame(() => graphPulse(cache));
+  }
+
+  function startGraph(cache) {
+    if (cache.visible === false) return;
+    if (motionQuery.matches) {
+      if (cache.raf) cancelAnimationFrame(cache.raf);
+      cache.raf = 0;
+      graphStill(cache);
+      return;
+    }
+    if (cache.raf) return;
+    cache.raf = requestAnimationFrame(() => graphPulse(cache));
+  }
+
+  function observeGraph(cache) {
+    if (cache.observer) return;
+    cache.observer = new IntersectionObserver(entries => {
+      const visible = entries.some(entry => entry.isIntersecting);
+      cache.visible = visible;
+      if (visible) startGraph(cache);
+      else if (cache.raf) {
+        cancelAnimationFrame(cache.raf);
+        cache.raf = 0;
+      }
+    });
+    cache.observer.observe(cache.svg);
+  }
+
+  motionQuery.addEventListener('change', () => {
+    if (!graphCache) return;
+    if (motionQuery.matches) startGraph(graphCache);
+    else if (graphCache.svg.isConnected) startGraph(graphCache);
+  });
+
+  function fleetGraph(fleet, nodes) {
+    const narrow = window.matchMedia('(max-width: 640px)').matches;
+    const key = `${narrow}:${nodes.map(node => node.id).join('|')}`;
+    if (!graphCache || graphCache.key !== key) {
+      if (graphCache) {
+        if (graphCache.raf) cancelAnimationFrame(graphCache.raf);
+        if (graphCache.observer) graphCache.observer.disconnect();
+      }
+      graphCache = buildGraph(nodes, narrow, key);
+    }
+    updateGraph(graphCache, fleet, nodes);
+    const block = section('Node graph', `${nodes.length} nodes · ${demo ? 'simulated ' : ''}share · orange ring = inspect first`);
+    block.id = 'node-graph';
+    block.append(graphCache.svg);
+    block.append(element('p', 'note', 'Each node sits on the ring with one spoke to the fleet total. A wider spoke and larger mark mean a larger share. Node fill is health; the first node to inspect carries the orange ring and lane, and its traffic pulses brightest. Choose a node here or in the membership table below to open its view.'));
+    if (!graphCache.peek) {
+      graphCache.peek = element('div', 'graph-peek');
+      graphCache.peek.setAttribute('role', 'status');
+      graphCache.peek.setAttribute('aria-live', 'polite');
+    }
+    block.append(graphCache.peek);
+    renderGraphPeek(graphCache);
+    observeGraph(graphCache);
+    startGraph(graphCache);
+    return block;
+  }
+
+  function nodeAction(node) {
+    const advice = node.advice;
+    if (!advice) {
+      const quiet = element('section', 'action');
+      quiet.id = 'node-action';
+      quiet.dataset.tone = 'quiet';
+      quiet.append(element('h2', '', 'No action from current evidence'));
+      quiet.append(element('p', 'action__text', 'The node names no repair. Its health and measured budget provide no action.'));
+      return quiet;
+    }
+    const diagnostics = node.diagnostics || {};
+    const block = element('section', 'action');
+    block.id = 'node-action';
+    const head = element('div', 'action__head');
+    head.append(element('h2', '', 'What to do'));
+    const cpuBound = (valid(diagnostics.cpu_admission_timeouts) && diagnostics.cpu_admission_timeouts > 0) ||
+      (valid(node.headroom_pct) && node.headroom_pct < 15);
+    head.append(element('span', 'action__tag', cpuBound ? 'CPU budget' : 'node advice'));
+    block.append(head, element('p', 'action__text', String(advice)));
+    const foot = element('div', 'action__foot');
+    const facts = [];
+    if (valid(node.headroom_pct)) facts.push(`Headroom ${percentage(node.headroom_pct)}`);
+    if (valid(diagnostics.cpu_admission_timeouts)) facts.push(`${number(diagnostics.cpu_admission_timeouts)} admission timeouts`);
+    if (valid(node.p95_us)) facts.push(`p95 ${latency(node.p95_us)}`);
+    if (facts.length) foot.append(element('span', 'action__why', facts.join(' · ')));
+    block.append(foot);
+    return block;
+  }
+
+  function healthLegend() {
+    const legend = element('div', 'legend');
+    legend.id = 'health-legend';
+    legend.setAttribute('aria-label', 'Colour legend');
+    [
+      ['healthy', 'Healthy'],
+      ['degraded', 'Degraded'],
+      ['critical', 'Critical'],
+      ['lost', 'Lost'],
+      ['ring', 'Inspect first']
+    ].forEach(([tone, label]) => {
+      const item = element('span', 'legend__item');
+      const dot = element('span', 'legend__dot');
+      dot.dataset.tone = tone;
+      append(item, dot, element('span', '', label));
+      legend.append(item);
+    });
+    return legend;
+  }
+
+  function fleetAction(fleet, nodes) {
+    const first = fleet.first_node;
+    const text = fleet.advice;
+    const bindings = Array.isArray(fleet.bindings) ? fleet.bindings.filter(binding => binding && binding.resource) : [];
+    if (!text && !first && !bindings.length) {
+      const quiet = element('section', 'action');
+      quiet.id = 'fleet-action';
+      quiet.dataset.tone = 'quiet';
+      quiet.append(element('h2', '', 'No action from current evidence'));
+      quiet.append(element('p', 'action__text', 'Every reporting node is inside its budget and no resource binds. This panel changes when the evidence does.'));
+      return quiet;
+    }
+    const block = element('section', 'action');
+    block.id = 'fleet-action';
+    const head = element('div', 'action__head');
+    head.append(element('h2', '', 'What to do'));
+    const resource = bindings.length ? bindings.map(binding => binding.resource.replaceAll('_', ' ')).join(' + ') : (first?.action || 'action');
+    head.append(element('span', 'action__tag', resource));
+    block.append(head);
+    block.append(element('p', 'action__text', text || `Inspect ${first?.name || 'the first node'} first.`));
+    if (first) {
+      const foot = element('div', 'action__foot');
+      const button = element('button', 'action__button', `Inspect ${first.name || first.id}`);
+      button.type = 'button';
+      button.addEventListener('click', () => openNode(first.id));
+      const why = [first.action, first.phase, valid(first.share) ? `${percent(first.share)} of tail` : null].filter(Boolean).join(' · ');
+      append(foot, button, element('span', 'action__why', why || 'Open the node named first'));
+      block.append(foot);
+    }
+    return block;
+  }
+
+  function loadBar(fleet, nodes) {
+    const total = fleet.req_rate;
+    if (!valid(total) || total <= 0) return null;
+    const measured = nodes.filter(node => valid(node.point?.req_rate) && ['connected', 'idle'].includes(node.state));
+    if (!measured.length) return null;
+    const first = fleet.first_node;
+    const block = section('Load distribution', `${measured.length} of ${nodes.length} nodes · fill is health · stripe is inspect first`);
+    block.id = 'load-distribution';
+    const bar = element('div', 'loadbar');
+    bar.setAttribute('role', 'img');
+    bar.setAttribute('aria-label', `Request share by node: ${measured.map(node => `${node.name || node.address} ${percent(node.point.req_rate / total)}`).join(', ')}.`);
+    measured.forEach(node => {
+      const share = node.point.req_rate / total;
+      const segment = element('span', 'loadbar__seg');
+      segment.style.width = `${Math.max(0, share * 100).toFixed(2)}%`;
+      segment.dataset.health = severity(node.health);
+      if (first && (node.id === first.id || node.name === first.name)) segment.dataset.first = 'true';
+      segment.title = `${node.name || node.address} · ${percent(share)} · ${(node.health || 'unknown').replaceAll('_', ' ')}`;
+      bar.append(segment);
+    });
+    block.append(bar);
+    const foot = element('div', 'loadbar__foot');
+    const target = first ? measured.find(node => node.id === first.id || node.name === first.name) : null;
+    if (target) foot.append(element('span', 'loadbar__first', `Inspect first: ${target.name || target.address} · ${percent(target.point.req_rate / total)}`));
+    const lost = nodes.length - measured.length;
+    if (lost > 0) foot.append(element('span', 'loadbar__lost', `${number(lost)} ${lost === 1 ? 'node' : 'nodes'} carry no measured share`));
+    block.append(foot);
+    return block;
+  }
+
   function fleetView(fleet, nodes) {
     const content = document.createDocumentFragment();
     content.append(hero([
@@ -468,7 +937,7 @@
       metric('p95 latency', latency(fleet.p95_us), 'Recent completed requests'),
       metric('Nodes', number(fleet.discovered), 'Discovered members')
     ], fleet.history));
-    content.append(titleBand('Fleet overview', 'Every discovered node. Select a row to inspect its measured history.', fleet.health, fleet.reason || snapshot.error, [
+    content.append(titleBand('Fleet overview', demo ? (demoCopy.fleetDescription || 'Simulated fleet. Every figure is generated in your browser.') : 'Every discovered node. Select a row to inspect its measured history.', fleet.health, fleet.reason || snapshot.error, [
       ['Membership', `${number(fleet.discovered)} discovered · ${number(fleet.active_nodes)} active · ${number(fleet.idle)} idle`],
       ['Orphaned', number(fleet.orphaned)],
       ['Snapshot', `${stamp(snapshot.at)} local`]
@@ -480,10 +949,14 @@
       metric('Connections', number(fleet.conns), 'Open client connections'),
       metric('Unreachable / stale', valid(fleet.unreachable) && valid(fleet.stale) ? `${number(fleet.unreachable)} / ${number(fleet.stale)}` : 'Unavailable', 'Lost capacity'));
     content.append(capacity);
-    if (fleet.advice) content.append(advice(fleet.advice));
+    content.append(fleetAction(fleet, nodes));
+    content.append(fleetGraph(fleet, nodes));
+    content.append(healthLegend());
+    const distribution = loadBar(fleet, nodes);
+    if (distribution) content.append(distribution);
     const capacitySection = fleetCapacity(fleet, nodes);
     if (capacitySection) content.append(capacitySection);
-    const trends = section('Fleet history', `${windowMinutes} min window · measured points only`);
+    const trends = section('Fleet history', `${windowMinutes} min window · ${sampleWord} points only`);
     const graph = element('div', 'chart-grid');
     append(graph,
       chart('Request throughput', fleet.history, [{ key: 'req_rate', label: 'Requests/s' }], 'req/s', value => rate(value, 'req')),
@@ -493,11 +966,12 @@
       graph.append(chart('CPU-budget headroom', fleet.history, [{ key: 'headroom_pct', label: 'Headroom' }], '%', percentage));
     }
     if (historyHas(fleet.history, 'imbalance_ratio')) {
-      graph.append(chart('Request-share skew', fleet.history, [{ key: 'imbalance_ratio', label: 'Imbalance ratio' }], '×', value => `${number(value)}×`));
+      graph.append(chart('Request-share skew', fleet.history, [{ key: 'imbalance_ratio', label: 'Imbalance ratio' }], '×', value => `${ratio(value)}×`));
     }
     trends.append(graph);
     content.append(trends);
     const membership = section('Fleet membership', `${nodes.length} ${nodes.length === 1 ? 'node' : 'nodes'} · discovery order`);
+    membership.id = 'fleet-membership';
     if (!nodes.length) membership.append(warning('No nodes discovered yet. Check configured targets and DNS; discovery continues automatically.'));
     else {
       const table = element('div', 'table fleet-table');
@@ -509,6 +983,7 @@
         const state = node.state || 'starting';
         const name = node.name || node.address || 'Unnamed node';
         const signals = Array.isArray(node.signals) ? node.signals.filter(Boolean) : [];
+        const isFirst = fleet.first_node && (node.id === fleet.first_node.id || node.name === fleet.first_node.name);
         const row = element('button', 'node-row');
         row.type = 'button';
         row.dataset.focusKey = `node-${node.id}`;
@@ -517,11 +992,14 @@
           `State ${state.replaceAll('_', ' ')}.`,
           `Requests ${rate(node.point?.req_rate, 'req')}.`,
           `p95 ${latency(node.p95_us)}.`,
+          isFirst ? 'First node to inspect.' : null,
           node.reason && node.reason !== 'Connected' ? `Reason ${node.reason}.` : null,
           signals.length ? `Signals ${signals.join(', ')}.` : null
         ].filter(Boolean).join(' '));
         const identity = element('span');
-        append(identity, element('span', 'row-name', name), element('span', 'row-sub', `${node.address || 'Address unavailable'}${node.orphaned ? ' · orphaned' : ''}`));
+        append(identity, element('span', 'row-name', name));
+        if (isFirst) identity.append(element('span', 'row-first', 'Inspect first'));
+        identity.append(element('span', 'row-sub', `${node.address || 'Address unavailable'}${node.orphaned ? ' · orphaned' : ''}`));
         if (node.reason && node.reason !== 'Connected') identity.append(element('span', 'row-sub', `Reason: ${node.reason}`));
         if (signals.length) identity.append(element('span', 'row-sub', `Signals: ${signals.join(' · ')}`));
         const reach = element('span', 'row-value');
@@ -530,7 +1008,7 @@
         append(reach, element('span', 'cell-label', 'Reachability'), badge(node.health), pill);
         append(row, identity, reach,
           rowCell('Requests', rate(node.point?.req_rate, 'req'), 'row-value'),
-          rowCell('Share of measured requests', valid(total) && total > 0 && ['connected', 'idle'].includes(node.state) && valid(node.point?.req_rate) ? percent(node.point.req_rate / total) : 'Unavailable', 'row-value'),
+          rowCell(`Share of ${sampleWord} requests`, valid(total) && total > 0 && ['connected', 'idle'].includes(node.state) && valid(node.point?.req_rate) ? percent(node.point.req_rate / total) : 'Unavailable', 'row-value'),
           rowCell('p95 latency', latency(node.p95_us), 'row-value'),
           rowCell('CPU usage', percentage(node.point?.cpu_pct), 'row-value'),
           rowCell('Cache hit ratio', percentage(node.point?.cache_hit_rate), 'row-value'),
@@ -550,7 +1028,7 @@
     append(head, element('h2', '', model.name || 'Unnamed model'), element('p', 'meta', [model.status, valid(model.dim) ? `${number(model.dim)} dimensions` : null, model.pooling, model.quantization].filter(Boolean).join(' · ') || 'Identity unavailable'));
     detail.append(head);
     const metrics = element('div', 'metric-line');
-    append(metrics, metric('Requests/s', rate(model.point?.req_rate, 'req'), 'Model throughput'), metric('Tokens/s', rate(model.point?.tok_rate, 'tok'), 'Model throughput'), metric('Lifetime average latency', latency(model.point?.avg_latency_us), 'All completed requests'), metric('Error rate', rate(model.point?.err_rate, 'err'), 'Measured model errors'));
+    append(metrics, metric('Requests/s', rate(model.point?.req_rate, 'req'), 'Model throughput'), metric('Tokens/s', rate(model.point?.tok_rate, 'tok'), 'Model throughput'), metric('Lifetime average latency', latency(model.point?.avg_latency_us), 'All completed requests'), metric('Error rate', rate(model.point?.err_rate, 'err'), `${demo ? 'Simulated' : 'Measured'} model errors`));
     detail.append(metrics);
     const plots = element('div', 'chart-grid');
     append(plots,
@@ -586,15 +1064,16 @@
     return detail;
   }
   function advice(text) {
-    const line = element('p', 'advice');
-    append(line, element('strong', '', 'Suggested check'), document.createTextNode(` ${String(text)}`));
-    return line;
+    const block = element('div', 'advice');
+    append(block, element('span', 'advice__label', 'Suggested action'), element('p', 'advice__text', String(text)));
+    return block;
   }
   const EVENTS_SHOWN = 8;
   function eventView(recent) {
     const shown = recent.slice(0, EVENTS_SHOWN);
     const meta = `${shown.length < recent.length ? `Newest ${shown.length} of ${number(recent.length)}` : `Newest ${shown.length}`} · ${windowMinutes} min window · no payloads`;
     const list = section('Completed requests', meta);
+    list.id = 'completed-requests';
     list.classList.add('events');
     if (!shown.length) { list.append(warning('No completed requests in this window.')); return list; }
     const table = element('div', 'table');
@@ -634,12 +1113,12 @@
     content.append(hero([
       metric('Requests/s', rate(point.req_rate, 'req'), 'Node total'),
       metric('Tokens/s', rate(point.tok_rate, 'tok'), 'Node total'),
-      metric('Error rate', rate(point.err_rate, 'err'), 'Measured failures'),
+      metric('Error rate', rate(point.err_rate, 'err'), `${demo ? 'Simulated' : 'Measured'} failures`),
       metric('Active requests', number(point.active), 'In flight now')
     ], node.history));
     content.append(titleBand(node.name || node.address || 'Unnamed node', `${node.address || 'Address unavailable'} · ${node.orphaned ? 'orphaned peer · ' : ''}${(node.state || 'starting').replaceAll('_', ' ')}`, node.health, node.reason, [
       ['Last success', node.last_ok ? `${stamp(node.last_ok)} local · ${timeAgo(node.last_ok)}` : 'No successful sample'],
-      ['Sample', point.at ? `${stamp(point.at)} local` : 'No measured point']
+      ['Sample', point.at ? `${stamp(point.at)} local` : `No ${sampleWord} point`]
     ]));
     const secondary = element('div', 'metric-line');
     append(secondary,
@@ -648,9 +1127,11 @@
       metric('Connections', number(point.conns), 'Open client connections'),
       metric('Uptime', valid(point.uptime_secs) ? `${number(point.uptime_secs / 60)} min` : 'Unavailable', 'Since process start'));
     content.append(secondary);
+    content.append(nodeAction(node));
     content.append(pressureSection(node));
     content.append(tailSection(node, recent));
-    const traffic = section('Traffic history', `${windowMinutes} min window · measured points only`);
+    content.append(pathSection(node));
+    const traffic = section('Traffic history', `${windowMinutes} min window · ${sampleWord} points only`);
     const charts = element('div', 'chart-grid');
     append(charts,
       chart('Requests', node.history, [{ key: 'req_rate', label: 'Requests/s' }], 'req/s', value => rate(value, 'req')),
@@ -694,13 +1175,13 @@
     if (valid(node.headroom_pct)) computeFacts.push(['CPU-budget headroom', percentage(node.headroom_pct)]);
     const compute = element('div', 'detail-block');
     append(compute, element('h2', '', 'Compute budget'), facts(computeFacts));
-    if (node.advice) compute.append(advice(node.advice));
     append(signalsBlock, service, compute);
     const gateBlock = diagnosticsSection(node);
     if (gateBlock) signalsBlock.append(gateBlock);
     content.append(signalsBlock);
     const models = Array.isArray(node.models) ? node.models : [];
     const modelSection = section('Loaded models', `${models.length} ${models.length === 1 ? 'model' : 'models'}`);
+    modelSection.id = 'loaded-models';
     if (!models.length) modelSection.append(warning('No models reported by this node.'));
     else {
       const table = element('div', 'table');
@@ -756,6 +1237,24 @@
     }
   }
   function updateConnection() {
+    if (demoMode) {
+      const text = demo ? demoCopy.status || 'Demo · simulated measurements' : 'Demo generator unavailable';
+      if (text !== lastStatus) {
+        const ageText = element('span', 'age');
+        ageText.setAttribute('aria-hidden', 'true');
+        connection.replaceChildren(document.createTextNode(text), ageText);
+        connection.dataset.state = demo ? 'demo' : 'error';
+        lastStatus = text;
+      }
+      const age = connection.querySelector('.age');
+      if (age) age.textContent = snapshot?.at ? `· simulated ${timeAgo(snapshot.at)}` : '';
+      const demoBanner = document.getElementById('freshness');
+      if (demoBanner) {
+        demoBanner.textContent = demoCopy.freshness || 'Simulated demo · every number is generated in the browser · no node is contacted.';
+        demoBanner.hidden = false;
+      }
+      return;
+    }
     const sampleAt = Date.parse(snapshot?.at);
     const old = lastReceived && Date.now() - lastReceived > 5000;
     const sourceOld = Number.isFinite(sampleAt) && Date.now() - sampleAt > 5000;
@@ -801,20 +1300,29 @@
     rangeButtons.forEach(option => option.setAttribute('aria-pressed', String(option === button)));
     render();
   }));
-  fetch('api/snapshot', { headers: { Accept: 'application/json' } })
-    .then(response => { if (!response.ok) throw Error('Snapshot unavailable'); return response.json(); })
-    .then(data => { if (!snapshot || Date.parse(data.at) >= Date.parse(snapshot.at)) receive(data, false); })
-    .catch(() => { fetchError = true; if (!snapshot) main.replaceChildren(append(element('section', 'waiting'), element('h1', '', 'Cannot reach the monitor.'), element('p', '', 'The first snapshot is unavailable. Keep this page open; the live stream will reconnect automatically.'))); updateConnection(); });
-  if (typeof EventSource === 'undefined') {
-    streamError = true;
-    updateConnection();
+  if (demoMode) {
+    if (demo) {
+      demo.start(receive);
+    } else {
+      main.replaceChildren(append(element('section', 'waiting'), element('h1', '', 'The demo generator did not load.'), element('p', '', 'This page simulates a fleet in the browser. Reload to try again.')));
+      updateConnection();
+    }
   } else {
-    const source = new EventSource('api/stream');
-    source.onmessage = event => {
-      try { receive(JSON.parse(event.data), true); }
-      catch (_) { streamError = true; updateConnection(); }
-    };
-    source.onerror = () => { streamError = true; updateConnection(); };
+    fetch('api/snapshot', { headers: { Accept: 'application/json' } })
+      .then(response => { if (!response.ok) throw Error('Snapshot unavailable'); return response.json(); })
+      .then(data => { if (!snapshot || Date.parse(data.at) >= Date.parse(snapshot.at)) receive(data, false); })
+      .catch(() => { fetchError = true; if (!snapshot) main.replaceChildren(append(element('section', 'waiting'), element('h1', '', 'Cannot reach the monitor.'), element('p', '', 'The first snapshot is unavailable. Keep this page open; the live stream will reconnect automatically.'))); updateConnection(); });
+    if (typeof EventSource === 'undefined') {
+      streamError = true;
+      updateConnection();
+    } else {
+      const source = new EventSource('api/stream');
+      source.onmessage = event => {
+        try { receive(JSON.parse(event.data), true); }
+        catch (_) { streamError = true; updateConnection(); }
+      };
+      source.onerror = () => { streamError = true; updateConnection(); };
+    }
   }
   setInterval(() => {
     updateConnection();
