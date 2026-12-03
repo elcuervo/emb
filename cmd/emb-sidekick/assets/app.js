@@ -5,10 +5,13 @@
   const connection = document.getElementById('connection');
   const rangeButtons = document.querySelectorAll('[data-range]');
   const svgNS = 'http://www.w3.org/2000/svg';
-  const demo = window.sidekickDemo || null;
+  // The page marker decides demo mode, not the generator: if demo.js fails to
+  // load, demo.html must report that instead of silently fetching live data.
+  const demoMode = document.body.classList.contains('demo');
+  const demo = demoMode ? window.sidekickDemo || null : null;
   const demoCopy = demo && demo.copy ? demo.copy : {};
-  const sampleWord = demo ? 'simulated' : 'measured';
-  const percentileLabel = demo ? 'Simulated percentile' : 'Server percentile';
+  const sampleWord = demoMode ? 'simulated' : 'measured';
+  const percentileLabel = demoMode ? 'Simulated percentile' : 'Server percentile';
   const shortTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   let snapshot = null;
   let view = null;
@@ -477,7 +480,7 @@
       return [binding.resource, `${number(binding.count)} ${binding.count === 1 ? 'node' : 'nodes'}${names}`];
     });
     const hasSkew = fleet.skew && skewRows.length > 0;
-    if (!headRows.length && !satRows.length && !hasSkew && !bindingRows.length && !first) return null;
+    if (!headRows.length && !satRows.length && !hasSkew && !bindingRows.length) return null;
     const capacity = section('Fleet capacity', 'CPU-budget headroom, saturation, skew and bindings');
     const grid = element('div', 'detail-grid');
     if (headRows.length) {
@@ -1234,13 +1237,13 @@
     }
   }
   function updateConnection() {
-    if (demo) {
-      const text = demoCopy.status || 'Demo · simulated measurements';
+    if (demoMode) {
+      const text = demo ? demoCopy.status || 'Demo · simulated measurements' : 'Demo generator unavailable';
       if (text !== lastStatus) {
         const ageText = element('span', 'age');
         ageText.setAttribute('aria-hidden', 'true');
         connection.replaceChildren(document.createTextNode(text), ageText);
-        connection.dataset.state = 'demo';
+        connection.dataset.state = demo ? 'demo' : 'error';
         lastStatus = text;
       }
       const age = connection.querySelector('.age');
@@ -1297,8 +1300,13 @@
     rangeButtons.forEach(option => option.setAttribute('aria-pressed', String(option === button)));
     render();
   }));
-  if (demo) {
-    demo.start(receive);
+  if (demoMode) {
+    if (demo) {
+      demo.start(receive);
+    } else {
+      main.replaceChildren(append(element('section', 'waiting'), element('h1', '', 'The demo generator did not load.'), element('p', '', 'This page simulates a fleet in the browser. Reload to try again.')));
+      updateConnection();
+    }
   } else {
     fetch('api/snapshot', { headers: { Accept: 'application/json' } })
       .then(response => { if (!response.ok) throw Error('Snapshot unavailable'); return response.json(); })
