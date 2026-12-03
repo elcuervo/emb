@@ -178,6 +178,17 @@ SERVED = frozenset(
         "assets/img/og.png",
         "assets/img/sidekick-head.png",
         "assets/img/sidekick-fleet.png",
+        "assets/img/sidekick-cluster-demo.png",
+        "assets/img/sidekick-action-panel.png",
+        "assets/img/sidekick-cluster-graph.png",
+        "assets/img/sidekick-load-distribution.png",
+        "assets/img/sidekick-membership-table.png",
+        "assets/img/sidekick-node-time.png",
+        "assets/img/sidekick-node-full.png",
+        "assets/img/sidekick-node-action.png",
+        "assets/img/sidekick-node-action-quiet.png",
+        "assets/img/sidekick-loaded-models.png",
+        "assets/img/sidekick-completed-requests.png",
         "assets/img/speckle.svg",
     }
 )

@@ -136,6 +136,10 @@ func (m *monitor) handler() http.Handler {
 	if err != nil {
 		panic(err)
 	}
+	demoPage, err := assets.ReadFile("assets/demo.html")
+	if err != nil {
+		panic(err)
+	}
 	files := http.FileServer(http.FS(assetFS))
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -145,6 +149,10 @@ func (m *monitor) handler() http.Handler {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(page)
+	})
+	mux.HandleFunc("/demo.html", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(demoPage)
 	})
 	mux.Handle("/assets/", http.StripPrefix("/assets/", files))
 	mux.HandleFunc("/api/snapshot", func(w http.ResponseWriter, r *http.Request) {
