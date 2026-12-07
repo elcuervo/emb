@@ -15,7 +15,7 @@ require (
 	github.com/tidwall/redcon v1.6.2
 	github.com/yalue/onnxruntime_go v1.31.0
 	github.com/yuin/gopher-lua v1.1.2
-	golang.org/x/image v0.25.0
+	golang.org/x/image v0.45.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
