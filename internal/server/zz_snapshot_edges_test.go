@@ -396,12 +396,18 @@ func TestReadSnapshotRejectsTrailingPayload(t *testing.T) {
 
 // stopFalseTimer reports Stop false so the scheduler drains its channel.
 type stopFalseTimer struct {
-	ch   chan time.Time
-	stop bool
+	ch     chan time.Time
+	stop   bool
+	onStop func()
 }
 
 func (t *stopFalseTimer) Chan() <-chan time.Time { return t.ch }
-func (t *stopFalseTimer) Stop() bool             { return t.stop }
+func (t *stopFalseTimer) Stop() bool {
+	if t.onStop != nil {
+		t.onStop()
+	}
+	return t.stop
+}
 
 func TestCoordinatorResetDrainsStoppedTimer(t *testing.T) {
 	cache := NewCache(1024)
@@ -423,9 +429,10 @@ func TestCoordinatorResetDrainsStoppedTimer(t *testing.T) {
 
 	c.Configure("snapshot", time.Minute, false, 0)
 	first := <-created
-	// A pending tick is drained when the timer is replaced (Stop false, channel
-	// ready), so it must not run a save.
-	first.ch <- time.Now()
+	// Deliver the tick while reset replaces the timer, so the drain is
+	// guaranteed to observe it; a tick buffered before Stop would race the
+	// scheduler's select and intermittently run a save.
+	first.onStop = func() { first.ch <- time.Now() }
 
 	c.Configure("snapshot", time.Minute, false, 0)
 	var second *stopFalseTimer
