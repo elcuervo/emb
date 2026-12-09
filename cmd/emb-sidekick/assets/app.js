@@ -446,12 +446,17 @@
     const queue = [];
     if (valid(diagnostics.cpu_admission_waiters)) queue.push(['Admission waiters', number(diagnostics.cpu_admission_waiters)]);
     if (valid(diagnostics.cpu_admission_timeouts)) queue.push(['Admission timeouts', number(diagnostics.cpu_admission_timeouts)]);
-    if (!rows.length && !queue.length) pressure.append(warning('No cache, session, error, CPU or queue measurement in the latest point.'));
+    const unavailable = [];
+    if (!valid(node.headroom_pct)) unavailable.push('CPU-budget headroom');
+    if (!(valid(diagnostics.cache_bytes) && valid(diagnostics.cache_restore_limit_bytes) && diagnostics.cache_restore_limit_bytes > 0)) unavailable.push('cache occupancy');
+    if (!valid(diagnostics.cpu_admission_waiters) && !valid(diagnostics.cpu_admission_timeouts)) unavailable.push('admission queue');
+    if (!rows.length && !queue.length && !unavailable.length) pressure.append(warning('No cache, session, error, CPU or queue measurement in the latest point.'));
     rows.forEach(row => pressure.append(row));
     if (queue.length) {
       pressure.append(element('h3', '', 'Admission queue'));
       pressure.append(facts(queue));
     }
+    if (unavailable.length) pressure.append(element('p', 'note', `Unavailable in this snapshot: ${unavailable.join(', ')}.`));
     return pressure;
   }
   function diagnosticsSection(node) {
@@ -970,8 +975,23 @@
   function decimate(points, limit) {
     const list = Array.isArray(points) ? points : [];
     if (list.length <= limit) return list;
-    const step = list.length / limit;
-    return Array.from({ length: limit }, (_, index) => list[Math.min(list.length - 1, Math.floor(index * step))]);
+    if (limit <= 1) return [list[list.length - 1]];
+    return Array.from({ length: limit }, (_, index) => list[Math.round(index * (list.length - 1) / (limit - 1))]);
+  }
+
+  function alignRates(history, times, tolerance) {
+    const samples = (Array.isArray(history) ? history : [])
+      .map(point => ({ at: Date.parse(point.at), value: valid(point.req_rate) ? point.req_rate : null }))
+      .filter(sample => Number.isFinite(sample.at))
+      .sort((left, right) => left.at - right.at);
+    let cursor = 0;
+    return times.map(at => {
+      const target = Date.parse(at);
+      if (!Number.isFinite(target)) return null;
+      while (cursor + 1 < samples.length && Math.abs(samples[cursor + 1].at - target) <= Math.abs(samples[cursor].at - target)) cursor += 1;
+      const sample = samples[cursor];
+      return sample && Math.abs(sample.at - target) <= tolerance ? sample.value : null;
+    });
   }
 
   function tinySpark(history, health) {
@@ -1120,21 +1140,27 @@
     const ranked = measured.slice().sort((left, right) => right.point.req_rate - left.point.req_rate);
     const top = ranked.slice(0, 8);
     const remainderCount = ranked.length - top.length;
-    const series = top.map(node => {
-      const byAt = new Map((Array.isArray(node.history) ? node.history : []).map(point => [point.at, valid(point.req_rate) ? point.req_rate : null]));
-      return { name: node.name || node.address || 'Node', values: times.map(at => valid(byAt.get(at)) ? byAt.get(at) : null) };
-    });
+    const series = top.map(node => ({
+      name: node.name || node.address || 'Node',
+      // Node and fleet samples use independent clock reads; align within 1.5 poll intervals.
+      values: alignRates(node.history, times, 1500)
+    }));
     const totals = new Map((Array.isArray(fleet.history) ? fleet.history : []).map(point => [point.at, valid(point.req_rate) ? point.req_rate : null]));
     const remainder = times.map((at, index) => {
       const total = totals.get(at);
-      if (!valid(total)) return null;
-      const known = series.reduce((sum, item) => sum + (valid(item.values[index]) ? item.values[index] : 0), 0);
+      if (!valid(total) || !series.every(item => valid(item.values[index]))) return null;
+      const known = series.reduce((sum, item) => sum + item.values[index], 0);
       return Math.max(0, total - known);
     });
     if (remainderCount > 0) series.push({ name: `Other (${remainderCount} nodes)`, values: remainder, rest: true });
-    const stackSums = times.map((_, index) => series.reduce((sum, item) => sum + (valid(item.values[index]) ? item.values[index] : 0), 0));
-    const max = Math.max(...stackSums, 1);
-    const lastIndex = times.length - 1;
+    const stackSums = times.map((_, index) => {
+      const values = series.map(item => item.values[index]);
+      return values.every(valid) ? values.reduce((sum, value) => sum + value, 0) : null;
+    });
+    const validIndices = stackSums.map((value, index) => valid(value) ? index : -1).filter(index => index >= 0);
+    if (!validIndices.length) return null;
+    const max = Math.max(...validIndices.map(index => stackSums[index]), 1);
+    const lastIndex = validIndices[validIndices.length - 1];
     const latestTotal = stackSums[lastIndex] || 1;
     const latest = series.map(item => {
       const value = item.values[lastIndex];
@@ -1168,11 +1194,31 @@
     add('text', { class: 'axis', x: right, y: 12, 'text-anchor': 'end' }, 'req/s');
     let lower = times.map(() => 0);
     series.forEach((item, index) => {
-      const upper = item.values.map((value, at) => lower[at] + (valid(value) ? value : 0));
-      const upperPath = upper.map((value, at) => `${at ? 'L' : 'M'}${x(at).toFixed(1)},${y(value).toFixed(1)}`).join(' ');
-      const lowerPath = lower.map((value, at) => `L${x(lower.length - 1 - at).toFixed(1)},${y(lower[lower.length - 1 - at]).toFixed(1)}`).join(' ');
-      const band = add('path', { class: 'share-band', d: `${upperPath} ${lowerPath} Z`, fill: item.rest ? 'var(--secondary)' : 'var(--paper)', 'fill-opacity': item.rest ? '0.28' : Math.max(0.12, 0.82 - index * 0.09).toFixed(2) });
-      band.dataset.rest = item.rest ? 'true' : 'false';
+      const upper = item.values.map((value, at) => lower[at] === null || !valid(value) ? null : lower[at] + value);
+      const opacity = item.rest ? '0.28' : Math.max(0.12, 0.82 - index * 0.09).toFixed(2);
+      let start = -1;
+      function flush(end) {
+        if (start < 0) return;
+        const upperPath = [];
+        const lowerPath = [];
+        for (let at = start; at <= end; at += 1) {
+          upperPath.push(`${at === start ? 'M' : 'L'}${x(at).toFixed(1)},${y(upper[at]).toFixed(1)}`);
+        }
+        for (let at = end; at >= start; at -= 1) {
+          lowerPath.push(`L${x(at).toFixed(1)},${y(lower[at]).toFixed(1)}`);
+        }
+        const band = add('path', { class: 'share-band', d: `${upperPath.join(' ')} ${lowerPath.join(' ')} Z`, fill: item.rest ? 'var(--secondary)' : 'var(--paper)', 'fill-opacity': opacity });
+        band.dataset.rest = item.rest ? 'true' : 'false';
+        start = -1;
+      }
+      upper.forEach((value, at) => {
+        if (valid(value)) {
+          if (start < 0) start = at;
+        } else {
+          flush(at - 1);
+        }
+      });
+      flush(upper.length - 1);
       lower = upper;
     });
     const figure = element('div', 'share-history');
@@ -1199,7 +1245,8 @@
     const peers = nodes.filter(item => item.id !== node.id);
     if (!peers.length) return null;
     const share = nodeShare(node, fleet);
-    const p95Reference = valid(fleet.p95_us) ? fleet.p95_us : meanOf(peers, item => item.p95_us);
+    const fleetP95 = valid(fleet.p95_us) ? fleet.p95_us : null;
+    const p95Reference = fleetP95 ?? meanOf(peers, item => item.p95_us);
     const cpuMean = meanOf(peers, item => item.point?.cpu_pct);
     const cacheMean = meanOf(peers, item => item.point?.cache_hit_rate);
     const rows = [];
@@ -1216,7 +1263,7 @@
     }
     addRow('Share of requests', share === null ? 'Unavailable' : percent(share), '', share, 'good');
     const p95Fraction = valid(node.p95_us) && valid(p95Reference) && p95Reference > 0 ? node.p95_us / p95Reference : null;
-    addRow('p95 latency', latency(node.p95_us), valid(p95Reference) ? `fleet ${latency(p95Reference)}` : 'fleet unavailable', p95Fraction, valid(p95Fraction) && p95Fraction > 1 ? 'hot' : 'good');
+    addRow('p95 latency', latency(node.p95_us), valid(p95Reference) ? `${fleetP95 === null ? 'peer mean' : 'fleet'} ${latency(p95Reference)}` : 'fleet unavailable', p95Fraction, valid(p95Fraction) && p95Fraction > 1 ? 'hot' : 'good');
     const cpuFraction = valid(node.point?.cpu_pct) && valid(cpuMean) && cpuMean > 0 ? node.point.cpu_pct / cpuMean : null;
     addRow('CPU usage', percentage(node.point?.cpu_pct), valid(cpuMean) ? `peer mean ${percentage(cpuMean)}` : 'peer mean unavailable', cpuFraction, valid(cpuFraction) && cpuFraction > 1 ? 'warn' : 'good');
     const cacheFraction = valid(node.point?.cache_hit_rate) && valid(cacheMean) && cacheMean > 0 ? node.point.cache_hit_rate / cacheMean : null;
@@ -1315,6 +1362,7 @@
     if (cluster) {
       const back = element('button', 'node-context__back', '← Fleet overview');
       back.type = 'button';
+      back.dataset.focusKey = 'node-back';
       back.addEventListener('click', () => { userNavigated = true; view = 'fleet'; modelName = null; render(true); });
       head.append(back);
     }

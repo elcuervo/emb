@@ -395,5 +395,6 @@ body[data-view="node"][data-cluster="true"] .node-context__name { font-size: 1.5
   body[data-view="node"][data-cluster="true"] .node-context { position: static; box-shadow: none; }
   .node-context__head { gap: 6px 10px; }
   .health-tiles { grid-template-columns: minmax(0, 1fr); }
-  .p95-row, .compare-row { grid-template-columns: minmax(86px, 1fr) minmax(60px, 2fr) auto; gap: 8px; }
+  .p95-row, .compare-row { grid-template-columns: minmax(86px, 1fr) minmax(0, 2fr); gap: 8px; }
+  .p95-value, .compare-value { grid-column: 2; justify-self: end; white-space: normal; text-align: right; }
 }
