@@ -35,6 +35,7 @@
     return parent;
   }
   function valid(value) { return typeof value === 'number' && Number.isFinite(value); }
+  function clamp(value, low, high) { return Math.min(high, Math.max(low, value)); }
   function number(value) {
     if (!valid(value)) return 'Unavailable';
     // Integers render without layout surprises; a real fraction of one still reads as non-zero.
@@ -299,10 +300,25 @@
   }
   function renderNavigation(nodes) {
     const links = [];
-    if (nodes.length > 1) links.push(navButton('Fleet overview', 'fleet', view === 'fleet', () => { userNavigated = true; view = 'fleet'; modelName = null; render(true); }));
+    const cluster = nodes.length > 1;
+    const backLabel = view === 'node' ? '← Fleet overview' : 'Fleet overview';
+    if (cluster) links.push(navButton(backLabel, 'fleet', view === 'fleet', () => { userNavigated = true; view = 'fleet'; modelName = null; render(true); }));
     if (view === 'node') {
       const selected = nodes.find(node => node.id === nodeID);
-      if (selected) links.push(navButton(selected.name || selected.address || 'Node', 'node-current', true, () => main.focus()));
+      if (selected) {
+        if (cluster) {
+          const index = nodes.indexOf(selected) + 1;
+          const current = element('span', 'breadcrumb-current');
+          current.setAttribute('aria-current', 'page');
+          current.setAttribute('aria-label', `${selected.name || selected.address || 'Node'}, node ${index} of ${nodes.length}`);
+          append(current,
+            element('span', 'breadcrumb-current__name', selected.name || selected.address || 'Node'),
+            element('span', 'breadcrumb-current__count', `NODE ${index} OF ${nodes.length}`));
+          links.push(current);
+        } else {
+          links.push(navButton(selected.name || selected.address || 'Node', 'node-current', true, () => main.focus()));
+        }
+      }
     }
     navigation.replaceChildren(...links);
   }
@@ -337,6 +353,7 @@
       stat('Executed p50 / p95 / p99', `${latency(diagnostics.uncached_p50_us)} / ${latency(diagnostics.uncached_p95_us)} / ${latency(diagnostics.uncached_p99_us)}`, 'Requests that ran, not cache-served'),
       stat('Executed requests', number(diagnostics.uncached_n), 'Attributed requests that actually ran'));
     tail.append(grid);
+    tail.append(latencyRange(node));
     return tail;
   }
   function pathSection(node) {
@@ -392,6 +409,7 @@
   }
   function pressureSection(node) {
     const point = node.point || {};
+    const diagnostics = node.diagnostics || {};
     const pressure = section('Cache, sessions and compute', `Latest ${sampleWord} point`);
     const rows = [];
     if (valid(point.cache_hit_rate)) {
@@ -418,8 +436,22 @@
       rows.push(meterRow(above ? 'CPU usage above one core average' : 'CPU usage', `${percentage(point.cpu_pct)} per core`, point.cpu_pct / 100,
         above ? 'hot' : pressureTone(point.cpu_pct / 100)));
     }
-    if (!rows.length) pressure.append(warning('No cache, session, error or CPU measurement in the latest point.'));
+    if (valid(node.headroom_pct)) {
+      rows.push(meterRow('CPU-budget headroom', percentage(node.headroom_pct), node.headroom_pct / 100, pressureTone(1 - node.headroom_pct / 100)));
+    }
+    if (valid(diagnostics.cache_bytes) && valid(diagnostics.cache_restore_limit_bytes) && diagnostics.cache_restore_limit_bytes > 0) {
+      const fraction = diagnostics.cache_bytes / diagnostics.cache_restore_limit_bytes;
+      rows.push(meterRow('Cache occupancy of restore limit', `${bytes(diagnostics.cache_bytes)} / ${bytes(diagnostics.cache_restore_limit_bytes)}`, fraction, pressureTone(fraction)));
+    }
+    const queue = [];
+    if (valid(diagnostics.cpu_admission_waiters)) queue.push(['Admission waiters', number(diagnostics.cpu_admission_waiters)]);
+    if (valid(diagnostics.cpu_admission_timeouts)) queue.push(['Admission timeouts', number(diagnostics.cpu_admission_timeouts)]);
+    if (!rows.length && !queue.length) pressure.append(warning('No cache, session, error, CPU or queue measurement in the latest point.'));
     rows.forEach(row => pressure.append(row));
+    if (queue.length) {
+      pressure.append(element('h3', '', 'Admission queue'));
+      pressure.append(facts(queue));
+    }
     return pressure;
   }
   function diagnosticsSection(node) {
@@ -929,6 +961,385 @@
     return block;
   }
 
+  function nodeShare(node, fleet) {
+    const total = fleet.req_rate;
+    if (!valid(total) || total <= 0 || !['connected', 'idle'].includes(node.state) || !valid(node.point?.req_rate)) return null;
+    return node.point.req_rate / total;
+  }
+
+  function decimate(points, limit) {
+    const list = Array.isArray(points) ? points : [];
+    if (list.length <= limit) return list;
+    const step = list.length / limit;
+    return Array.from({ length: limit }, (_, index) => list[Math.min(list.length - 1, Math.floor(index * step))]);
+  }
+
+  function tinySpark(history, health) {
+    const points = decimate(windowPoints(history), 60).filter(point => valid(point.req_rate));
+    if (points.length < 2) return element('span', 'health-tile__nohist', 'History unavailable');
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('class', 'health-tile__spark');
+    svg.setAttribute('viewBox', '0 0 100 24');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    svg.setAttribute('role', 'img');
+    svg.dataset.health = health;
+    const values = points.map(point => point.req_rate);
+    const peak = Math.max(...values, 1);
+    const x = index => index / (values.length - 1) * 100;
+    const y = value => 22 - Math.max(0, value) / peak * 18;
+    const line = values.map((value, index) => `${index ? 'L' : 'M'}${x(index).toFixed(2)},${y(value).toFixed(2)}`).join(' ');
+    function add(tag, attrs) {
+      const mark = document.createElementNS(svgNS, tag);
+      Object.entries(attrs).forEach(([name, value]) => mark.setAttribute(name, value));
+      svg.append(mark);
+      return mark;
+    }
+    add('path', { class: 'area', d: `M0,23 ${line.replace(/^M/, 'L')} L100,23 Z` });
+    add('path', { class: 'trace', d: line });
+    add('circle', { class: 'end-dot', cx: x(values.length - 1), cy: y(values[values.length - 1]), r: 1.6 });
+    svg.setAttribute('aria-label', `Requests per second over the window. Latest ${rate(values[values.length - 1], 'req')}. Peak ${rate(Math.max(...values), 'req')}.`);
+    return svg;
+  }
+
+  function healthRibbon(nodes) {
+    const total = nodes.length;
+    if (!total) return null;
+    const counts = { healthy: 0, degraded: 0, critical: 0, no_data: 0 };
+    nodes.forEach(node => { counts[severity(node.health)] += 1; });
+    const reporting = nodes.filter(node => ['connected', 'idle'].includes(node.state)).length;
+    const labels = [['healthy', 'Healthy'], ['degraded', 'Degraded'], ['critical', 'Critical'], ['no_data', 'No data']];
+    const block = element('div', 'health-ribbon');
+    const bar = element('div', 'health-ribbon__bar');
+    bar.setAttribute('role', 'img');
+    bar.setAttribute('aria-label', `Fleet health: ${labels.map(([key, label]) => `${counts[key]} ${label.toLowerCase()}`).join(', ')} across ${total} nodes. ${reporting} of ${total} reporting.`);
+    labels.forEach(([key, label]) => {
+      if (!counts[key]) return;
+      const segment = element('span', 'health-ribbon__seg');
+      segment.dataset.health = key;
+      segment.style.width = `${counts[key] / total * 100}%`;
+      segment.title = `${counts[key]} ${label.toLowerCase()}`;
+      bar.append(segment);
+    });
+    const foot = element('div', 'health-ribbon__foot');
+    labels.forEach(([key, label]) => {
+      const item = element('span', 'health-ribbon__item');
+      const dot = element('span', 'health-ribbon__dot');
+      dot.dataset.health = key;
+      append(item, dot, document.createTextNode(`${label} `), element('strong', '', number(counts[key])));
+      foot.append(item);
+    });
+    foot.append(element('span', '', `${reporting} of ${total} reporting`));
+    append(block, bar, foot);
+    return block;
+  }
+
+  function healthTiles(fleet, nodes) {
+    const grid = element('div', 'health-tiles');
+    nodes.forEach(node => {
+      const name = node.name || node.address || 'Unnamed node';
+      const point = node.point || {};
+      const share = nodeShare(node, fleet);
+      const tile = element('button', 'health-tile');
+      tile.type = 'button';
+      tile.dataset.focusKey = `health-${node.id}`;
+      tile.setAttribute('aria-label', [
+        `Open ${name}.`,
+        `Health ${severity(node.health).replaceAll('_', ' ')}.`,
+        `Share ${share === null ? 'unavailable' : percent(share)}.`,
+        `p95 ${latency(node.p95_us)}.`,
+        `CPU ${percentage(point.cpu_pct)}.`,
+        `Cache ${percentage(point.cache_hit_rate)}.`,
+        `Errors ${rate(point.err_rate, 'err')}.`,
+        `Sample ${node.last_ok ? timeAgo(node.last_ok) : 'unavailable'}.`
+      ].join(' '));
+      const head = element('div', 'health-tile__head');
+      append(head, element('span', 'health-tile__name', name), badge(node.health));
+      const facts = element('div', 'health-tile__facts');
+      [
+        ['Share', share === null ? 'Unavailable' : percent(share)],
+        ['p95', latency(node.p95_us)],
+        ['CPU', percentage(point.cpu_pct)],
+        ['Cache', percentage(point.cache_hit_rate)],
+        ['Errors', rate(point.err_rate, 'err')],
+        ['Sample', node.last_ok ? timeAgo(node.last_ok) : 'No sample']
+      ].forEach(([label, value]) => {
+        const item = element('div', 'health-tile__fact');
+        append(item, element('span', '', label), element('strong', '', value));
+        facts.append(item);
+      });
+      append(tile, head, tinySpark(node.history, severity(node.health)), facts);
+      tile.addEventListener('click', () => openNode(node.id));
+      grid.append(tile);
+    });
+    return grid;
+  }
+
+  function p95Chart(fleet, nodes) {
+    const measured = nodes.filter(node => valid(node.p95_us)).sort((left, right) => right.p95_us - left.p95_us);
+    if (!measured.length) return warning('No node reported a p95 latency in this window.');
+    const max = Math.max(...measured.map(node => node.p95_us), valid(fleet.p95_us) ? fleet.p95_us : 0, 1);
+    const block = element('div', 'p95chart');
+    block.setAttribute('role', 'img');
+    block.setAttribute('aria-label', `p95 latency by node: ${measured.map(node => `${node.name || node.address} ${latency(node.p95_us)}`).join(', ')}. Fleet p95 ${latency(fleet.p95_us)}.`);
+    measured.forEach(node => {
+      const row = element('div', 'p95-row');
+      const track = element('span', 'p95-track');
+      const fill = element('span', 'p95-fill');
+      fill.dataset.health = severity(node.health);
+      fill.style.width = `${(node.p95_us / max * 100).toFixed(1)}%`;
+      track.append(fill);
+      if (valid(fleet.p95_us)) {
+        const rule = element('span', 'p95-rule');
+        rule.style.left = `${(fleet.p95_us / max * 100).toFixed(1)}%`;
+        rule.title = `Fleet p95 ${latency(fleet.p95_us)}`;
+        track.append(rule);
+      }
+      append(row, element('span', 'p95-name', node.name || node.address || 'Unnamed node'), track, element('span', 'p95-value', latency(node.p95_us)));
+      block.append(row);
+    });
+    block.append(element('p', 'note', valid(fleet.p95_us) ? `Vertical rule: fleet p95 ${latency(fleet.p95_us)}.` : 'The fleet p95 is unavailable; bars compare against the slowest node.'));
+    return block;
+  }
+
+  function clusterHealth(fleet, nodes) {
+    const block = section('Cluster health', `${nodes.length} ${nodes.length === 1 ? 'node' : 'nodes'} · health and latency at a glance`);
+    block.id = 'cluster-health';
+    const ribbon = healthRibbon(nodes);
+    if (ribbon) block.append(ribbon);
+    block.append(healthTiles(fleet, nodes));
+    block.append(element('h3', '', 'p95 latency by node'));
+    block.append(p95Chart(fleet, nodes));
+    return block;
+  }
+
+  function shareHistory(fleet, nodes) {
+    const times = windowPoints(fleet.history).map(point => point.at);
+    if (times.length < 2) return null;
+    const measured = nodes.filter(node => ['connected', 'idle'].includes(node.state) && valid(node.point?.req_rate));
+    if (measured.length < 2) return null;
+    const ranked = measured.slice().sort((left, right) => right.point.req_rate - left.point.req_rate);
+    const top = ranked.slice(0, 8);
+    const remainderCount = ranked.length - top.length;
+    const series = top.map(node => {
+      const byAt = new Map((Array.isArray(node.history) ? node.history : []).map(point => [point.at, valid(point.req_rate) ? point.req_rate : null]));
+      return { name: node.name || node.address || 'Node', values: times.map(at => valid(byAt.get(at)) ? byAt.get(at) : null) };
+    });
+    const totals = new Map((Array.isArray(fleet.history) ? fleet.history : []).map(point => [point.at, valid(point.req_rate) ? point.req_rate : null]));
+    const remainder = times.map((at, index) => {
+      const total = totals.get(at);
+      if (!valid(total)) return null;
+      const known = series.reduce((sum, item) => sum + (valid(item.values[index]) ? item.values[index] : 0), 0);
+      return Math.max(0, total - known);
+    });
+    if (remainderCount > 0) series.push({ name: `Other (${remainderCount} nodes)`, values: remainder, rest: true });
+    const stackSums = times.map((_, index) => series.reduce((sum, item) => sum + (valid(item.values[index]) ? item.values[index] : 0), 0));
+    const max = Math.max(...stackSums, 1);
+    const lastIndex = times.length - 1;
+    const latestTotal = stackSums[lastIndex] || 1;
+    const latest = series.map(item => {
+      const value = item.values[lastIndex];
+      return `${item.name} ${valid(value) ? percent(value / latestTotal) : 'Unavailable'}`;
+    }).join(' · ');
+    const summary = `Latest share of requests: ${latest}.`;
+    const width = window.matchMedia('(max-width: 640px)').matches ? 340 : 600;
+    const height = 205;
+    const left = 65, right = width - 15, chartTop = 12, bottom = 170;
+    const stamped = times.map(Date.parse);
+    const span = Math.max(1, stamped[stamped.length - 1] - stamped[0]);
+    const x = index => left + (stamped[index] - stamped[0]) / span * (right - left);
+    const y = value => bottom - Math.max(0, value) / max * (bottom - chartTop);
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', `Request share over time. ${summary} The ${top.length} busiest nodes are drawn individually${remainderCount ? ` and ${remainderCount} in Other` : ''}.`);
+    function add(tag, attrs, text) {
+      const mark = document.createElementNS(svgNS, tag);
+      Object.entries(attrs).forEach(([name, value]) => mark.setAttribute(name, value));
+      if (text !== undefined) mark.textContent = text;
+      svg.append(mark);
+      return mark;
+    }
+    [chartTop, (chartTop + bottom) / 2, bottom].forEach((row, index) => {
+      add('line', { class: 'gridline', x1: left, x2: right, y1: row, y2: row });
+      add('text', { class: 'axis', x: left - 9, y: row + 4, 'text-anchor': 'end' }, axisNumber(max * (1 - index / 2)));
+    });
+    add('text', { class: 'axis', x: left, y: 199 }, stamp(times[0]));
+    add('text', { class: 'axis', x: right, y: 199, 'text-anchor': 'end' }, stamp(times[lastIndex]));
+    add('text', { class: 'axis', x: right, y: 12, 'text-anchor': 'end' }, 'req/s');
+    let lower = times.map(() => 0);
+    series.forEach((item, index) => {
+      const upper = item.values.map((value, at) => lower[at] + (valid(value) ? value : 0));
+      const upperPath = upper.map((value, at) => `${at ? 'L' : 'M'}${x(at).toFixed(1)},${y(value).toFixed(1)}`).join(' ');
+      const lowerPath = lower.map((value, at) => `L${x(lower.length - 1 - at).toFixed(1)},${y(lower[lower.length - 1 - at]).toFixed(1)}`).join(' ');
+      const band = add('path', { class: 'share-band', d: `${upperPath} ${lowerPath} Z`, fill: item.rest ? 'var(--secondary)' : 'var(--paper)', 'fill-opacity': item.rest ? '0.28' : Math.max(0.12, 0.82 - index * 0.09).toFixed(2) });
+      band.dataset.rest = item.rest ? 'true' : 'false';
+      lower = upper;
+    });
+    const figure = element('div', 'share-history');
+    figure.append(element('span', 'chart-label', 'Request share over time'), element('p', 'chart-summary', summary), svg);
+    const legend = element('div', 'share-legend');
+    series.forEach((item, index) => {
+      const entry = element('span', 'share-legend__item');
+      const dot = element('span', 'share-legend__dot');
+      if (item.rest) dot.classList.add('share-legend__dot--rest');
+      else dot.style.opacity = Math.max(0.12, 0.82 - index * 0.09).toFixed(2);
+      append(entry, dot, element('span', '', item.name));
+      legend.append(entry);
+    });
+    figure.append(legend);
+    return figure;
+  }
+
+  function meanOf(nodes, read) {
+    const values = nodes.map(read).filter(valid);
+    return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+  }
+
+  function comparisonSection(node, fleet, nodes) {
+    const peers = nodes.filter(item => item.id !== node.id);
+    if (!peers.length) return null;
+    const share = nodeShare(node, fleet);
+    const p95Reference = valid(fleet.p95_us) ? fleet.p95_us : meanOf(peers, item => item.p95_us);
+    const cpuMean = meanOf(peers, item => item.point?.cpu_pct);
+    const cacheMean = meanOf(peers, item => item.point?.cache_hit_rate);
+    const rows = [];
+    function addRow(label, value, reference, fraction, tone) {
+      const row = element('div', 'compare-row');
+      const track = element('span', 'compare-track');
+      track.setAttribute('aria-hidden', 'true');
+      const fill = element('span', 'compare-fill');
+      fill.dataset.tone = tone;
+      fill.style.width = `${valid(fraction) ? clamp(fraction, 0, 1) * 100 : 0}%`;
+      track.append(fill);
+      append(row, element('span', 'compare-name', label), track, element('span', 'compare-value', reference ? `${value} · ${reference}` : value));
+      rows.push(row);
+    }
+    addRow('Share of requests', share === null ? 'Unavailable' : percent(share), '', share, 'good');
+    const p95Fraction = valid(node.p95_us) && valid(p95Reference) && p95Reference > 0 ? node.p95_us / p95Reference : null;
+    addRow('p95 latency', latency(node.p95_us), valid(p95Reference) ? `fleet ${latency(p95Reference)}` : 'fleet unavailable', p95Fraction, valid(p95Fraction) && p95Fraction > 1 ? 'hot' : 'good');
+    const cpuFraction = valid(node.point?.cpu_pct) && valid(cpuMean) && cpuMean > 0 ? node.point.cpu_pct / cpuMean : null;
+    addRow('CPU usage', percentage(node.point?.cpu_pct), valid(cpuMean) ? `peer mean ${percentage(cpuMean)}` : 'peer mean unavailable', cpuFraction, valid(cpuFraction) && cpuFraction > 1 ? 'warn' : 'good');
+    const cacheFraction = valid(node.point?.cache_hit_rate) && valid(cacheMean) && cacheMean > 0 ? node.point.cache_hit_rate / cacheMean : null;
+    addRow('Cache hit ratio', percentage(node.point?.cache_hit_rate), valid(cacheMean) ? `peer mean ${percentage(cacheMean)}` : 'peer mean unavailable', cacheFraction, valid(cacheFraction) && cacheFraction < 1 ? 'warn' : 'good');
+    const block = section('Against the fleet', `This node compared with ${peers.length} ${peers.length === 1 ? 'peer' : 'peers'}`);
+    block.id = 'node-compare';
+    const list = element('div', 'compare');
+    rows.forEach(row => list.append(row));
+    block.append(list, element('p', 'note', 'Bars compare measured values; they are not health thresholds.'));
+    return block;
+  }
+
+  function latencyRange(node) {
+    const diagnostics = node.diagnostics || {};
+    const rows = [];
+    const server = [node.p50_us, node.p95_us, node.p99_us];
+    if (server.some(valid)) rows.push({ label: 'Server', kind: 'server', values: server });
+    const executed = [diagnostics.uncached_p50_us, diagnostics.uncached_p95_us, diagnostics.uncached_p99_us];
+    if (executed.some(valid)) rows.push({ label: 'Executed', kind: 'executed', values: executed });
+    if (!rows.length) return warning('No latency percentiles are reported for this node.');
+    const narrow = window.matchMedia('(max-width: 640px)').matches;
+    const width = narrow ? 340 : 600;
+    const left = narrow ? 76 : 96;
+    const right = width - 18;
+    const height = 26 + rows.length * 44;
+    const max = Math.max(...rows.flatMap(row => row.values.filter(valid)), 1);
+    const x = value => left + Math.max(0, value) / max * (right - left);
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', `Latency percentiles. ${rows.map(row => `${row.label}: p50 ${latency(row.values[0])}, p95 ${latency(row.values[1])}, p99 ${latency(row.values[2])}`).join('. ')}.`);
+    function add(tag, attrs, text) {
+      const mark = document.createElementNS(svgNS, tag);
+      Object.entries(attrs).forEach(([name, value]) => mark.setAttribute(name, value));
+      if (text !== undefined) mark.textContent = text;
+      svg.append(mark);
+      return mark;
+    }
+    [0, 0.5, 1].forEach(part => {
+      add('line', { class: 'gridline', x1: x(max * part), x2: x(max * part), y1: 8, y2: height - 18 });
+      add('text', { class: 'axis', x: x(max * part), y: height - 4, 'text-anchor': part === 0 ? 'start' : part === 1 ? 'middle' : 'end' }, latency(max * part));
+    });
+    rows.forEach((row, index) => {
+      const rowY = 24 + index * 44;
+      add('text', { class: 'row-label', x: 0, y: rowY + 4 }, row.label);
+      add('line', { class: 'track', x1: left, x2: right, y1: rowY, y2: rowY });
+      row.values.forEach(value => {
+        if (!valid(value)) return;
+        add('circle', { class: 'marker', 'data-kind': row.kind, cx: x(value), cy: rowY, r: 4 });
+        add('text', { class: 'label', x: x(value), y: rowY - 9, 'text-anchor': 'middle' }, latency(value));
+      });
+    });
+    const block = element('div', 'latency-band');
+    block.append(svg, element('p', 'note', 'Markers are p50, p95 and p99 on a shared scale. Executed percentiles cover requests that ran.'));
+    return block;
+  }
+
+  function sessionsHistory(node) {
+    const models = Array.isArray(node.models) ? node.models : [];
+    const byAt = new Map();
+    models.forEach(model => (Array.isArray(model.history) ? model.history : []).forEach(point => {
+      if (!point?.at) return;
+      const entry = byAt.get(point.at) || { at: point.at, busy: 0, total: 0, busyKnown: false, totalKnown: false };
+      if (valid(point.sessions_busy)) { entry.busy += point.sessions_busy; entry.busyKnown = true; }
+      if (valid(point.sessions_total)) { entry.total += point.sessions_total; entry.totalKnown = true; }
+      byAt.set(point.at, entry);
+    }));
+    return [...byAt.values()]
+      .sort((left, right) => Date.parse(left.at) - Date.parse(right.at))
+      .map(entry => ({ at: entry.at, sessions_busy: entry.busyKnown ? entry.busy : null, sessions_total: entry.totalKnown ? entry.total : null }));
+  }
+
+  function nodeContext(node, fleet, cluster) {
+    const signals = Array.isArray(node.signals) ? node.signals.filter(Boolean) : [];
+    const share = nodeShare(node, fleet);
+    const name = node.name || node.address || 'Unnamed node';
+    const address = node.address && node.address !== name ? node.address : '';
+    const block = element('section', 'node-context');
+    block.setAttribute('aria-label', `Node context: ${name}`);
+    const nodeList = Array.isArray(snapshot.nodes) ? snapshot.nodes : [];
+    const index = cluster ? nodeList.findIndex(item => item.id === node.id) : -1;
+    if (cluster && index >= 0) {
+      const mode = element('div', 'node-context__mode');
+      append(mode,
+        element('span', 'node-context__mode-label', 'Node view'),
+        element('span', 'node-context__mode-position', `Node ${index + 1} of ${nodeList.length}`));
+      block.append(mode);
+    }
+    const head = element('div', 'node-context__head');
+    const state = element('span', 'pill', (node.state || 'starting').replaceAll('_', ' '));
+    state.dataset.tone = stateTone(node.state);
+    if (cluster && index >= 0) head.append(element('strong', 'node-context__name', name));
+    else append(head, element('span', 'node-context__eyebrow', 'Node view'), element('strong', 'node-context__name', name));
+    if (address) head.append(element('span', 'node-context__address', address));
+    head.append(badge(node.health), state);
+    if (cluster) {
+      const back = element('button', 'node-context__back', '← Fleet overview');
+      back.type = 'button';
+      back.addEventListener('click', () => { userNavigated = true; view = 'fleet'; modelName = null; render(true); });
+      head.append(back);
+    }
+    block.append(head);
+    const facts = element('div', 'node-context__facts');
+    const entries = [];
+    if (cluster) entries.push(['Share', share === null ? 'Unavailable' : percent(share)]);
+    entries.push(['p95', latency(node.p95_us)], ['Last sample', node.last_ok ? timeAgo(node.last_ok) : 'No successful sample']);
+    entries.forEach(([label, value]) => {
+      const item = element('span');
+      append(item, document.createTextNode(`${label} `), element('strong', '', value));
+      facts.append(item);
+    });
+    block.append(facts);
+    if (signals.length) {
+      const list = element('ul', 'node-context__signals');
+      list.setAttribute('aria-label', 'Health signals');
+      signals.forEach(signal => list.append(element('li', '', signal)));
+      block.append(list);
+    } else {
+      block.append(element('p', 'note', 'No health signals reported.'));
+    }
+    return block;
+  }
+
   function fleetView(fleet, nodes) {
     const content = document.createDocumentFragment();
     content.append(hero([
@@ -950,6 +1361,7 @@
       metric('Unreachable / stale', valid(fleet.unreachable) && valid(fleet.stale) ? `${number(fleet.unreachable)} / ${number(fleet.stale)}` : 'Unavailable', 'Lost capacity'));
     content.append(capacity);
     content.append(fleetAction(fleet, nodes));
+    content.append(clusterHealth(fleet, nodes));
     content.append(fleetGraph(fleet, nodes));
     content.append(healthLegend());
     const distribution = loadBar(fleet, nodes);
@@ -968,7 +1380,21 @@
     if (historyHas(fleet.history, 'imbalance_ratio')) {
       graph.append(chart('Request-share skew', fleet.history, [{ key: 'imbalance_ratio', label: 'Imbalance ratio' }], '×', value => `${ratio(value)}×`));
     }
+    if (historyHas(fleet.history, 'err_rate')) {
+      graph.append(chart('Fleet errors', fleet.history, [{ key: 'err_rate', label: 'Errors/s' }], 'err/s', value => rate(value, 'err')));
+    }
+    if (historyHas(fleet.history, 'active')) {
+      graph.append(chart('In-flight requests', fleet.history, [{ key: 'active', label: 'In flight' }], 'requests', value => number(value)));
+    }
+    if (historyHas(fleet.history, 'admission_waiters')) {
+      graph.append(chart('Admission waiters', fleet.history, [{ key: 'admission_waiters', label: 'Waiters' }], 'waiters', value => number(value)));
+    }
+    if (historyHas(fleet.history, 'sessions_busy') || historyHas(fleet.history, 'sessions_total')) {
+      graph.append(chart('Sessions', fleet.history, [{ key: 'sessions_busy', label: 'Busy' }, { key: 'sessions_total', label: 'Total' }], 'sessions', value => number(value)));
+    }
     trends.append(graph);
+    const share = shareHistory(fleet, nodes);
+    if (share) trends.append(share);
     content.append(trends);
     const membership = section('Fleet membership', `${nodes.length} ${nodes.length === 1 ? 'node' : 'nodes'} · discovery order`);
     membership.id = 'fleet-membership';
@@ -1109,7 +1535,10 @@
   function nodeView(node) {
     const content = document.createDocumentFragment();
     const point = node.point || {};
+    const fleet = snapshot.fleet || {};
+    const nodes = Array.isArray(snapshot.nodes) ? snapshot.nodes : [];
     const recent = recentEvents(node.events);
+    content.append(nodeContext(node, fleet, nodes.length > 1));
     content.append(hero([
       metric('Requests/s', rate(point.req_rate, 'req'), 'Node total'),
       metric('Tokens/s', rate(point.tok_rate, 'tok'), 'Node total'),
@@ -1131,6 +1560,8 @@
     content.append(pressureSection(node));
     content.append(tailSection(node, recent));
     content.append(pathSection(node));
+    const comparison = comparisonSection(node, fleet, nodes);
+    if (comparison) content.append(comparison);
     const traffic = section('Traffic history', `${windowMinutes} min window · ${sampleWord} points only`);
     const charts = element('div', 'chart-grid');
     append(charts,
@@ -1140,7 +1571,10 @@
       chart('CPU usage', node.history, [{ key: 'cpu_pct', label: 'CPU %' }], '%', percentage),
       chart('Cache hit ratio', node.history, [{ key: 'cache_hit_rate', label: 'Cache hit' }], '%', percentage),
       chart('Connections', node.history, [{ key: 'conns', label: 'Connections' }], 'count', value => number(value)),
-      chart('Active requests', node.history, [{ key: 'active', label: 'In flight' }], 'requests', value => number(value)));
+      chart('Active requests', node.history, [{ key: 'active', label: 'In flight' }], 'requests', value => number(value)),
+      chart('Errors', node.history, [{ key: 'err_rate', label: 'Errors/s' }], 'err/s', value => rate(value, 'err')));
+    const sessions = sessionsHistory(node);
+    if (sessions.length) charts.append(chart('Sessions', sessions, [{ key: 'sessions_busy', label: 'Busy' }, { key: 'sessions_total', label: 'Total' }], 'sessions', value => number(value)));
     traffic.append(charts);
     content.append(traffic);
     const signalsBlock = element('section', 'detail-grid');
@@ -1218,6 +1652,12 @@
       nodeID = nodes[0]?.id ?? null;
       modelName = null;
     }
+    document.body.dataset.view = view === 'node' ? 'node' : view === 'fleet' ? 'fleet' : 'none';
+    document.body.dataset.cluster = nodes.length > 1 ? 'true' : 'false';
+    const selectedNode = view === 'node' ? nodes.find(node => node.id === nodeID) : null;
+    const baseTitle = demoMode ? 'sidekick · cluster demo' : 'sidekick';
+    const nodeLabel = selectedNode ? selectedNode.name || selectedNode.address : null;
+    document.title = nodeLabel ? `${baseTitle} · node ${nodeLabel}` : baseTitle;
     renderNavigation(nodes);
     let content;
     if (!nodes.length) {
