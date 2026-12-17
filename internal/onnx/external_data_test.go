@@ -129,7 +129,7 @@ func TestExternalInitializersResolveBesideGraph(t *testing.T) {
 	}
 	defer func() { _ = os.Chdir(wd) }()
 
-	sess, err := NewNamedRuntimeSessionFromBytes(data, graphPath, []string{"x"}, []string{"y"}, 1, 2, ExecModeSequential, true)
+	sess, err := NewNamedRuntimeSessionFromBytes(data, graphPath, []string{"x"}, []string{"y"}, 1, 2, ExecModeSequential, true, ProviderConfig{})
 	if err != nil {
 		t.Fatalf("session from bytes with sidecar: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestExternalInitializersResolveBesideGraph(t *testing.T) {
 	// Without the model path the same bytes fail, so the folder entry is what
 	// resolved the sidecar rather than a coincidentally matching working
 	// directory.
-	if _, err := NewNamedRuntimeSessionFromBytes(data, "", []string{"x"}, []string{"y"}, 1, 2, ExecModeSequential, true); err == nil {
+	if _, err := NewNamedRuntimeSessionFromBytes(data, "", []string{"x"}, []string{"y"}, 1, 2, ExecModeSequential, true, ProviderConfig{}); err == nil {
 		t.Fatal("session built without the model path loaded a sidecar graph, want a failure")
 	}
 }
@@ -169,11 +169,26 @@ func TestExternalInitializersMissingIsNamed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = NewNamedRuntimeSessionFromBytes(data, graphPath, []string{"x"}, []string{"y"}, 1, 2, ExecModeSequential, true)
+	_, err = NewNamedRuntimeSessionFromBytes(data, graphPath, []string{"x"}, []string{"y"}, 1, 2, ExecModeSequential, true, ProviderConfig{})
 	if err == nil {
 		t.Fatal("session without its sidecar loaded, want an error")
 	}
 	if !strings.Contains(err.Error(), graphPath) || !strings.Contains(err.Error(), filepath.Dir(graphPath)) {
 		t.Fatalf("error %q must name the model path and its directory", err)
+	}
+}
+
+func TestExternalDataFilesListsSidecar(t *testing.T) {
+	graphPath := writeExternalDataModel(t)
+	files, err := ExternalDataFiles(graphPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(filepath.Dir(graphPath), "model.onnx.data")
+	if len(files) != 1 || files[0] != want {
+		t.Fatalf("ExternalDataFiles = %v, want [%s]", files, want)
+	}
+	if got, err := ExternalDataFiles(filepath.Join(t.TempDir(), "plain.onnx")); err == nil {
+		t.Fatalf("missing graph returned %v, want read error", got)
 	}
 }

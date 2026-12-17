@@ -23,6 +23,8 @@ models:
     output_tensor: last_hidden_state    # inferred from ONNX available outputs
     preload: false                      # default: false (lazy load)
     workers: 0                          # default: 0 (auto-tune by RAM)
+    execution_provider: auto            # default: auto | cpu | cuda
+    cuda_device_id: 0                   # default: 0
 ```
 
 A model that serves only images — it declares an `image:` block and no tokenizer file exists beside its graph — SHALL load without a tokenizer. Text-only models SHALL still require one, and a command that needs text on an image-only model SHALL fail with an error naming the model and the missing tokenizer rather than a generic load failure. A model that does not declare an `image:` block and has no resolvable tokenizer SHALL fail model loading, as before.
@@ -96,3 +98,38 @@ The `model_repo` field SHALL download pre-converted ONNX models via the HuggingF
 
 - **WHEN** a model declares `script_preload: true`
 - **THEN** the scripted session and tokenizer are created during model loading, and the first `EMB.EVSHA` request does not pay session-creation latency
+
+### Requirement: Execution-provider and GPU model configuration
+
+`ModelConfig` SHALL support `execution_provider` (`auto` default, `cpu`, or `cuda`), `cuda_device_id` (default `0`), `batch_determinism_tolerance` (default provider-dependent, see `batch-determinism`), and an optional `image.onnx` path. Invalid values SHALL fail configuration loading with the model name and field in the error. The corresponding CLI flags (`-model-execution-provider`, `-model-cuda-device-id`, `-model-batch-determinism-tolerance`, and `-model-image-onnx`) SHALL populate the same fields for models supplied through CLI model configuration.
+
+#### Scenario: Automatic provider defaults to auto
+
+- **WHEN** a model omits `execution_provider` and `cuda_device_id`
+- **THEN** the effective configured provider is `auto` and device id is `0`
+
+#### Scenario: Explicit provider fields parse
+
+- **WHEN** a config declares `execution_provider: cuda`, `cuda_device_id: 0`, `batch_determinism_tolerance: 0.00001`, and `image.onnx: ./models/siglip2/vision_model.onnx`
+- **THEN** all four values are retained on the loaded model configuration and accepted by validation
+
+#### Scenario: Invalid provider settings fail validation
+
+- **WHEN** a config declares an unknown `execution_provider`, a negative `cuda_device_id`, or a negative `batch_determinism_tolerance`
+- **THEN** config loading fails naming the model and field
+
+### Requirement: Provider and image graph participate in model fingerprint
+
+The model fingerprint SHALL include the effective `execution_provider`, `cuda_device_id`, `batch_determinism_tolerance`, and the bytes/path identity of `image.onnx` when the image branch uses an independent graph. Changing any of these inputs SHALL change the fingerprint, and an unreadable configured image graph SHALL make fingerprinting fail rather than silently omit that input.
+
+#### Scenario: Provider change changes fingerprint
+
+- **WHEN** a model's `execution_provider` changes from `auto` to `cpu` or its tolerance changes
+- **THEN** its model fingerprint changes
+- **AND** a previously persisted snapshot tied to the old fingerprint is not treated as matching
+
+#### Scenario: Image graph participates in fingerprint
+
+- **WHEN** a model declares `image.onnx`
+- **THEN** that graph's identity participates in the fingerprint
+- **AND** an unreadable `image.onnx` produces a fingerprint error naming the file

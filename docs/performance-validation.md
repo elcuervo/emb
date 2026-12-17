@@ -3,7 +3,10 @@
 `BENCHMARK.md` reports measured numbers. This page defines which hosts those
 numbers may come from, what a recorded run is, and how a regression in the
 autotune path fails a pull request. Nothing here changes server behaviour: it
-is the contract the measurement tooling enforces.
+is the contract the measurement tooling enforces. The CUDA section in
+`BENCHMARK.md` is a shared-host first-look on Modal T4, not a host-qualified
+reference run; a reference GPU tier needs its own dedicated GPU host and
+separate qualification.
 
 ## Why the host has to be checked
 

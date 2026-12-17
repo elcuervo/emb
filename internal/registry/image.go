@@ -20,6 +20,15 @@ import (
 	"github.com/elcuervo/emb/internal/pipeline"
 )
 
+// imageGraphPath returns the graph path used by the image branch: image.onnx
+// when configured, otherwise the model's top-level onnx (shared-graph behavior).
+func imageGraphPath(cfg config.ModelConfig) string {
+	if cfg.Image != nil && cfg.Image.ONNX != "" {
+		return cfg.Image.ONNX
+	}
+	return cfg.ONNX
+}
+
 // ImageRunTiming is what one Embed call paid: the wait for a free session, the
 // wait at the process CPU gate, and the run itself (admission wait excluded).
 // Runs is one when the run reached the graph and zero when admission refused it.
@@ -458,16 +467,27 @@ func (e *ModelEntry) ImageDispatch() (preprocessUs, dispatchWaitUs, admissionWai
 
 func (e *ModelEntry) openImageResources() (*ImageResources, error) {
 	cfg := e.cfg
+	resolvedProvider, err := e.resolveProvider()
+	if err != nil {
+		return nil, fmt.Errorf("resolving execution provider for %q: %w", e.Name, err)
+	}
+	isCUDA := resolvedProvider.Resolved.Provider == onnx.ProviderCUDA
+	cpuPolicy := e.cpuPolicy && !isCUDA
 	// An explicit workers value bounds the image pool exactly as it bounds the
-	// embedding pool; unset keeps the RAM-derived auto-tune.
+	// embedding pool; unset keeps the RAM-derived auto-tune (one session on
+	// CUDA, where multiple sessions multiply GPU contexts).
 	numSessions := cfg.Workers
 	if numSessions <= 0 {
-		numSessions = autoTuneWorkers(cfg.ONNX, 0)
+		switch {
+		case isCUDA:
+			numSessions = 1
+		case e.cpuPolicy:
+			numSessions = 1
+		default:
+			numSessions = autoTuneWorkers(imageGraphPath(cfg), 0)
+		}
 	}
-	if e.cpuPolicy {
-		numSessions = 1
-	}
-	if tuned := int(e.tunedWorkers.Load()); e.cpuPolicy && cfg.Workers <= 0 && tuned > 0 {
+	if tuned := int(e.tunedWorkers.Load()); cpuPolicy && cfg.Workers <= 0 && tuned > 0 {
 		numSessions = tuned
 	}
 	if err := e.resolveImage().err; err != nil {
@@ -488,43 +508,52 @@ var (
 
 func (e *ModelEntry) buildImageResources(numSessions int) (*ImageResources, error) {
 	cfg := e.cfg
+	resolvedProvider, err := e.resolveProvider()
+	if err != nil {
+		return nil, fmt.Errorf("resolving execution provider for %q: %w", e.Name, err)
+	}
+	isCUDA := resolvedProvider.Resolved.Provider == onnx.ProviderCUDA
+	providerCfg := resolvedProvider.Resolved
+	cpuPolicy := e.cpuPolicy && !isCUDA
+	admitCPU := e.cpuPolicy && e.cpuGate != nil
+	graphPath := imageGraphPath(cfg)
 	resolved := e.resolveImage()
 	if resolved.err != nil {
 		return nil, resolved.err
 	}
 	plan, outputs := resolved.plan, resolved.outputs
 
-	inputInfos, err := imageGraphInputInfo(cfg.ONNX)
+	inputInfos, err := imageGraphInputInfo(graphPath)
 	if err != nil {
-		return nil, fmt.Errorf("reading input info for %q: %w", e.Name, err)
+		return nil, fmt.Errorf("reading input info for image graph %q of %q: %w", graphPath, e.Name, err)
 	}
 	inputNames := make([]string, len(inputInfos))
 	for i, in := range inputInfos {
 		inputNames[i] = in.Name
 	}
-	outInfo, err := imageGraphOutputInfo(cfg.ONNX)
+	outInfo, err := imageGraphOutputInfo(graphPath)
 	if err != nil {
-		return nil, fmt.Errorf("reading output info for %q: %w", e.Name, err)
+		return nil, fmt.Errorf("reading output info for image graph %q of %q: %w", graphPath, e.Name, err)
 	}
 	outputNames := make([]string, 0, len(outInfo))
 	for n := range outInfo {
 		outputNames = append(outputNames, n)
 	}
 
-	modelData, err := os.ReadFile(cfg.ONNX)
+	modelData, err := os.ReadFile(graphPath)
 	if err != nil {
-		return nil, fmt.Errorf("reading model file for %q: %w", e.Name, err)
+		return nil, fmt.Errorf("reading image graph %q for %q: %w", graphPath, e.Name, err)
 	}
 
 	intraThreads := cfg.IntraOpThreads
 	if intraThreads <= 0 {
-		if e.cpuPolicy {
+		if cpuPolicy {
 			intraThreads = e.cpuThreads
 		} else {
 			intraThreads = defaultIntraOpThreads()
 		}
 	}
-	if tuned := int(e.tunedThreads.Load()); e.cpuPolicy && cfg.IntraOpThreads <= 0 && tuned > 0 {
+	if tuned := int(e.tunedThreads.Load()); cpuPolicy && cfg.IntraOpThreads <= 0 && tuned > 0 {
 		intraThreads = tuned
 	}
 	execMode := onnx.ExecModeSequential
@@ -535,20 +564,24 @@ func (e *ModelEntry) buildImageResources(numSessions int) (*ImageResources, erro
 	sessions := make([]onnx.NamedSession, 0, numSessions)
 	for i := 0; i < numSessions; i++ {
 		spinning := cfg.AllowsSpinning()
-		if e.cpuPolicy && cfg.AllowSpinning == nil {
+		if cpuPolicy && cfg.AllowSpinning == nil {
 			spinning = false
 		}
 		sess, err := newNamedSession(
-			modelData, cfg.ONNX, inputNames, outputNames, intraThreads, cfg.InterOpThreads, execMode, spinning,
+			modelData, graphPath, inputNames, outputNames, intraThreads, cfg.InterOpThreads, execMode, spinning, providerCfg,
 		)
 		if err != nil {
 			for _, opened := range sessions {
 				_ = opened.Close()
 			}
-			return nil, fmt.Errorf("creating image session %d for %q: %w", i, e.Name, err)
+			return nil, fmt.Errorf("creating image session %d for %q (image graph %q): %w", i, e.Name, graphPath, err)
 		}
-		if e.cpuGate != nil {
-			sess = &budgetedNamedSession{NamedSession: sess, gate: e.cpuGate, width: intraThreads}
+		if admitCPU {
+			width := intraThreads
+			if isCUDA {
+				width = 1
+			}
+			sess = &budgetedNamedSession{NamedSession: sess, gate: e.cpuGate, width: width}
 		}
 		sessions = append(sessions, sess)
 	}
@@ -756,6 +789,26 @@ func staticSquareSize(dims []int64) int {
 	return 0
 }
 
+// loadImageModelMetadata prefers config.json beside the image graph and falls
+// back to the top-level graph's metadata when the split image graph has none.
+func loadImageModelMetadata(cfg config.ModelConfig, graphPath string) modelImageMetadata {
+	md := loadModelImageMetadata(graphPath)
+	if cfg.ONNX == "" || cfg.ONNX == graphPath {
+		return md
+	}
+	if md.PatchSize != 0 && md.NumRegisterTokens != nil {
+		return md
+	}
+	fallback := loadModelImageMetadata(cfg.ONNX)
+	if md.PatchSize == 0 {
+		md.PatchSize = fallback.PatchSize
+	}
+	if md.NumRegisterTokens == nil {
+		md.NumRegisterTokens = fallback.NumRegisterTokens
+	}
+	return md
+}
+
 // resolveImageResources produces the immutable preprocessing plan and the named
 // outputs for a model. Preprocessing fields follow a fixed authority order —
 // explicit config, then the export's preprocessor_config.json, then the named
@@ -770,11 +823,30 @@ func resolveImageResources(cfg config.ModelConfig, name string) (imageproc.Plan,
 	if err != nil {
 		return imageproc.Plan{}, nil, src, err
 	}
-	outInfo, err := imageGraphOutputInfo(cfg.ONNX)
+	graphPath := imageGraphPath(cfg)
+	outInfo, err := imageGraphOutputInfo(graphPath)
 	if err != nil {
-		return imageproc.Plan{}, nil, src, fmt.Errorf("model %q: reading output info: %w", name, err)
+		return imageproc.Plan{}, nil, src, fmt.Errorf("model %q: reading output info for image graph %q: %w", name, graphPath, err)
 	}
-	outputs, err := resolveImageOutputs(cfg, name, plan.Size, preset, presetSet, outInfo, loadModelImageMetadata(cfg.ONNX))
+	if cfg.Image.ONNX != "" {
+		inputInfos, err := imageGraphInputInfo(graphPath)
+		if err != nil {
+			return imageproc.Plan{}, nil, src, fmt.Errorf("model %q: reading input info for image graph %q: %w", name, graphPath, err)
+		}
+		inputNames := make([]string, len(inputInfos))
+		hasInput := false
+		for i, in := range inputInfos {
+			inputNames[i] = in.Name
+			if in.Name == plan.Input {
+				hasInput = true
+			}
+		}
+		if !hasInput {
+			return imageproc.Plan{}, nil, src, fmt.Errorf("model %q: image.input %q not found in image graph %q inputs (%s)",
+				name, plan.Input, graphPath, strings.Join(inputNames, ", "))
+		}
+	}
+	outputs, err := resolveImageOutputs(cfg, name, plan.Size, preset, presetSet, outInfo, loadImageModelMetadata(cfg, graphPath))
 	if err != nil {
 		return imageproc.Plan{}, nil, src, err
 	}
@@ -859,7 +931,11 @@ func resolveImagePlan(cfg config.ModelConfig, name string) (imageproc.Plan, imag
 		src.Resample = "explicit"
 	}
 
-	pp, err := loadPreprocessorConfig(cfg.ONNX)
+	graphPath := imageGraphPath(cfg)
+	pp, err := loadPreprocessorConfig(graphPath)
+	if err == nil && pp == nil && cfg.ONNX != "" && cfg.ONNX != graphPath {
+		pp, err = loadPreprocessorConfig(cfg.ONNX)
+	}
 	if err != nil {
 		return imageproc.Plan{}, src, fmt.Errorf("model %q: %w", name, err)
 	}
@@ -917,7 +993,7 @@ func resolveImagePlan(cfg config.ModelConfig, name string) (imageproc.Plan, imag
 
 	// Graph detection fills an unset image input and size.
 	if plan.Input == "" {
-		detName, detSize, found := detectImageInput(cfg.ONNX)
+		detName, detSize, found := detectImageInput(graphPath)
 		if found {
 			plan.Input = detName
 			src.Input = "graph"
@@ -932,7 +1008,7 @@ func resolveImagePlan(cfg config.ModelConfig, name string) (imageproc.Plan, imag
 		// config that names the tensor but omits image.size rejects a model whose
 		// static spatial size is right there.
 		if plan.Size == 0 {
-			if infos, err := onnx.GetInputInfo(cfg.ONNX); err == nil {
+			if infos, err := onnx.GetInputInfo(graphPath); err == nil {
 				if sz := staticInputSize(infos, plan.Input); sz > 0 {
 					plan.Size = sz
 					src.Size = "graph"
@@ -948,7 +1024,7 @@ func resolveImagePlan(cfg config.ModelConfig, name string) (imageproc.Plan, imag
 		src.Size = "explicit"
 	}
 	if plan.Size <= 0 {
-		return imageproc.Plan{}, src, fmt.Errorf("model %q: image.size could not be determined from config, preprocessor_config.json, or the ONNX graph; set image.size explicitly", name)
+		return imageproc.Plan{}, src, fmt.Errorf("model %q: image.size could not be determined from config, preprocessor_config.json, or image graph %q; set image.size explicitly", name, imageGraphPath(cfg))
 	}
 	if err := validateImagePlan(name, plan); err != nil {
 		return imageproc.Plan{}, src, err

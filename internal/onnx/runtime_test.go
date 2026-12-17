@@ -33,7 +33,7 @@ func TestRuntimeSessionFailedOutputCreationIsNotReused(t *testing.T) {
 		data, "",
 		[]string{"input_ids", "attention_mask", "token_type_ids"},
 		[]string{"last_hidden_state"},
-		384, 3, 1, 2, ExecModeSequential, true,
+		384, 3, 1, 2, ExecModeSequential, true, ProviderConfig{},
 	)
 	if err != nil {
 		t.Skipf("session creation failed (model mismatch?): %v", err)
@@ -376,7 +376,7 @@ func TestNewRuntimeSessionFromBytesErrors(t *testing.T) {
 		newSessionOptionsRaw = func() (*ort.SessionOptions, error) { return nil, boom }
 		t.Cleanup(func() { newSessionOptionsRaw = real })
 
-		if _, err := NewRuntimeSessionFromBytes(nil, "", nil, nil, 1, 3, 1, 1, ExecModeSequential, true); !errors.Is(err, boom) {
+		if _, err := NewRuntimeSessionFromBytes(nil, "", nil, nil, 1, 3, 1, 1, ExecModeSequential, true, ProviderConfig{}); !errors.Is(err, boom) {
 			t.Fatalf("options failure = %v, want the injected error", err)
 		}
 	})
@@ -386,21 +386,21 @@ func TestNewRuntimeSessionFromBytesErrors(t *testing.T) {
 		addSessionConfigEntry = func(*ort.SessionOptions, string, string) error { return boom }
 		t.Cleanup(func() { addSessionConfigEntry = real })
 
-		_, err := NewRuntimeSessionFromBytes(nil, "/models/x/model.onnx", nil, nil, 1, 3, 1, 1, ExecModeSequential, true)
+		_, err := NewRuntimeSessionFromBytes(nil, "/models/x/model.onnx", nil, nil, 1, 3, 1, 1, ExecModeSequential, true, ProviderConfig{})
 		if !errors.Is(err, boom) || !strings.Contains(err.Error(), `setting external initializers folder "/models/x"`) {
 			t.Fatalf("folder failure = %v, want the injected error naming the folder", err)
 		}
 	})
 
 	t.Run("session creation names the model", func(t *testing.T) {
-		_, err := NewRuntimeSessionFromBytes([]byte("not onnx"), "/models/x/model.onnx", []string{"x"}, []string{"y"}, 4, 2, 1, 1, ExecModeSequential, true)
+		_, err := NewRuntimeSessionFromBytes([]byte("not onnx"), "/models/x/model.onnx", []string{"x"}, []string{"y"}, 4, 2, 1, 1, ExecModeSequential, true, ProviderConfig{})
 		if err == nil || !strings.Contains(err.Error(), "/models/x") || !strings.Contains(err.Error(), "/models/x:") && !strings.Contains(err.Error(), "/models/x\"") {
 			t.Fatalf("session failure = %v, want the model path named", err)
 		}
 	})
 
 	t.Run("inline bytes session creation", func(t *testing.T) {
-		_, err := NewRuntimeSessionFromBytes([]byte("not onnx"), "", []string{"x"}, []string{"y"}, 4, 2, 1, 1, ExecModeSequential, true)
+		_, err := NewRuntimeSessionFromBytes([]byte("not onnx"), "", []string{"x"}, []string{"y"}, 4, 2, 1, 1, ExecModeSequential, true, ProviderConfig{})
 		if err == nil || !strings.Contains(err.Error(), "creating session:") {
 			t.Fatalf("inline session failure = %v, want a creating-session error", err)
 		}
@@ -410,7 +410,7 @@ func TestNewRuntimeSessionFromBytesErrors(t *testing.T) {
 func TestNewSessionOptionsDefaults(t *testing.T) {
 	ensureORT(t)
 	for _, mode := range []int{ExecModeSequential, ExecModeParallel} {
-		opts, err := newSessionOptions(0, 0, mode, true)
+		opts, err := newSessionOptions(0, 0, mode, true, ProviderConfig{})
 		if err != nil {
 			t.Fatalf("newSessionOptions(mode %d): %v", mode, err)
 		}
@@ -467,7 +467,7 @@ func TestRunPooledRankUsesConfiguredShape(t *testing.T) {
 	}
 	sess, err := NewRuntimeSessionFromBytes(data, model,
 		[]string{"input_ids", "attention_mask", "token_type_ids"}, []string{"last_hidden_state"},
-		384, 2, 1, 1, ExecModeSequential, true)
+		384, 2, 1, 1, ExecModeSequential, true, ProviderConfig{})
 	if err != nil {
 		t.Fatalf("opening the fixture session: %v", err)
 	}

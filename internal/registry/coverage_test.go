@@ -597,7 +597,7 @@ func TestEnsurePoolReportsConstructionFailures(t *testing.T) {
 		covSwapSeams(t)
 		want := errors.New("session failed")
 		newTokenizer = func(string, bool) (tokenizer.Tokenizer, error) { return registryTok{}, nil }
-		newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool) (onnx.Session, error) {
+		newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool, onnx.ProviderConfig) (onnx.Session, error) {
 			return nil, want
 		}
 		e := &ModelEntry{Name: "x", cfg: cfg}
@@ -612,7 +612,7 @@ func TestEnsurePoolAutoSelectsAMissingOutputTensor(t *testing.T) {
 	covSwapSeams(t)
 	newTokenizer = func(string, bool) (tokenizer.Tokenizer, error) { return registryTok{}, nil }
 	var outputs []string
-	newRuntimeSession = func(_ []byte, _ string, _, out []string, _ int, _ int, _ int, _ int, _ int, _ bool) (onnx.Session, error) {
+	newRuntimeSession = func(_ []byte, _ string, _, out []string, _ int, _ int, _ int, _ int, _ int, _ bool, _ onnx.ProviderConfig) (onnx.Session, error) {
 		outputs = out
 		return &fakeSession{}, nil
 	}
@@ -640,7 +640,7 @@ func TestEnsurePoolHonoursParallelExecutionMode(t *testing.T) {
 	covSwapSeams(t)
 	newTokenizer = func(string, bool) (tokenizer.Tokenizer, error) { return registryTok{}, nil }
 	var mode int
-	newRuntimeSession = func(_ []byte, _ string, _, _ []string, _ int, _ int, _ int, _ int, execMode int, _ bool) (onnx.Session, error) {
+	newRuntimeSession = func(_ []byte, _ string, _, _ []string, _ int, _ int, _ int, _ int, execMode int, _ bool, _ onnx.ProviderConfig) (onnx.Session, error) {
 		mode = execMode
 		return &fakeSession{}, nil
 	}
@@ -662,9 +662,12 @@ func TestEnsurePoolHonoursParallelExecutionMode(t *testing.T) {
 // ensurePool runs the calibration and admission paths.
 func covPolicyEntry(t *testing.T, cfg config.ModelConfig, gate *permit.Budget, share int, session func() (onnx.Session, error)) *ModelEntry {
 	t.Helper()
+	if cfg.ExecutionProvider == "" {
+		cfg.ExecutionProvider = "cpu"
+	}
 	covSwapSeams(t)
 	newTokenizer = func(string, bool) (tokenizer.Tokenizer, error) { return registryTok{}, nil }
-	newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool) (onnx.Session, error) {
+	newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool, onnx.ProviderConfig) (onnx.Session, error) {
 		return session()
 	}
 	e := &ModelEntry{Name: "policy", Dim: cfg.Dim, cfg: cfg}
@@ -707,7 +710,7 @@ func TestEnsurePoolCalibrationSessionFailureKeepsThePolicyLayout(t *testing.T) {
 	covSwapSeams(t)
 	newTokenizer = func(string, bool) (tokenizer.Tokenizer, error) { return registryTok{}, nil }
 	want := errors.New("session unavailable")
-	newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool) (onnx.Session, error) {
+	newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool, onnx.ProviderConfig) (onnx.Session, error) {
 		return nil, want
 	}
 	cfg := modelConfigOnMinilm(1, 0)
@@ -793,12 +796,13 @@ func TestOpenScriptResourcesPolicyWrapsSessionsInTheGate(t *testing.T) {
 	if err := os.WriteFile(model, []byte("weights"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	newNamedSession = func([]byte, string, []string, []string, int, int, int, bool) (onnx.NamedSession, error) {
+	newNamedSession = func([]byte, string, []string, []string, int, int, int, bool, onnx.ProviderConfig) (onnx.NamedSession, error) {
 		return &fakeNamedSession{}, nil
 	}
 
 	e := &ModelEntry{Name: "script", cfg: config.ModelConfig{
 		ONNX:                    model,
+		ExecutionProvider:       "cpu",
 		IntraOpThreads:          4,
 		ScriptCallersPerSession: 2,
 	}}
@@ -826,11 +830,11 @@ func TestOpenScriptResourcesUsesTunedCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	var threads int
-	newNamedSession = func(_ []byte, _ string, _, _ []string, intra int, _ int, _ int, _ bool) (onnx.NamedSession, error) {
+	newNamedSession = func(_ []byte, _ string, _, _ []string, intra int, _ int, _ int, _ bool, _ onnx.ProviderConfig) (onnx.NamedSession, error) {
 		threads = intra
 		return &fakeNamedSession{}, nil
 	}
-	e := &ModelEntry{Name: "tuned", cfg: config.ModelConfig{ONNX: model}}
+	e := &ModelEntry{Name: "tuned", cfg: config.ModelConfig{ONNX: model, ExecutionProvider: "cpu"}}
 	e.cpuPolicy = true
 	e.cpuThreads = 2
 	e.tunedWorkers.Store(3)
@@ -852,7 +856,7 @@ func TestOpenScriptResourcesFlagsDynamicQuantization(t *testing.T) {
 	if err := os.WriteFile(model, []byte("weights DynamicQuantizeLinear weights"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	newNamedSession = func([]byte, string, []string, []string, int, int, int, bool) (onnx.NamedSession, error) {
+	newNamedSession = func([]byte, string, []string, []string, int, int, int, bool, onnx.ProviderConfig) (onnx.NamedSession, error) {
 		return &fakeNamedSession{}, nil
 	}
 	e := &ModelEntry{Name: "dql", cfg: config.ModelConfig{ONNX: model, ScriptWorkers: 1}}
@@ -883,7 +887,7 @@ func TestPreloadReportsFailures(t *testing.T) {
 		newTokenizer = func(string, bool) (tokenizer.Tokenizer, error) { return registryTok{}, nil }
 		covGraphMeta(t, []string{"input_ids"}, map[string]onnx.OutputInfo{"out": {Rank: 3}}, nil)
 		want := errors.New("no session")
-		newNamedSession = func([]byte, string, []string, []string, int, int, int, bool) (onnx.NamedSession, error) {
+		newNamedSession = func([]byte, string, []string, []string, int, int, int, bool, onnx.ProviderConfig) (onnx.NamedSession, error) {
 			return nil, want
 		}
 		model := filepath.Join(t.TempDir(), "model.onnx")
@@ -902,7 +906,7 @@ func TestPreloadReportsFailures(t *testing.T) {
 		_, entry := loadModelFixture(t, imageFixtureConfig())
 		entry.cfg.ImagePreload = true
 		want := errors.New("no image session")
-		newNamedSession = func([]byte, string, []string, []string, int, int, int, bool) (onnx.NamedSession, error) {
+		newNamedSession = func([]byte, string, []string, []string, int, int, int, bool, onnx.ProviderConfig) (onnx.NamedSession, error) {
 			return nil, want
 		}
 		if err := entry.Preload(); !errors.Is(err, want) {
@@ -932,7 +936,7 @@ func TestResolveReadyRunsTheBackgroundLoadSynchronously(t *testing.T) {
 		covSwapSeams(t)
 		initORT(t)
 		newTokenizer = func(string, bool) (tokenizer.Tokenizer, error) { return registryTok{}, nil }
-		newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool) (onnx.Session, error) {
+		newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool, onnx.ProviderConfig) (onnx.Session, error) {
 			return &fakeSession{}, nil
 		}
 		entry, err := LoadModelDeferred(modelConfigOnMinilm(0, 1), "lazy")
@@ -1586,7 +1590,7 @@ func TestOpenScriptResourcesHonoursParallelExecutionMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	var mode int
-	newNamedSession = func(_ []byte, _ string, _, _ []string, _ int, _ int, execMode int, _ bool) (onnx.NamedSession, error) {
+	newNamedSession = func(_ []byte, _ string, _, _ []string, _ int, _ int, execMode int, _ bool, _ onnx.ProviderConfig) (onnx.NamedSession, error) {
 		mode = execMode
 		return &fakeNamedSession{}, nil
 	}

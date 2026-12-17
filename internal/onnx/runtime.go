@@ -101,8 +101,9 @@ func (s *RuntimeSession) ensureInputs(inputIDs, attnMask []int64, batchSize, seq
 // modelPath is the file the bytes came from (or "" for inline test bytes); its
 // directory is where ORT resolves external initializers, so a graph whose
 // weights live in a sidecar loads independently of the working directory.
-func NewRuntimeSessionFromBytes(data []byte, modelPath string, inputNames, outputNames []string, dim int, outputRank int, intraOpThreads, interOpThreads int, execMode int, allowSpinning bool) (*RuntimeSession, error) {
-	opts, err := newSessionOptions(intraOpThreads, interOpThreads, execMode, allowSpinning)
+// provider is the resolved execution provider applied to the session options.
+func NewRuntimeSessionFromBytes(data []byte, modelPath string, inputNames, outputNames []string, dim int, outputRank int, intraOpThreads, interOpThreads int, execMode int, allowSpinning bool, provider ProviderConfig) (*RuntimeSession, error) {
+	opts, err := newSessionOptions(intraOpThreads, interOpThreads, execMode, allowSpinning, provider)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +160,7 @@ func sessionCreateError(modelPath string, err error) error {
 // newSessionOptionsRaw is a seam so the options-creation failure is testable.
 var newSessionOptionsRaw = ort.NewSessionOptions
 
-func newSessionOptions(intraOpThreads, interOpThreads int, execMode int, allowSpinning bool) (*ort.SessionOptions, error) {
+func newSessionOptions(intraOpThreads, interOpThreads int, execMode int, allowSpinning bool, provider ProviderConfig) (*ort.SessionOptions, error) {
 	opts, err := newSessionOptionsRaw()
 	if err != nil {
 		return nil, fmt.Errorf("creating session options: %w", err)
@@ -187,6 +188,11 @@ func newSessionOptions(intraOpThreads, interOpThreads int, execMode int, allowSp
 		_ = opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0")
 	}
 	_ = opts.SetLogSeverityLevel(ort.LoggingLevelFatal)
+
+	if err := applyExecutionProvider(opts, provider); err != nil {
+		_ = opts.Destroy()
+		return nil, err
+	}
 
 	return opts, nil
 }

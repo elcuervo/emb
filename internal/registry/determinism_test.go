@@ -96,16 +96,17 @@ func requireMinilm(t *testing.T) {
 func modelConfigOnMinilm(timeoutMS int, workers int) config.ModelConfig {
 	t := timeoutMS
 	return config.ModelConfig{
-		ONNX:         "../../models/minilm/model.onnx",
-		Tokenizer:    "../../models/minilm/tokenizer.json",
-		Quantize:     "off",
-		OutputTensor: "last_hidden_state",
-		Pooling:      "mean",
-		Normalize:    true,
-		MaxLength:    128,
-		Dim:          384,
-		Workers:      workers,
-		Batching:     config.BatchingConfig{Timeout: &t},
+		ONNX:              "../../models/minilm/model.onnx",
+		Tokenizer:         "../../models/minilm/tokenizer.json",
+		ExecutionProvider: "cpu",
+		Quantize:          "off",
+		OutputTensor:      "last_hidden_state",
+		Pooling:           "mean",
+		Normalize:         true,
+		MaxLength:         128,
+		Dim:               384,
+		Workers:           workers,
+		Batching:          config.BatchingConfig{Timeout: &t},
 	}
 }
 
@@ -123,7 +124,7 @@ func openRegistry(t *testing.T, cfg config.ModelConfig, sensitive bool) (*Regist
 	newTokenizer = func(string, bool) (tokenizer.Tokenizer, error) { return registryTok{}, nil }
 
 	var opens atomic.Int64
-	newRuntimeSession = func(data []byte, modelPath string, inputNames, outputNames []string, dim int, rank, intraOpThreads, interOpThreads, execMode int, allowSpinning bool) (onnx.Session, error) {
+	newRuntimeSession = func(data []byte, modelPath string, inputNames, outputNames []string, dim int, rank, intraOpThreads, interOpThreads, execMode int, allowSpinning bool, provider onnx.ProviderConfig) (onnx.Session, error) {
 		opens.Add(1)
 		return &fakeSession{sensitive: sensitive}, nil
 	}
@@ -240,7 +241,7 @@ func TestEnsurePoolProbeErrorClassifiesSeparately(t *testing.T) {
 	newTokenizer = func(string, bool) (tokenizer.Tokenizer, error) { return registryTok{}, nil }
 
 	var opens atomic.Int64
-	newRuntimeSession = func(data []byte, modelPath string, inputNames, outputNames []string, dim int, rank, intraOpThreads, interOpThreads, execMode int, allowSpinning bool) (onnx.Session, error) {
+	newRuntimeSession = func(data []byte, modelPath string, inputNames, outputNames []string, dim int, rank, intraOpThreads, interOpThreads, execMode int, allowSpinning bool, provider onnx.ProviderConfig) (onnx.Session, error) {
 		opens.Add(1)
 		return &errSession{}, nil
 	}

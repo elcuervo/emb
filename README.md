@@ -166,6 +166,34 @@ Docker needs a mounted config — the image entrypoint is
 docker run -v ./models:/models elcuervo/emb -config /models/config.yaml
 ```
 
+The CPU multi-arch image (`Dockerfile`) is published as `elcuervo/emb` (including
+`latest`). For NVIDIA GPU hosts, the linux/amd64 CUDA image is built with the
+pinned CUDA 13/cuDNN 9 runtime and ONNX Runtime GPU package:
+
+```bash
+# Published by the release workflow as elcuervo/emb:cuda-<version> (and
+# cuda-latest on stable releases)
+docker run --gpus all -v ./models:/models \
+  elcuervo/emb:cuda-0.5.0 -config /models/config.yaml
+
+# Local build, Docker archive, or push to your registry
+just docker-cuda
+just docker-cuda-save                 # dist/emb-cuda-<version>.tar
+just docker-push-cuda
+```
+
+The image requires the host NVIDIA driver (R580+ for CUDA 13) and container
+runtime; the driver is never bundled. See
+[AWS GPU deployment](docs/aws-gpu-deployment.md) for ECR/ECS/EKS/EC2 usage,
+RESP/TCP health checks, multi-GPU guidance, and configuration. GPU measurements
+are in [BENCHMARK.md](BENCHMARK.md#cuda-gpu-modal-t4); on a Modal Tesla T4 with
+`Xenova/all-MiniLM-L6-v2` fp32 (`dim 384`, batching on), CUDA measured ~2.8×
+sequential, ~4.2× at concurrency 4, and ~6.7× concurrent-16 throughput over
+the same-container 17-vCPU CPU baseline. Those shared-host numbers are
+first-look comparisons, not a qualified reference host. `just bench-gpu-modal`
+runs the CUDA smoke and CPU comparison on Modal; `just bench-gpu-sweep` runs
+the configuration sweep.
+
 The `emb` gem is the Ruby client; the `emb-server` gem ships the server binaries
 (`emb`, `emb-top`, `emb-stress`). `emb-sidekick` comes from the release archive
 or `just build`.
@@ -200,6 +228,7 @@ Model download, coverage gate, verification harness and CI rules are in
 | [Commands](docs/commands.md) | Every command, `BLOB` / `VALUES`, RESP3, image replies |
 | [Configuration](docs/configuration.md) | Config file, model options, images, batching, cache, CPU budget |
 | [Image models](docs/image-models.md) | The DINOv3 catalog, ONNX dialects, named outputs, presets |
+| [AWS GPU deployment](docs/aws-gpu-deployment.md) | CUDA image, ECS/EKS/EC2 GPU fixtures, RESP TCP/NLB exposure, smoke checks |
 | [Scripting](docs/scripting.md) | Lua `EMB.EVAL` / `EMB.EVSHA` surface and examples |
 | [Operations](docs/operations.md) | Health, limits, observability, `emb-top`, `emb-sidekick`, load testing |
 | [Clients](docs/clients.md) | Ruby, Python and Go recipes |

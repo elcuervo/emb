@@ -94,9 +94,10 @@ func TestImageResourcesErrorBranches(t *testing.T) {
 	preResolved := func(t *testing.T) *ModelEntry {
 		t.Helper()
 		e := &ModelEntry{Name: "tiny", cfg: config.ModelConfig{
-			ONNX:    writeTinyImageModel(t),
-			Workers: 1,
-			Image:   &config.ImageConfig{Outputs: []config.ImageOutputConfig{{Name: "e", Tensor: "pooler_output"}}},
+			ONNX:              writeTinyImageModel(t),
+			ExecutionProvider: "cpu",
+			Workers:           1,
+			Image:             &config.ImageConfig{Outputs: []config.ImageOutputConfig{{Name: "e", Tensor: "pooler_output"}}},
 		}}
 		if _, err := e.ImagePlan(); err != nil {
 			t.Fatalf("resolving the tiny plan: %v", err)
@@ -139,7 +140,7 @@ func TestImageResourcesErrorBranches(t *testing.T) {
 			return map[string]onnx.OutputInfo{"pooler_output": {Name: "pooler_output", Rank: 2, Dim: 3}}, nil
 		})
 		e.cfg.ONNX = filepath.Join(t.TempDir(), "missing.onnx")
-		if _, err := e.buildImageResources(1); err == nil || !strings.Contains(err.Error(), "reading model file") {
+		if _, err := e.buildImageResources(1); err == nil || !strings.Contains(err.Error(), "reading image graph") {
 			t.Fatalf("build error = %v, want the read failure", err)
 		}
 	})
@@ -159,11 +160,12 @@ func TestImageResourcesErrorBranches(t *testing.T) {
 
 	t.Run("cpu policy and gate", func(t *testing.T) {
 		e := &ModelEntry{Name: "tuned", cfg: config.ModelConfig{
-			ONNX:           writeTinyImageModel(t),
-			Workers:        0,
-			ExecutionMode:  "parallel",
-			IntraOpThreads: 0,
-			Image:          &config.ImageConfig{Outputs: []config.ImageOutputConfig{{Name: "e", Tensor: "pooler_output"}}},
+			ONNX:              writeTinyImageModel(t),
+			ExecutionProvider: "cpu",
+			Workers:           0,
+			ExecutionMode:     "parallel",
+			IntraOpThreads:    0,
+			Image:             &config.ImageConfig{Outputs: []config.ImageOutputConfig{{Name: "e", Tensor: "pooler_output"}}},
 		}}
 		e.cpuPolicy = true
 		e.cpuThreads = 2
@@ -176,7 +178,7 @@ func TestImageResourcesErrorBranches(t *testing.T) {
 		t.Cleanup(func() { newNamedSession = real })
 		var threads, mode int
 		var spinning bool
-		newNamedSession = func(_ []byte, _ string, _, _ []string, intra, _ int, execMode int, allowSpinning bool) (onnx.NamedSession, error) {
+		newNamedSession = func(_ []byte, _ string, _, _ []string, intra, _ int, execMode int, allowSpinning bool, _ onnx.ProviderConfig) (onnx.NamedSession, error) {
 			threads, mode, spinning = intra, execMode, allowSpinning
 			return &countingSession{closes: new(atomic.Int64)}, nil
 		}

@@ -1,0 +1,135 @@
+# Reference EKS GPU deployment for emb (CUDA image).
+# Prerequisites: an EKS GPU node group (e.g. g5, g6, p4d/p5 families) with the
+# NVIDIA device plugin and NVIDIA container runtime configured. The image
+# exposes RESP over TCP on 6379; there is no HTTP inference endpoint.
+#
+# Replace 123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-0.5.0 and the
+# volume references with your own. The config directory must contain config.yaml
+# (models point at files under /models).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: emb-models
+spec:
+  # EFS CSI dynamic provisioning supports ReadWriteMany, not ReadOnlyMany;
+  # the Deployment mounts it readOnly: true below.
+  accessModes: ["ReadWriteMany"]
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 1Ti
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: emb-config
+data:
+  config.yaml: |
+    listen: ":6379"
+    models:
+      siglip2:
+        onnx: /models/siglip2/text_model.onnx
+        image:
+          onnx: /models/siglip2/vision_model.onnx
+          preset: siglip
+          size: 224
+          outputs:
+            - {name: embedding, tensor: pooler_output}
+        execution_provider: auto
+        preload: true
+        image_preload: true
+        workers: 1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: emb-gpu
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: emb-gpu
+  template:
+    metadata:
+      labels:
+        app: emb-gpu
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+        nvidia.com/gpu.present: "true"
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: emb
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-0.5.0
+          args: ["-config", "/etc/emb/config.yaml"]
+          ports:
+            - name: resp
+              containerPort: 6379
+              protocol: TCP
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+              memory: 16Gi
+              cpu: "8"
+            requests:
+              memory: 8Gi
+              cpu: "4"
+          startupProbe:
+            exec:
+              command: ["/usr/local/bin/emb-healthcheck"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/emb-healthcheck"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/emb-healthcheck"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: config
+              mountPath: /etc/emb
+              readOnly: true
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: emb-models
+        - name: config
+          configMap:
+            name: emb-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: emb-gpu-nlb
+  annotations:
+    # Private NLB; restrict its security group and configure RESP auth/TLS
+    # (see docs/aws-gpu-deployment.md) before exposing it to clients.
+    service.beta.kubernetes.io/aws-load-balancer-type: nlb
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+    service.beta.kubernetes.io/aws-load-balancer-internal: "true"
+    service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    app: emb-gpu
+  ports:
+    - name: resp
+      port: 6379
+      targetPort: resp
+      protocol: TCP

@@ -83,7 +83,7 @@ func newVisionImageResources(t *testing.T, dir string, image *config.ImageConfig
 	}
 	sort.Strings(outputNames)
 
-	sess, err := onnx.NewNamedRuntimeSessionFromBytes(modelData, onnxPath, inputNames, outputNames, 1, 1, onnx.ExecModeSequential, true)
+	sess, err := onnx.NewNamedRuntimeSessionFromBytes(modelData, onnxPath, inputNames, outputNames, 1, 1, onnx.ExecModeSequential, true, onnx.ProviderConfig{})
 	if err != nil {
 		t.Fatalf("opening vision session: %v", err)
 	}

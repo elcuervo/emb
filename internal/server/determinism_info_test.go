@@ -76,6 +76,24 @@ func TestINFOSurfacesBatchDeterminism(t *testing.T) {
 				tc.model, gotTimeout, tc.wantEffectiveTimeoutMS)
 		}
 	}
+
+	conn.Write(respCommand("EMB.INFO", "ok"))
+	fields := statsFields(t, parseRESP(t, readRESP(t, conn)))
+	if got := bulkOf(t, fields["execution_provider"]); got != "auto" {
+		t.Errorf("execution_provider = %q, want auto", got)
+	}
+	if got := bulkOf(t, fields["execution_provider_resolved"]); got != "pending" {
+		t.Errorf("execution_provider_resolved = %q, want pending for an unloaded model", got)
+	}
+	if got := bulkOf(t, fields["execution_provider_reason"]); got != "" {
+		t.Errorf("execution_provider_reason = %q, want empty while pending", got)
+	}
+	if got := intOf(t, fields["cuda_device_id"]); got != 0 {
+		t.Errorf("cuda_device_id = %d, want 0", got)
+	}
+	if got := bulkOf(t, fields["batch_determinism_tolerance"]); got != "0.0001" {
+		t.Errorf("batch_determinism_tolerance = %q, want 0.0001 (unresolved auto default)", got)
+	}
 }
 
 func TestSTATSPerModelIncludesDeterminism(t *testing.T) {
@@ -85,7 +103,7 @@ func TestSTATSPerModelIncludesDeterminism(t *testing.T) {
 
 	conn.Write(respCommand("EMB.STATS"))
 	body := readRESP(t, conn)
-	for _, want := range []string{"det=passed", "det=failed", "det=untested"} {
+	for _, want := range []string{"det=passed", "det=failed", "det=untested", "provider=pending", "tolerance=0.0001"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("EMB.STATS missing %q in:\n%s", want, body)
 		}

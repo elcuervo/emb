@@ -5,6 +5,63 @@ All notable changes to `emb` are documented here. The format follows
 `vMAJOR.MINOR.PATCH`, with a `.preN` suffix for a prerelease. The client gem's
 changelog is [gems/emb/CHANGELOG.md](gems/emb/CHANGELOG.md).
 
+## [Unreleased]
+
+### Added
+
+- Per-model execution provider selection: `execution_provider` (`auto` | `cpu` |
+  `cuda`), `cuda_device_id`, and CUDA session options across embedding, image,
+  and scripted sessions. `auto` resolves CUDA when usable and falls back to CPU
+  with a recorded reason; explicit `cuda` fails model load instead of silently
+  falling back. Boot logs and `EMB.INFO`/`EMB.STATS` report configured and
+  resolved provider, device, reason, and effective tolerance.
+- Provider-aware batch determinism: CPU stays byte-exact; CUDA compares with
+  `batch_determinism_tolerance` (default `1e-4`, explicit `0` restores
+  byte-exactness). Failed probes still degrade to the unbatched path.
+- GPU-aware session sizing: CUDA models default unset `workers`,
+  `script_workers`, and image session counts to one session and skip CPU
+  calibration/policy multiplication; explicit worker counts remain honored.
+- Optional `image.onnx` for split text/vision exports (for example SigLIP2
+  `text_model.onnx` + `vision_model.onnx`); preprocessing metadata resolves
+  beside the image graph and the image branch uses the model's resolved
+  provider.
+ - CUDA server image (`Dockerfile.cuda`, linux/amd64) built from the pinned
+   `Microsoft.ML.OnnxRuntime.Gpu` package and CUDA/cuDNN runtime base, CI build
+   coverage (`cuda-image` job), `just docker-cuda`, a guarded
+   `scripts/gpu-smoke.sh`, AWS ECS/EKS fixtures under `deploy/aws/`, and
+   `docs/aws-gpu-deployment.md` (RESP over TCP; SageMaker endpoints need a
+   separate HTTP adapter). Release builds publish `elcuervo/emb:cuda-<version>`
+   (and `cuda-latest` on stable releases); `just docker-cuda-save` produces a
+   Docker-loadable archive and `just docker-push-cuda` pushes the versioned image.
+ - CLI flags `-model-execution-provider`, `-model-cuda-device-id`,
+   `-model-batch-determinism-tolerance`, and `-model-image-onnx`.
+ - Modal GPU validation and benchmark targets (`bench/gpu/modal_smoke.py`,
+   `just bench-gpu-modal`, `just bench-gpu-sweep`) that build `Dockerfile.cuda`
+   remotely, verify CUDA `auto`/explicit resolution, architecture inference,
+   replies, and batch determinism, and compare CUDA with a same-container CPU
+   baseline. A Modal T4 sweep validated the default CUDA configuration (one
+   session, batching on, `intra_op_threads` cores−2, `tokenize_workers`
+   min(4, cores), ORT default spinning) as best overall; tuning alternatives
+   stayed within shared-host noise.
+
+### Changed
+
+- Model fingerprints include `execution_provider`, `cuda_device_id`, effective
+  `batch_determinism_tolerance`, `image.onnx` path/content identity, and the
+  resolved image preprocessing/output plan (including metadata beside the image
+  graph). Changing any of these invalidates a previously persisted cache
+  snapshot once.
+- `auto` CUDA resolution probes the device with a tiny session and kernel run
+  (CPU fallback disabled), so missing runtime libraries, invalid
+  `cuda_device_id`, and unsupported GPU compute capabilities fall back to CPU
+  instead of failing later at model load; the CUDA image pins CUDA 13.0.2 /
+  cuDNN 9 to match ONNX Runtime GPU 1.27.1 (driver R580+).
+- `auto` CUDA resolution infers the GPU compute capability automatically and
+  reports `arch sm_XX` in the provider resolution reason/boot log. Added a
+  guarded real-host CUDA integration test (`TestCUDAExecutionProviderIntegration`)
+  covering provider probe/arch inference, session creation, embedding, and
+  batch-composition tolerance on the committed plain-emb fixture.
+
 ## [0.5.0.pre1] - 2026-11-30
 
 ### Added

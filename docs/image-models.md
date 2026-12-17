@@ -76,6 +76,60 @@ Preprocessing itself is unchanged from the rest of the image path: decode →
 resize (square squash unless `crop: center`) → rescale → per-channel normalize,
 producing `[1, 3, size, size]` float32 RGB.
 
+## Split SigLIP2 exports
+
+`EMB.IMG` supplies only the image tensor and requires the image graph to run
+from it alone. A fused SigLIP2 export that declares both `input_ids` and
+`pixel_values` therefore cannot serve `EMB.IMG` directly (it fails with a
+missing `input_ids` input); use the split export and point `image.onnx` at the
+vision graph. When a SigLIP2 export publishes separate text and vision graphs
+(`text_model.onnx` + `vision_model.onnx`), set `image.onnx` so text requests use
+the text graph and image requests use the vision graph:
+
+```yaml
+models:
+  siglip2:
+    onnx: ./models/siglip2/text_model.onnx
+    tokenizer: ./models/siglip2/tokenizer.json
+    output_tensor: text_embeds
+    pooling: none
+    normalize: true
+    dim: 768
+    max_length: 64
+    pad_output: true
+    execution_provider: auto      # or cuda
+    cuda_device_id: 0
+    image:
+      onnx: ./models/siglip2/vision_model.onnx
+      preset: siglip
+      size: 224
+      outputs:
+        - name: embedding
+          tensor: pooler_output
+```
+
+Preprocessing metadata is resolved beside the vision graph first
+(`vision_model.onnx`'s directory, then its parent for `preprocessor_config.json`
+and `config.json`), falling back to the top-level text graph's directory before
+the preset and built-in defaults, still in the order explicit config → metadata
+→ preset → graph → default. Both branches must produce `dim`-wide vectors; the
+dual-encoder pairing check rejects a mismatch at load. A missing or unreadable
+`image.onnx` fails model load naming the model and path, and `image.onnx` and
+its external initializer sidecars participate in the model fingerprint.
+
+Pairing check after boot:
+
+```bash
+redis-cli EMB siglip2 "a photo of a cat" | wc -c
+redis-cli -x EMB.IMG siglip2 < photo.jpg
+redis-cli EMB.INFO siglip2
+```
+
+Both text and image replies must be vectors of the configured dimension (768
+floats × 4 bytes per float32, 3072 bytes for the default `BLOB` reply), and
+`EMB.INFO` reports `execution_provider_resolved` (`cuda` when `auto` resolves
+CUDA, `cpu` on fallback, or `pending` until a lazy model loads).
+
 ## Layer one: a call, end to end
 
 The site's plate makes one call on one picture:
