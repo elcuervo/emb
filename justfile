@@ -524,6 +524,17 @@ bench-smoke:
 bench-plain-emb:
     @EMB_BENCH_SMOKE=1 {{ort_var}}="{{ort_lib}}:${{ort_var}}" go test ./internal/server/ -run PlainEMB -v -count=1 -timeout 600s
 
+# Run a CUDA smoke test and rough CUDA-vs-CPU benchmark on a Modal GPU. Builds
+# Dockerfile.cuda remotely and runs the real binary against models/minilm;
+# validates provider resolution, arch inference, reply shape, and batch
+# determinism. Requires `pip install modal` plus an authenticated Modal account
+# with a payment method for GPU functions.
+#   just bench-gpu-modal            # T4
+#   just bench-gpu-modal L4
+bench-gpu-modal gpu="T4": download-model
+    @command -v modal >/dev/null 2>&1 || { echo "ERROR: modal CLI not found (pip install modal)"; exit 1; }
+    @modal run bench/gpu/modal_smoke.py --gpu {{gpu}}
+
 # Run the dispatched reference workflow locally, including a Fargate bundle
 # and same-host self-diff. See the script header for model/runtime prerequisites.
 bench-reference-local:

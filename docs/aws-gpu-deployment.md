@@ -181,6 +181,15 @@ checks the returned vector length matches the model's `dim`, then asserts
 `EXPECT_PROVIDER=cpu` to smoke an explicit CPU configuration). On a TLS-enabled
 configuration, pass `--tls --cacert ...` to its `redis-cli` calls as well.
 
+For a one-off cloud check without provisioning AWS or a Docker GPU host,
+`just bench-gpu-modal [T4|L4|...]` builds `Dockerfile.cuda` on Modal and runs the
+real binary against `models/minilm` (requires `pip install modal`, an
+authenticated Modal account, and a payment method for GPU functions). It
+validates provider resolution, architecture inference, reply shape, and batch
+determinism, then reports rough sequential, batched, and concurrent timings
+for CUDA against a same-container CPU baseline. It does not exercise the
+Docker/NVIDIA container runtime or the AWS deployment wrapper.
+
 For a code-level GPU check, run the guarded integration test on a GPU host or
 GPU CI runner:
 
