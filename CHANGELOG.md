@@ -37,8 +37,15 @@ changelog is [gems/emb/CHANGELOG.md](gems/emb/CHANGELOG.md).
 ### Changed
 
 - Model fingerprints include `execution_provider`, `cuda_device_id`, effective
-  `batch_determinism_tolerance`, and `image.onnx` path/content identity. Changing
-  any of these invalidates a previously persisted cache snapshot once.
+  `batch_determinism_tolerance`, `image.onnx` path/content identity, and the
+  resolved image preprocessing/output plan (including metadata beside the image
+  graph). Changing any of these invalidates a previously persisted cache
+  snapshot once.
+- `auto` CUDA resolution probes the device with a tiny session and kernel run
+  (CPU fallback disabled), so missing runtime libraries, invalid
+  `cuda_device_id`, and unsupported GPU compute capabilities fall back to CPU
+  instead of failing later at model load; the CUDA image pins CUDA 13.0.2 /
+  cuDNN 9 to match ONNX Runtime GPU 1.27.1 (driver R580+).
 
 ## [0.5.0.pre1] - 2026-11-30
 

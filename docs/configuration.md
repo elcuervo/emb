@@ -651,10 +651,13 @@ No extra flag is needed — determinism is enforced by construction at load time
 Whenever a model loads with a batching window enabled, emb runs a one-shot probe
 (two canned texts, embedded once each alone and once co-batched; byte-compared
 on CPU, compared with the effective tolerance on CUDA; milliseconds, cached for
-the model's lifetime):
+the model's lifetime). The probe is a fast guard for the common dynamic-scale
+and reduction-order drift, not an exhaustive proof across every batch shape or
+precision: use `batch_determinism_tolerance` to bound CUDA elementwise drift,
+and `0` only when byte-exactness is required (as on CPU):
 
 - **Probe passes** (fp32 / static-QDQ graphs): batching stays enabled.
-- **Probe fails** (dynamic-quantized int8 graphs): the model automatically
+- **Probe fails** (batch-dependent or numerically drifting graphs): the model automatically
   degrades to the unbatched worker pool (single-row inference — deterministic),
   with a logged warning; `batching.timeout: 0` is *not* required and provides
   no additional determinism.

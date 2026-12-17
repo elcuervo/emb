@@ -21,9 +21,16 @@ amd64. The CUDA image is amd64-only.
 
 ## Prerequisites
 
-- GPU instance families: EC2 `g5`/`g6` (L4/L5), `g4dn`/`g5` (T4/A10G), or
-  `p4d`/`p5` (A100/H100) depending on model size; choose enough VRAM for the
-  loaded graphs (fp16/int8 exports reduce it).
+- GPU instance families: EC2 `g4dn` (T4, sm75), `g5` (A10G, sm86), `g6`
+  (L4/L40S, sm89), `p4d` (A100, sm80), `p5` (H100, sm90), or Blackwell families
+  depending on model size; choose enough VRAM for the loaded graphs (fp16/int8
+  exports reduce it). The ONNX Runtime 1.27.1 CUDA 13 packages ship SASS for
+  covered compute capabilities (no PTX fallback), so an unsupported GPU fails
+  the CUDA probe and `auto` resolves to CPU; check your GPU is covered before
+  choosing `execution_provider: cuda`.
+- A host NVIDIA driver supporting CUDA 13: R580 or newer for the pinned CUDA
+  13.0 runtime (the driver is injected by the NVIDIA container runtime, never
+  bundled in the image).
 - Approval and quota for GPU instances in the target region.
 - On EC2/EKS: the NVIDIA driver, the NVIDIA container toolkit/runtime, and —
   on EKS — the NVIDIA device plugin with the `nvidia.com/gpu` resource.
@@ -66,9 +73,13 @@ models:
 
 On CUDA, unset `workers` and `script_workers` default to one session per
 model, and image sessions default to one; set `workers` explicitly only after
-sizing VRAM (each session loads its own GPU weights/context). Batch determinism
-uses `batch_determinism_tolerance` (default `1e-4` on CUDA, `0` on CPU) and a
-failed probe still degrades to the unbatched path. Boot logs report
+sizing VRAM (each session loads its own GPU weights/context). `cuda_device_id`
+selects one GPU per model; for multi-GPU replicas run one process/container per
+GPU (restricting visible devices with `--gpus '"device=N"'` or
+`NVIDIA_VISIBLE_DEVICES`), or configure separate model entries with distinct
+`cuda_device_id`s. Batch determinism uses `batch_determinism_tolerance` (default
+`1e-4` on CUDA, `0` on CPU) and a failed probe still degrades to the unbatched
+path. Boot logs report
 `execution_provider=<resolved> configured=<configured> device=<id> reason=...`;
 `EMB.INFO <model>` and `EMB.STATS` report the resolved provider and tolerance.
 
@@ -91,10 +102,11 @@ Pins live in `.github/versions.env` (`ORT_VERSION`, `TOKENIZERS_VERSION`,
 `CUDA_VERSION`, `CUDNN_VERSION`); passing a mismatched build arg fails the
 build. ONNX Runtime GPU `1.27.1` links against CUDA 13 (`libcudart.so.13`,
 `libcublas.so.13`, `libcufft.so.12`, `libnvrtc.so.13`) and cuDNN 9, so the
-shipped pins are `CUDA_VERSION=13.1.1` and `CUDNN_VERSION=9`; the runtime base
-tag carries that CUDA/cuDNN userspace, and the build verifies the base provides
-the requested cuDNN major. The host NVIDIA driver is never bundled; the NVIDIA
-container runtime injects `libcuda.so.1` at run time.
+shipped pins are `CUDA_VERSION=13.0.2` (matching the CUDA 13.0 build in the
+ORT compatibility table, minimum driver R580+) and `CUDNN_VERSION=9`; the
+runtime base tag carries that CUDA/cuDNN userspace, and the build verifies the
+base provides the requested cuDNN major. The host NVIDIA driver is never
+bundled; the NVIDIA container runtime injects `libcuda.so.1` at run time.
 
 ## ECS (EC2 GPU capacity)
 

@@ -47,27 +47,101 @@ var CUDAProviderAvailable = func(deviceID int) error {
 // cudaProviderAvailable is the inner seam for tests in this package.
 var cudaProviderAvailable = probeCUDAProvider
 
-// probeCUDAProvider creates CUDA provider options, applies device_id, and
-// attaches them to temporary session options. It needs no model and never
-// creates a session; options are destroyed before returning.
+// probeCUDAProvider verifies that the CUDA execution provider can initialize
+// and execute a kernel on deviceID. Session options alone only load the provider
+// library: device id validation, CUDA/cuDNN runtime compatibility, and GPU
+// architecture coverage (CUDA 13 packages ship SASS with no PTX fallback) are
+// only proven by initializing a session and running a node on the device.
 func probeCUDAProvider(deviceID int) error {
-	cudaOpts, err := newCUDAProviderOptionsRaw()
+	opts, err := newSessionOptions(1, 1, ExecModeSequential, true, ProviderConfig{Provider: ProviderCUDA, DeviceID: deviceID})
 	if err != nil {
-		return fmt.Errorf("CUDA execution provider unavailable: %w", err)
-	}
-	defer func() { _ = cudaOpts.Destroy() }()
-	if err := cudaOpts.Update(map[string]string{"device_id": strconv.Itoa(deviceID)}); err != nil {
-		return fmt.Errorf("CUDA device %d unavailable: %w", deviceID, err)
-	}
-	opts, err := newSessionOptionsRaw()
-	if err != nil {
-		return fmt.Errorf("creating session options for CUDA probe: %w", err)
-	}
-	defer func() { _ = opts.Destroy() }()
-	if err := appendExecutionProviderCUDA(opts, cudaOpts); err != nil {
 		return fmt.Errorf("CUDA execution provider unavailable on device %d: %w", deviceID, err)
 	}
+	defer func() { _ = opts.Destroy() }()
+	// Fail session creation instead of silently falling back to the CPU EP.
+	if err := opts.AddSessionConfigEntry("session.disable_cpu_ep_fallback", "1"); err != nil {
+		return fmt.Errorf("configuring CUDA probe on device %d: %w", deviceID, err)
+	}
+	sess, err := ort.NewDynamicAdvancedSessionWithONNXData(cudaProbeModelBytes(), []string{"x", "y"}, []string{"z"}, opts)
+	if err != nil {
+		return fmt.Errorf("CUDA execution provider unavailable on device %d: %w", deviceID, err)
+	}
+	defer func() { _ = sess.Destroy() }()
+
+	x, err := ort.NewTensor(ort.NewShape(1), []float32{1})
+	if err != nil {
+		return fmt.Errorf("CUDA probe input on device %d: %w", deviceID, err)
+	}
+	defer func() { _ = x.Destroy() }()
+	y, err := ort.NewTensor(ort.NewShape(1), []float32{2})
+	if err != nil {
+		return fmt.Errorf("CUDA probe input on device %d: %w", deviceID, err)
+	}
+	defer func() { _ = y.Destroy() }()
+	out, err := ort.NewEmptyTensor[float32](ort.NewShape(1))
+	if err != nil {
+		return fmt.Errorf("CUDA probe output on device %d: %w", deviceID, err)
+	}
+	defer func() { _ = out.Destroy() }()
+
+	if err := sess.Run([]ort.Value{x, y}, []ort.Value{out}); err != nil {
+		return fmt.Errorf("CUDA execution provider unavailable on device %d: %w", deviceID, err)
+	}
+	if got := out.GetData(); len(got) != 1 || got[0] != 3 {
+		return fmt.Errorf("CUDA execution provider unavailable on device %d: probe output = %v, want [3]", deviceID, got)
+	}
 	return nil
+}
+
+// cudaProbeModelBytes returns a minimal ONNX graph (Add of two [1] float32
+// inputs) used only to initialize and exercise the CUDA execution provider.
+func cudaProbeModelBytes() []byte {
+	varint := func(dst []byte, v uint64) []byte {
+		for v >= 0x80 {
+			dst = append(dst, byte(v)|0x80)
+			v >>= 7
+		}
+		return append(dst, byte(v))
+	}
+	field := func(dst []byte, num, wire int) []byte {
+		return varint(dst, uint64(num<<3|wire))
+	}
+	varintField := func(dst []byte, num int, v uint64) []byte {
+		return varint(field(dst, num, 0), v)
+	}
+	bytesField := func(dst []byte, num int, b []byte) []byte {
+		dst = field(dst, num, 2)
+		dst = varint(dst, uint64(len(b)))
+		return append(dst, b...)
+	}
+	stringField := func(dst []byte, num int, s string) []byte {
+		return bytesField(dst, num, []byte(s))
+	}
+	valueInfo := func(name string) []byte {
+		dim := varintField(nil, 1, 1)                 // Dimension.dim_value = 1
+		shape := bytesField(nil, 1, dim)              // TensorShapeProto.dim
+		tensorType := varintField(nil, 1, 1)          // Tensor.elem_type = FLOAT
+		tensorType = bytesField(tensorType, 2, shape) // Tensor.shape
+		typ := bytesField(nil, 1, tensorType)         // TypeProto.tensor_type
+		out := stringField(nil, 1, name)
+		return bytesField(out, 2, typ)
+	}
+	node := stringField(nil, 1, "x")
+	node = stringField(node, 1, "y")
+	node = stringField(node, 2, "z")
+	node = stringField(node, 3, "probe_add")
+	node = stringField(node, 4, "Add")
+
+	graph := bytesField(nil, 1, node)
+	graph = stringField(graph, 2, "cuda_probe")
+	graph = bytesField(graph, 11, valueInfo("x"))
+	graph = bytesField(graph, 11, valueInfo("y"))
+	graph = bytesField(graph, 12, valueInfo("z"))
+
+	model := varintField(nil, 1, 8)
+	model = bytesField(model, 7, graph)
+	opset := varintField(nil, 2, 17)
+	return bytesField(model, 8, opset)
 }
 
 // ResolveProvider resolves a configured provider (auto, cpu, or cuda) for

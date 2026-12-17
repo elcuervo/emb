@@ -21,6 +21,7 @@ import (
 
 	"github.com/elcuervo/emb/internal/config"
 	"github.com/elcuervo/emb/internal/hfhub"
+	"github.com/elcuervo/emb/internal/imageproc"
 	"github.com/elcuervo/emb/internal/onnx"
 	"github.com/elcuervo/emb/internal/permit"
 	"github.com/elcuervo/emb/internal/pipeline"
@@ -357,15 +358,24 @@ func (e *ModelEntry) Fingerprint() (string, error) {
 			e.cfg.EffectiveExecutionProvider(), e.cfg.CUDADeviceID, e.BatchDeterminismTolerance())
 		// Image entries ride the same snapshot, so the resolved preprocessing and
 		// output layout belong here too: they decide the bytes an image entry
-		// holds, and a same-graph edit of image.* would otherwise restore
-		// embeddings this configuration never produced.
-		if res := e.ImageRes; res != nil {
-			p := res.Plan
+		// holds, and a same-graph edit of image.* (or of preprocessor_config.json
+		// beside the image graph) would otherwise restore embeddings this
+		// configuration never produced. Lazy image models resolve their plan at
+		// load without opening sessions, so use that memoized plan when ImageRes
+		// has not been built yet.
+		writeImagePlan := func(p imageproc.Plan, outputs []ImageOutput, normalize bool) {
 			_, _ = fmt.Fprintf(h, "\x00image_input=%s\x00image_size=%d\x00image_crop=%d\x00image_resample=%d\x00image_rescale=%g\x00image_mean=%v\x00image_std=%v\x00image_normalize=%t",
-				p.Input, p.Size, p.Crop, p.Resample, p.Rescale, p.Mean, p.Std, res.Normalize)
-			for _, o := range res.Outputs {
+				p.Input, p.Size, p.Crop, p.Resample, p.Rescale, p.Mean, p.Std, normalize)
+			for _, o := range outputs {
 				_, _ = fmt.Fprintf(h, "\x00image_output=%s\x00image_tensor=%s\x00image_select=%s\x00image_start=%d\x00image_rows=%d\x00image_dim=%d\x00image_grid=%d",
 					o.Name, o.Tensor, o.Select, o.Start, o.Rows, o.Dim, o.Grid)
+			}
+		}
+		if res := e.ImageRes; res != nil {
+			writeImagePlan(res.Plan, res.Outputs, res.Normalize)
+		} else if e.cfg.Image != nil {
+			if resolved := e.resolveImage(); resolved.err == nil {
+				writeImagePlan(resolved.plan, resolved.outputs, e.cfg.Normalize)
 			}
 		}
 		e.fingerprint = hex.EncodeToString(h.Sum(nil))

@@ -6,12 +6,12 @@
 # Pins live in .github/versions.env:
 #   ORT_VERSION=1.27.1       Microsoft.ML.OnnxRuntime.Gpu NuGet package
 #   TOKENIZERS_VERSION=v1.27.0
-#   CUDA_VERSION=13.1.1      NVIDIA CUDA runtime base tag (ORT GPU 1.27.1 links CUDA 13)
+#   CUDA_VERSION=13.0.2      NVIDIA CUDA runtime base tag (ORT GPU 1.27.1 links CUDA 13.0)
 #   CUDNN_VERSION=9          cuDNN major shipped by the cudnn runtime base
 
 # Global default must match .github/versions.env; the builder stage rejects any
 # caller-supplied mismatch before the build can succeed.
-ARG CUDA_VERSION=13.1.1
+ARG CUDA_VERSION=13.0.2
 ARG CUDNN_VERSION=9
 
 # Stage 1: build the Go binary against the CUDA-enabled ONNX Runtime

@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/elcuervo/emb/internal/config"
 	"github.com/elcuervo/emb/internal/imageproc"
+	"github.com/elcuervo/emb/internal/onnx"
 )
 
 func fingerprintEntry(t *testing.T, cfg config.ModelConfig, model, tokenizer []byte) string {
@@ -184,6 +186,54 @@ func TestFingerprintIncludesProviderToleranceAndImageGraph(t *testing.T) {
 	e := &ModelEntry{cfg: bad, Dim: bad.Dim, Quantization: "fp32"}
 	if _, err := e.Fingerprint(); err == nil || !strings.Contains(err.Error(), missing) {
 		t.Fatalf("err = %v, want image graph path named", err)
+	}
+}
+
+func TestFingerprintIncludesResolvedImagePlanMetadata(t *testing.T) {
+	onnxPath, tokPath := tempModelFiles(t)
+	dir := filepath.Dir(onnxPath)
+	vision := filepath.Join(dir, "vision.onnx")
+	if err := os.WriteFile(vision, []byte("vision"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pre := filepath.Join(dir, "preprocessor_config.json")
+	writePre := func(size int) {
+		t.Helper()
+		if err := os.WriteFile(pre, []byte(fmt.Sprintf(`{"size":{"height":%d,"width":%d}}`, size, size)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePre(224)
+
+	origOut := imageGraphOutputInfo
+	t.Cleanup(func() { imageGraphOutputInfo = origOut })
+	imageGraphOutputInfo = func(string) (map[string]onnx.OutputInfo, error) {
+		return map[string]onnx.OutputInfo{"out": {Name: "out", Rank: 2, Dim: 4}}, nil
+	}
+	cfg := config.ModelConfig{
+		ONNX: onnxPath, Tokenizer: tokPath, Dim: 4, MaxLength: 16,
+		OutputTensor: "out", Pooling: "mean",
+		Image: &config.ImageConfig{
+			ONNX: vision, Input: "pixel_values",
+			Outputs: []config.ImageOutputConfig{{Name: "embedding", Tensor: "out"}},
+		},
+	}
+	fp := func() string {
+		t.Helper()
+		e := &ModelEntry{cfg: cfg, Dim: cfg.Dim, Quantization: "fp32"}
+		if res := e.resolveImage(); res.err != nil {
+			t.Fatalf("resolveImage: %v", res.err)
+		}
+		got, err := e.Fingerprint()
+		if err != nil {
+			t.Fatalf("Fingerprint: %v", err)
+		}
+		return got
+	}
+	first := fp()
+	writePre(448)
+	if second := fp(); second == first {
+		t.Fatal("preprocessor_config.json change beside image graph did not alter fingerprint")
 	}
 }
 

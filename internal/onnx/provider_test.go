@@ -115,6 +115,41 @@ func TestApplyExecutionProviderCPUIgnoresCUDA(t *testing.T) {
 	}
 }
 
+func TestCUDAProbeModelRunsOnCPU(t *testing.T) {
+	ensureORT(t)
+	opts, err := newSessionOptions(1, 1, ExecModeSequential, true, ProviderConfig{Provider: ProviderCPU})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = opts.Destroy() }()
+	sess, err := ort.NewDynamicAdvancedSessionWithONNXData(cudaProbeModelBytes(), []string{"x", "y"}, []string{"z"}, opts)
+	if err != nil {
+		t.Fatalf("probe graph session: %v", err)
+	}
+	defer func() { _ = sess.Destroy() }()
+	x, err := ort.NewTensor(ort.NewShape(1), []float32{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = x.Destroy() }()
+	y, err := ort.NewTensor(ort.NewShape(1), []float32{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = y.Destroy() }()
+	out, err := ort.NewEmptyTensor[float32](ort.NewShape(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = out.Destroy() }()
+	if err := sess.Run([]ort.Value{x, y}, []ort.Value{out}); err != nil {
+		t.Fatalf("probe graph run: %v", err)
+	}
+	if got := out.GetData(); len(got) != 1 || got[0] != 3 {
+		t.Fatalf("probe graph output = %v, want [3]", got)
+	}
+}
+
 func TestSessionConstructorsPropagateCUDAFailure(t *testing.T) {
 	ensureORT(t)
 	orig := newCUDAProviderOptionsRaw
