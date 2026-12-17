@@ -133,8 +133,24 @@ func TestCUDAArchFormatting(t *testing.T) {
 	}
 }
 
+// initORTForProviderTest initializes the ORT environment for this test and
+// destroys it on cleanup, so later tests that call InitEnvironment directly
+// are not skipped with "already initialized".
+func initORTForProviderTest(t *testing.T) {
+	t.Helper()
+	err := InitEnvironment("")
+	if err == nil {
+		t.Cleanup(func() { _ = DestroyEnvironment() })
+		return
+	}
+	if strings.Contains(err.Error(), "already been initialized") {
+		return
+	}
+	t.Skipf("onnx runtime unavailable: %v", err)
+}
+
 func TestCUDAProbeModelRunsOnCPU(t *testing.T) {
-	ensureORT(t)
+	initORTForProviderTest(t)
 	opts, err := newSessionOptions(1, 1, ExecModeSequential, true, ProviderConfig{Provider: ProviderCPU})
 	if err != nil {
 		t.Fatal(err)
@@ -169,7 +185,7 @@ func TestCUDAProbeModelRunsOnCPU(t *testing.T) {
 }
 
 func TestSessionConstructorsPropagateCUDAFailure(t *testing.T) {
-	ensureORT(t)
+	initORTForProviderTest(t)
 	orig := newCUDAProviderOptionsRaw
 	t.Cleanup(func() { newCUDAProviderOptionsRaw = orig })
 	boom := errors.New("no cuda driver")
@@ -187,7 +203,7 @@ func TestSessionConstructorsPropagateCUDAFailure(t *testing.T) {
 // TestRuntimeSessionCUDAIntegration is skipped unless CUDA is usable on this
 // host; on a GPU host it proves the provider actually opens a session and runs.
 func TestRuntimeSessionCUDAIntegration(t *testing.T) {
-	ensureORT(t)
+	initORTForProviderTest(t)
 	if err := CUDAProviderAvailable(0); err != nil {
 		t.Skipf("CUDA unavailable: %v", err)
 	}
