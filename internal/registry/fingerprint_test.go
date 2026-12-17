@@ -3,6 +3,7 @@ package registry
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/elcuervo/emb/internal/config"
@@ -119,6 +120,70 @@ func TestFingerprintIncludesImageConfig(t *testing.T) {
 	// A text-only model keeps its fingerprint: the image block is absent.
 	if got := fingerprintEntryWithImage(t, cfg, []byte("model"), []byte("tokenizer"), nil); got != fingerprintEntry(t, cfg, []byte("model"), []byte("tokenizer")) {
 		t.Fatal("nil image resources changed the fingerprint")
+	}
+}
+
+func TestFingerprintIncludesProviderToleranceAndImageGraph(t *testing.T) {
+	dir := t.TempDir()
+	model := filepath.Join(dir, "model.onnx")
+	tok := filepath.Join(dir, "tokenizer.json")
+	vision := filepath.Join(dir, "vision.onnx")
+	for path, data := range map[string]string{model: "model", tok: "tokenizer", vision: "vision"} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := config.ModelConfig{
+		ONNX: model, Tokenizer: tok, OutputTensor: "out", Dim: 4, MaxLength: 128, Pooling: "mean", Normalize: true,
+	}
+	fp := func(t *testing.T, cfg config.ModelConfig) string {
+		t.Helper()
+		e := &ModelEntry{cfg: cfg, Dim: cfg.Dim, Quantization: "fp32"}
+		got, err := e.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	want := fp(t, base)
+
+	changed := []struct {
+		name     string
+		configure func(*config.ModelConfig)
+	}{
+		{"execution provider", func(c *config.ModelConfig) { c.ExecutionProvider = "cpu" }},
+		{"cuda device", func(c *config.ModelConfig) { c.CUDADeviceID = 1 }},
+		{"tolerance", func(c *config.ModelConfig) { v := 0.0; c.BatchDeterminismTolerance = &v }},
+		{"image graph", func(c *config.ModelConfig) { c.Image = &config.ImageConfig{ONNX: vision} }},
+	}
+	for _, tc := range changed {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			tc.configure(&cfg)
+			if got := fp(t, cfg); got == want {
+				t.Fatal("fingerprint did not change")
+			}
+		})
+	}
+
+	// Changing the image graph contents changes the fingerprint too.
+	cfg := base
+	cfg.Image = &config.ImageConfig{ONNX: vision}
+	first := fp(t, cfg)
+	if err := os.WriteFile(vision, []byte("changed vision"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if second := fp(t, cfg); second == first {
+		t.Fatal("image graph content change did not alter fingerprint")
+	}
+
+	// An unreadable image graph fails fingerprinting and names the file.
+	missing := filepath.Join(dir, "missing-vision.onnx")
+	bad := base
+	bad.Image = &config.ImageConfig{ONNX: missing}
+	e := &ModelEntry{cfg: bad, Dim: bad.Dim, Quantization: "fp32"}
+	if _, err := e.Fingerprint(); err == nil || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("err = %v, want image graph path named", err)
 	}
 }
 

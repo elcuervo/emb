@@ -606,6 +606,17 @@ docker:
         -t {{image_name}}:latest \
         .
 
+# Build the CUDA server image (linux/amd64, NVIDIA GPU runtime)
+docker-cuda:
+    @echo "Building {{image_name}}:cuda-{{image_tag}} for linux/amd64..."
+    docker buildx build \
+        --load \
+        --platform linux/amd64 \
+        --build-arg EMB_VERSION={{image_tag}} \
+        -f Dockerfile.cuda \
+        -t {{image_name}}:cuda-{{image_tag}} \
+        .
+
 # Build and push multi-arch Docker image to Docker Hub
 docker-push:
     @echo "Building and pushing {{image_name}}:{{image_tag}} for linux/amd64,linux/arm64..."

@@ -96,7 +96,7 @@ func (emptyProbeTok) Close() error                                 { return nil 
 
 func TestProbeBatchDeterminismErrors(t *testing.T) {
 	boom := errors.New("open boom")
-	if err := ProbeBatchDeterminism(func() (onnx.Session, error) { return nil, boom }, fakeTok{}, 2, 16, false, "mean"); err == nil || !errors.Is(err, boom) {
+	if err := ProbeBatchDeterminism(func() (onnx.Session, error) { return nil, boom }, fakeTok{}, 2, 16, false, "mean", 0); err == nil || !errors.Is(err, boom) {
 		t.Fatalf("factory err = %v, want boom", err)
 	}
 
@@ -117,7 +117,7 @@ func TestProbeBatchDeterminismErrors(t *testing.T) {
 		{"co-batched", 3, fakeTok{}, "probe co-batched run"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := ProbeBatchDeterminism(newSession(tc.failAt), tc.tok, 2, 16, false, "mean")
+			err := ProbeBatchDeterminism(newSession(tc.failAt), tc.tok, 2, 16, false, "mean", 0)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}

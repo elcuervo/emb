@@ -1,0 +1,146 @@
+# CUDA server image for linux/amd64. Mirrors Dockerfile's build outputs and
+# version-mismatch guards, but installs the ONNX Runtime GPU package and runs
+# on a pinned NVIDIA CUDA/cuDNN runtime base (the GPU driver comes from the
+# host via the NVIDIA container runtime; it is never bundled).
+#
+# Pins live in .github/versions.env:
+#   ORT_VERSION=1.27.1       Microsoft.ML.OnnxRuntime.Gpu NuGet package
+#   TOKENIZERS_VERSION=v1.27.0
+#   CUDA_VERSION=13.1.1      NVIDIA CUDA runtime base tag (ORT GPU 1.27.1 links CUDA 13)
+#   CUDNN_VERSION=9          cuDNN major shipped by the cudnn runtime base
+
+# Global default must match .github/versions.env; the builder stage rejects any
+# caller-supplied mismatch before the build can succeed.
+ARG CUDA_VERSION=13.1.1
+ARG CUDNN_VERSION=9
+
+# Stage 1: build the Go binary against the CUDA-enabled ONNX Runtime
+FROM golang:1.26-bookworm AS builder
+
+ARG TARGETARCH
+ARG ORT_VERSION=
+ARG TOKENIZERS_VERSION=
+ARG CUDA_VERSION
+ARG CUDNN_VERSION
+ARG EMB_VERSION=""
+
+COPY .github/versions.env /tmp/versions.env
+
+RUN set -eux; \
+    arg_ort="${ORT_VERSION}"; \
+    arg_tok="${TOKENIZERS_VERSION}"; \
+    arg_cuda="${CUDA_VERSION}"; \
+    arg_cudnn="${CUDNN_VERSION}"; \
+    . /tmp/versions.env; \
+    check_arg() { \
+      arg_name="$1"; arg_val="$2"; pin="$3"; \
+      if [ -n "${arg_val}" ] && [ "${arg_val#v}" != "${pin#v}" ]; then \
+        echo "error: ${arg_name} ${arg_val} does not match .github/versions.env ${pin}" >&2; \
+        exit 1; \
+      fi; \
+    }; \
+    check_arg ORT_VERSION "${arg_ort}" "${ORT_VERSION}"; \
+    check_arg TOKENIZERS_VERSION "${arg_tok}" "${TOKENIZERS_VERSION}"; \
+    check_arg CUDA_VERSION "${arg_cuda}" "${CUDA_VERSION}"; \
+    check_arg CUDNN_VERSION "${arg_cudnn}" "${CUDNN_VERSION}"; \
+    if [ "${TARGETARCH}" != "amd64" ]; then \
+      echo "error: Dockerfile.cuda supports linux/amd64 only (got ${TARGETARCH})" >&2; \
+      exit 1; \
+    fi; \
+    . /tmp/versions.env; \
+    # Microsoft.ML.OnnxRuntime.Gpu is NuGet's metapackage; its Linux native
+    # payload (headers + shared libraries) ships in the matching .Gpu.Linux
+    # package at the same ORT_VERSION. Fetch both and fail on either download.
+    curl -fsSL "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu/${ORT_VERSION}/microsoft.ml.onnxruntime.gpu.${ORT_VERSION}.nupkg" \
+      -o /tmp/onnx-gpu.zip; \
+    curl -fsSL "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.linux/${ORT_VERSION}/microsoft.ml.onnxruntime.gpu.linux.${ORT_VERSION}.nupkg" \
+      -o /tmp/onnx-gpu-linux.zip; \
+    python3 -m zipfile -e /tmp/onnx-gpu.zip /tmp/onnx; \
+    python3 -m zipfile -e /tmp/onnx-gpu-linux.zip /tmp/onnx; \
+    mkdir -p /opt/onnxruntime/include /opt/onnxruntime/lib; \
+    cp /tmp/onnx/buildTransitive/native/include/*.h /opt/onnxruntime/include/; \
+    cp /tmp/onnx/runtimes/linux-x64/native/libonnxruntime.so \
+       /tmp/onnx/runtimes/linux-x64/native/libonnxruntime_providers_cuda.so \
+       /tmp/onnx/runtimes/linux-x64/native/libonnxruntime_providers_shared.so \
+       /opt/onnxruntime/lib/; \
+    rm -rf /tmp/onnx /tmp/onnx-gpu.zip /tmp/onnx-gpu-linux.zip; \
+    ls -l /opt/onnxruntime/lib/
+
+# Install libtokenizers pre-built static library (linux-x86_64 only).
+RUN set -eux; \
+    arg_tok="${TOKENIZERS_VERSION}"; \
+    . /tmp/versions.env; \
+    if [ -n "${arg_tok}" ] && [ "${arg_tok#v}" != "${TOKENIZERS_VERSION#v}" ]; then \
+      echo "error: TOKENIZERS_VERSION ${arg_tok} does not match .github/versions.env ${TOKENIZERS_VERSION}" >&2; \
+      exit 1; \
+    fi; \
+    curl -fsSL "https://github.com/daulet/tokenizers/releases/download/${TOKENIZERS_VERSION}/libtokenizers.linux-x86_64.tar.gz" \
+      -o /tmp/libtokenizers.tgz; \
+    mkdir -p /opt/libtokenizers; \
+    tar xzf /tmp/libtokenizers.tgz -C /opt/libtokenizers; \
+    rm /tmp/libtokenizers.tgz
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+
+RUN set -eux; \
+    ORT_DIR=/opt/onnxruntime; \
+    EMB_VER="${EMB_VERSION:-$(cat /src/VERSION 2>/dev/null || echo dev)}"; \
+    CGO_ENABLED=1 \
+    CGO_CFLAGS="-I${ORT_DIR}/include" \
+    CGO_LDFLAGS="-L${ORT_DIR}/lib -lonnxruntime -L/opt/libtokenizers -Wl,-rpath,\$ORIGIN" \
+    go build -ldflags="-X main.version=${EMB_VER}" -o /emb ./cmd/emb && \
+    CGO_ENABLED=0 go build -ldflags="-X main.version=${EMB_VER}" -o /emb-top ./cmd/emb-top && \
+    CGO_ENABLED=0 go build -ldflags="-X main.version=${EMB_VER}" -o /emb-stress ./cmd/emb-stress
+
+RUN set -eux; \
+    rm -rf /opt/onnx-libs; \
+    cp -a /opt/onnxruntime/lib /opt/onnx-libs
+
+# Stage 2: CUDA/cuDNN runtime image (no NVIDIA driver bundled)
+FROM nvidia/cuda:${CUDA_VERSION}-cudnn-runtime-ubuntu24.04
+
+ARG CUDNN_VERSION
+
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    redis-tools \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /opt/onnx-libs/libonnxruntime*.so* /usr/lib/
+COPY --from=builder /emb /usr/local/bin/emb
+COPY --from=builder /emb-top /usr/local/bin/emb-top
+COPY --from=builder /emb-stress /usr/local/bin/emb-stress
+
+RUN set -eux; \
+    ldconfig; \
+    if [ -n "${CUDNN_VERSION}" ]; then \
+      if ! ldconfig -p | grep -q "libcudnn.so.${CUDNN_VERSION}"; then \
+        echo "error: image does not provide cuDNN major ${CUDNN_VERSION}" >&2; \
+        exit 1; \
+      fi; \
+    fi; \
+    for lib in /usr/lib/libonnxruntime*.so*; do \
+      # libcuda.so.1 is the host NVIDIA driver, injected by the container runtime \
+      # at run time (never present in image build); every other dependency must \
+      # resolve inside the image. \
+      if missing=$(ldd "$lib" | grep "not found" | grep -v "libcuda.so"); [ -n "$missing" ]; then \
+        echo "error: missing shared library dependency for $lib:" >&2; \
+        echo "$missing" >&2; \
+        exit 1; \
+      fi; \
+    done; \
+    emb -version
+
+RUN mkdir -p /etc/emb && printf 'listen: ":6379"\nmodels: {}\n' > /etc/emb/config.yaml
+
+EXPOSE 6379
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG
+
+ENTRYPOINT ["emb", "-config", "/etc/emb/config.yaml"]

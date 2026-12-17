@@ -200,6 +200,7 @@ Model download, coverage gate, verification harness and CI rules are in
 | [Commands](docs/commands.md) | Every command, `BLOB` / `VALUES`, RESP3, image replies |
 | [Configuration](docs/configuration.md) | Config file, model options, images, batching, cache, CPU budget |
 | [Image models](docs/image-models.md) | The DINOv3 catalog, ONNX dialects, named outputs, presets |
+| [AWS GPU deployment](docs/aws-gpu-deployment.md) | CUDA image, ECS/EKS/EC2 GPU fixtures, RESP TCP/NLB exposure, smoke checks |
 | [Scripting](docs/scripting.md) | Lua `EMB.EVAL` / `EMB.EVSHA` surface and examples |
 | [Operations](docs/operations.md) | Health, limits, observability, `emb-top`, `emb-sidekick`, load testing |
 | [Clients](docs/clients.md) | Ruby, Python and Go recipes |

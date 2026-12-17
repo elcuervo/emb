@@ -100,6 +100,9 @@ const (
 // auto-detected from the ONNX graph and preprocessor_config.json where
 // possible; an undetectable required field fails model loading.
 type ImageConfig struct {
+	// ONNX is the image branch's graph path. Empty uses the model's top-level
+	// onnx graph (shared-graph behavior); set it for split text/vision exports.
+	ONNX string `yaml:"onnx"`
 	// Input is the ONNX input tensor that receives the pixel tensor (for
 	// example "pixel_values"). Empty auto-detects the 4D image input.
 	Input string `yaml:"input"`
@@ -398,6 +401,16 @@ type ModelConfig struct {
 	// "auto"/"callers" (default) enable it, "off" fixes concurrency at the
 	// configured value.
 	Autotune string `yaml:"autotune"`
+	// ExecutionProvider selects the ONNX Runtime execution provider: auto
+	// (default), cpu, or cuda. auto resolves to cuda when a CUDA provider and
+	// device are usable, otherwise cpu.
+	ExecutionProvider string `yaml:"execution_provider"`
+	// CUDADeviceID selects the CUDA device when the resolved provider is cuda.
+	CUDADeviceID int `yaml:"cuda_device_id"`
+	// BatchDeterminismTolerance is the per-element absolute tolerance for
+	// comparing embeddings across batch compositions on non-CPU providers. nil
+	// uses the provider default (1e-4 on CUDA, 0 on CPU); 0 forces byte-exact.
+	BatchDeterminismTolerance *float64 `yaml:"batch_determinism_tolerance"`
 	// Scripts is a list of Lua presets to preload at boot. Each entry is a path
 	// (resolved against the config file's directory) with an optional per-script
 	// config exposed to that script as emb.script.config.
@@ -408,6 +421,34 @@ type ModelConfig struct {
 	// ImagePreload warms the image named-session pool at load time instead of on
 	// the first EMB.IMG request.
 	ImagePreload bool `yaml:"image_preload"`
+}
+
+// DefaultCUDABatchDeterminismTolerance is the per-element absolute tolerance
+// used to compare embeddings across batch compositions when a model resolves
+// to a non-CPU execution provider and batch_determinism_tolerance is unset.
+const DefaultCUDABatchDeterminismTolerance = 1e-4
+
+// EffectiveExecutionProvider returns the configured provider, defaulting an
+// omitted value to auto.
+func (m ModelConfig) EffectiveExecutionProvider() string {
+	if m.ExecutionProvider == "" {
+		return "auto"
+	}
+	return m.ExecutionProvider
+}
+
+// EffectiveBatchDeterminismTolerance resolves the tolerance a model uses to
+// compare outputs across batch compositions. CPU always uses 0 (byte-exact);
+// CUDA uses the explicit tolerance when set, otherwise the 1e-4 default. An
+// unresolved auto/empty provider is treated as non-CPU for the default.
+func EffectiveBatchDeterminismTolerance(provider string, configured *float64) float64 {
+	if strings.EqualFold(provider, "cpu") {
+		return 0
+	}
+	if configured != nil {
+		return *configured
+	}
+	return DefaultCUDABatchDeterminismTolerance
 }
 
 // AllowsSpinning reports the effective ORT allow_spinning value for embedding
@@ -525,11 +566,18 @@ func loadFile(path string) (*Config, error) {
 		if m.Autotune != "" && m.Autotune != "auto" && m.Autotune != "callers" && m.Autotune != "off" {
 			return nil, fmt.Errorf("model %q: autotune must be auto|callers|off, got %q", name, m.Autotune)
 		}
+		if m.ExecutionProvider == "" {
+			m.ExecutionProvider = "auto"
+		}
+		if err := validateModelProvider(name, m); err != nil {
+			return nil, err
+		}
 		if m.Image != nil {
 			if err := validateImageConfig(name, *m.Image); err != nil {
 				return nil, err
 			}
 		}
+		cfg.Models[name] = m
 	}
 
 	configDir := filepath.Dir(path)
@@ -550,6 +598,26 @@ func loadFile(path string) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// validateModelProvider rejects unknown execution providers, negative CUDA
+// device ids, and invalid determinism tolerances, naming the model and field.
+func validateModelProvider(name string, m ModelConfig) error {
+	switch m.ExecutionProvider {
+	case "", "auto", "cpu", "cuda":
+	default:
+		return fmt.Errorf("model %q: execution_provider must be auto|cpu|cuda, got %q", name, m.ExecutionProvider)
+	}
+	if m.CUDADeviceID < 0 {
+		return fmt.Errorf("model %q: cuda_device_id must be non-negative, got %d", name, m.CUDADeviceID)
+	}
+	if m.BatchDeterminismTolerance != nil {
+		t := *m.BatchDeterminismTolerance
+		if math.IsNaN(t) || math.IsInf(t, 0) || t < 0 {
+			return fmt.Errorf("model %q: batch_determinism_tolerance must be a finite non-negative number, got %v", name, t)
+		}
+	}
+	return nil
 }
 
 // validateScriptConfig enforces the shape the host promises: a mapping of
@@ -646,6 +714,9 @@ func (c *Config) validate() error {
 		}
 		if m.ModelRepo == "" && m.ONNX == "" {
 			return fmt.Errorf("model %q: onnx path or model_repo is required", name)
+		}
+		if err := validateModelProvider(name, m); err != nil {
+			return err
 		}
 	}
 	if err := c.validatePersistence(); err != nil {
@@ -1048,6 +1119,13 @@ func ParseFlags(args []string) (*FlagConfig, error) {
 		return nil
 	})
 	modelString("model-onnx", func(m *ModelConfig, s string) { m.ONNX = s })
+	modelString("model-execution-provider", func(m *ModelConfig, s string) { m.ExecutionProvider = s })
+	modelString("model-image-onnx", func(m *ModelConfig, s string) {
+		if m.Image == nil {
+			m.Image = &ImageConfig{}
+		}
+		m.Image.ONNX = s
+	})
 	modelString("model-repo", func(m *ModelConfig, s string) { m.ModelRepo = s })
 	modelString("model-subfolder", func(m *ModelConfig, s string) { m.ModelSubfolder = s })
 	modelString("model-tokenizer", func(m *ModelConfig, s string) { m.Tokenizer = s })
@@ -1089,6 +1167,18 @@ func ParseFlags(args []string) (*FlagConfig, error) {
 		withModel(func(m *ModelConfig) { m.InterOpThreads, _ = strconv.Atoi(s) })
 		return nil
 	})
+	fs.Func("model-cuda-device-id", "", func(s string) error {
+		withModel(func(m *ModelConfig) { m.CUDADeviceID, _ = strconv.Atoi(s) })
+		return nil
+	})
+	fs.Func("model-batch-determinism-tolerance", "", func(s string) error {
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return fmt.Errorf("parsing -model-batch-determinism-tolerance: %w", err)
+		}
+		withModel(func(m *ModelConfig) { m.BatchDeterminismTolerance = &v })
+		return nil
+	})
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -1103,6 +1193,20 @@ func ParseFlags(args []string) (*FlagConfig, error) {
 	fc.TelemetryFlags = flags
 	if !hasConfig && !hasModel {
 		return nil, fmt.Errorf("no models configured; use -config, or -model with -model-onnx/-model-repo")
+	}
+	for name, m := range fc.Models {
+		if m.ExecutionProvider == "" {
+			m.ExecutionProvider = "auto"
+			fc.Models[name] = m
+		}
+		if err := validateModelProvider(name, m); err != nil {
+			return nil, err
+		}
+		if m.Image != nil {
+			if err := validateImageConfig(name, *m.Image); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := fc.validate(); err != nil {
 		return nil, err

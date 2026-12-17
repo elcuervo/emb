@@ -134,11 +134,24 @@ type ModelEntry struct {
 	sharedTok     tokenizer.Tokenizer
 	sharedTokErr  error
 
+	// Resolved execution provider, decided once per model before any session
+	// opens and published atomically so EMB.INFO can read it without forcing a
+	// lazy load.
+	providerOnce  sync.Once
+	providerState atomic.Pointer[providerState]
+
 	// Fingerprints are expensive for large ONNX files. Persistence computes one
 	// lazily per model and all periodic/manual saves reuse it.
 	fingerprintOnce sync.Once
 	fingerprint     string
 	fingerprintErr  error
+}
+
+// providerState is the memoized result of resolving a model's execution
+// provider, including a failure so repeated callers see the same error.
+type providerState struct {
+	resolution onnx.ProviderResolution
+	err        error
 }
 
 // RecordScriptedEvaluation bumps the model's cumulative scripted-evaluation
@@ -327,12 +340,21 @@ func (e *ModelEntry) Fingerprint() (string, error) {
 				return
 			}
 		}
+		if imgPath := e.cfg.Image; imgPath != nil && imgPath.ONNX != "" {
+			if err := hashFile(h, imgPath.ONNX); err != nil {
+				e.fingerprintErr = fmt.Errorf("hashing image graph %q: %w", imgPath.ONNX, err)
+				return
+			}
+			_, _ = fmt.Fprintf(h, "\x00image_graph=%s", imgPath.ONNX)
+		}
 		// Scheduling and capacity settings are deliberately absent: workers,
 		// batching, tokenizer workers, ORT threads, and execution mode do not
-		// alter the intended embedding output.
-		_, _ = fmt.Fprintf(h, "\x00output=%s\x00dim=%d\x00max_length=%d\x00pooling=%s\x00normalize=%t\x00pad_output=%t\x00quantization=%s",
+		// alter the intended embedding output. The execution provider and
+		// determinism tolerance do: output bits can differ across providers.
+		_, _ = fmt.Fprintf(h, "\x00output=%s\x00dim=%d\x00max_length=%d\x00pooling=%s\x00normalize=%t\x00pad_output=%t\x00quantization=%s\x00execution_provider=%s\x00cuda_device_id=%d\x00batch_determinism_tolerance=%g",
 			e.cfg.OutputTensor, e.Dim, e.cfg.MaxLength, e.cfg.Pooling,
-			e.cfg.Normalize, e.cfg.PadOutput, e.Quantization)
+			e.cfg.Normalize, e.cfg.PadOutput, e.Quantization,
+			e.cfg.EffectiveExecutionProvider(), e.cfg.CUDADeviceID, e.BatchDeterminismTolerance())
 		// Image entries ride the same snapshot, so the resolved preprocessing and
 		// output layout belong here too: they decide the bytes an image entry
 		// holds, and a same-graph edit of image.* would otherwise restore
@@ -487,7 +509,7 @@ func (e *ModelEntry) threadUses() []threadUse {
 		uses = append(uses, threadUse{"script", n, st})
 	}
 	if e.cfg.Image != nil {
-		uses = append(uses, threadUse{"image", autoTuneWorkers(e.cfg.ONNX, 0), th})
+		uses = append(uses, threadUse{"image", autoTuneWorkers(imageGraphPath(e.cfg), 0), th})
 	}
 	return uses
 }
@@ -619,8 +641,50 @@ var (
 // newRuntimeSession creates one inference session from weights bytes. It is a
 // package var so tests can inject counting/batch-sensitive fakes and prove
 // the probe runs exactly once per model lifetime.
-var newRuntimeSession = func(data []byte, modelPath string, inputNames, outputNames []string, dim int, rank, intraOpThreads, interOpThreads, execMode int, allowSpinning bool) (onnx.Session, error) {
-	return onnx.NewRuntimeSessionFromBytes(data, modelPath, inputNames, outputNames, dim, rank, intraOpThreads, interOpThreads, execMode, allowSpinning)
+var newRuntimeSession = func(data []byte, modelPath string, inputNames, outputNames []string, dim int, rank, intraOpThreads, interOpThreads, execMode int, allowSpinning bool, provider onnx.ProviderConfig) (onnx.Session, error) {
+	return onnx.NewRuntimeSessionFromBytes(data, modelPath, inputNames, outputNames, dim, rank, intraOpThreads, interOpThreads, execMode, allowSpinning, provider)
+}
+
+// resolveProvider resolves this model's execution provider once, logging the
+// greppable provider decision line. Concurrent callers share one decision.
+func (e *ModelEntry) resolveProvider() (onnx.ProviderResolution, error) {
+	e.providerOnce.Do(func() {
+		res, err := onnx.ResolveProvider(e.cfg.EffectiveExecutionProvider(), e.cfg.CUDADeviceID, onnx.CUDAProviderAvailable)
+		if err == nil {
+			log.Printf("  %s: execution_provider=%s configured=%s device=%d reason=%q",
+				e.Name, res.Resolved.Provider, res.Configured, res.Resolved.DeviceID, res.Reason)
+		}
+		e.providerState.Store(&providerState{resolution: res, err: err})
+	})
+	st := e.providerState.Load()
+	return st.resolution, st.err
+}
+
+// ProviderStatus reports the configured provider, resolved provider ("cpu",
+// "cuda", or "pending" when the model has not resolved yet), resolution
+// reason, and CUDA device id. It never triggers resolution.
+func (e *ModelEntry) ProviderStatus() (configured, resolved, reason string, deviceID int) {
+	configured = e.cfg.EffectiveExecutionProvider()
+	deviceID = e.cfg.CUDADeviceID
+	if st := e.providerState.Load(); st != nil && st.err == nil {
+		resolved = string(st.resolution.Resolved.Provider)
+		reason = st.resolution.Reason
+		deviceID = st.resolution.Resolved.DeviceID
+		return configured, resolved, reason, deviceID
+	}
+	return configured, "pending", "", deviceID
+}
+
+// BatchDeterminismTolerance reports the model's effective per-element tolerance
+// for comparing outputs across batch compositions. It reads published state
+// only and never resolves the provider.
+func (e *ModelEntry) BatchDeterminismTolerance() float64 {
+	_, resolved, _, _ := e.ProviderStatus()
+	provider := resolved
+	if provider == "pending" {
+		provider = e.cfg.EffectiveExecutionProvider()
+	}
+	return config.EffectiveBatchDeterminismTolerance(provider, e.cfg.BatchDeterminismTolerance)
 }
 
 // layoutOutcome is the immutable record of how a model's embedding layout was
@@ -659,6 +723,13 @@ func (e *ModelEntry) ensurePool() error {
 	log.Printf("  loading model %q (dim=%d, max_length=%d)...", e.Name, e.cfg.Dim, e.cfg.MaxLength)
 
 	cfg := e.cfg
+	resolvedProvider, err := e.resolveProvider()
+	if err != nil {
+		return fmt.Errorf("resolving execution provider for %q: %w", e.Name, err)
+	}
+	isCUDA := resolvedProvider.Resolved.Provider == onnx.ProviderCUDA
+	providerCfg := resolvedProvider.Resolved
+	cpuPolicy := e.cpuPolicy && !isCUDA
 	tok, err := e.sharedTokenizer()
 	if err != nil {
 		return fmt.Errorf("loading tokenizer for %q: %w", e.Name, err)
@@ -666,11 +737,14 @@ func (e *ModelEntry) ensurePool() error {
 
 	numWorkers := cfg.Workers
 	if numWorkers <= 0 {
-		if e.cpuPolicy {
+		switch {
+		case isCUDA:
+			numWorkers = 1
+		case e.cpuPolicy:
 			// Superseded by policyPoolLayout once the determinism probe has
 			// decided whether this pool batches.
 			numWorkers = 1
-		} else {
+		default:
 			numWorkers = autoTuneWorkers(cfg.ONNX, 0)
 		}
 	}
@@ -718,14 +792,14 @@ func (e *ModelEntry) ensurePool() error {
 	// an explicit config value always wins.
 	intraThreads := cfg.IntraOpThreads
 	if intraThreads <= 0 {
-		if e.cpuPolicy {
+		if cpuPolicy {
 			intraThreads = e.cpuThreads
 		} else {
 			intraThreads = defaultIntraOpThreads()
 		}
 	}
 	spinning := cfg.AllowsSpinning()
-	if e.cpuPolicy && cfg.AllowSpinning == nil {
+	if cpuPolicy && cfg.AllowSpinning == nil {
 		spinning = false
 	}
 
@@ -746,6 +820,7 @@ func (e *ModelEntry) ensurePool() error {
 			cfg.InterOpThreads,
 			execMode,
 			spinning,
+			providerCfg,
 		)
 	}
 	sessionFactory := func() (onnx.Session, error) { return sessionFactoryFor(intraThreads) }
@@ -774,7 +849,7 @@ func (e *ModelEntry) ensurePool() error {
 	// Preload path).
 	if timeoutMS <= 0 {
 		e.BatchDeterminism, e.BatchDeterminismReason = "untested", "untested"
-	} else if err := pipeline.ProbeBatchDeterminism(sessionFactory, tok, cfg.Dim, cfg.MaxLength, cfg.Normalize, cfg.Pooling); err != nil {
+	} else if err := pipeline.ProbeBatchDeterminism(sessionFactory, tok, cfg.Dim, cfg.MaxLength, cfg.Normalize, cfg.Pooling, e.BatchDeterminismTolerance()); err != nil {
 		reason := "probe_error"
 		if errors.Is(err, pipeline.ErrBatchDependence) {
 			reason = "dql_batch_dependence"
@@ -789,7 +864,11 @@ func (e *ModelEntry) ensurePool() error {
 	// The policy layout is finalised here, once the determinism probe has decided
 	// whether the pool batches: an unbatched pool serves several runs at once, so
 	// the share is split to leave room for a second run (see policyPoolLayout).
-	if e.cpuPolicy {
+	if isCUDA {
+		e.setLayout(layoutOutcome{Source: "gpu", Reason: "execution_provider=cuda", Workers: numWorkers, Threads: intraThreads})
+		log.Printf("  %s: execution_provider=cuda layout workers=%d intra_op_threads=%d batched=%t explicit_workers=%t",
+			e.Name, numWorkers, intraThreads, timeoutMS > 0, cfg.Workers > 0)
+	} else if e.cpuPolicy {
 		numWorkers, intraThreads = policyPoolLayout(e.cpuThreads, cfg.Workers, cfg.IntraOpThreads, timeoutMS > 0)
 		e.policyThreads.Store(int64(intraThreads))
 		if !e.calibrate || (cfg.IntraOpThreads > 0 && cfg.Workers > 0) {
@@ -803,7 +882,9 @@ func (e *ModelEntry) ensurePool() error {
 	}
 
 	switch {
-	case e.cpuPolicy && e.calibrate && (cfg.IntraOpThreads <= 0 || cfg.Workers <= 0):
+	case isCUDA:
+		// GPU layout was fixed above; no CPU calibration or policy multiplication.
+	case cpuPolicy && e.calibrate && (cfg.IntraOpThreads <= 0 || cfg.Workers <= 0):
 		budget := max(1, e.cpuThreads)
 		// Trial the batch shape the pool actually serves: a batcher coalesces
 		// concurrent requests, so single-row scoring under-provisions width.
@@ -835,7 +916,7 @@ func (e *ModelEntry) ensurePool() error {
 		e.tunedThreads.Store(int64(intraThreads))
 		e.tunedWorkers.Store(int64(numWorkers))
 		log.Printf("  %s: layout workers=%d intra_op_threads=%d share=%d source=%s reason=%s elapsed=%s", e.Name, numWorkers, intraThreads, e.cpuThreads, layout.Source, layout.Reason, layout.Elapsed.Round(time.Millisecond))
-	case e.cpuPolicy:
+	case cpuPolicy:
 		e.tunedThreads.Store(int64(intraThreads))
 		e.tunedWorkers.Store(int64(numWorkers))
 	default:
@@ -845,7 +926,7 @@ func (e *ModelEntry) ensurePool() error {
 	// A width that fills the budget was the measured defect (cpu_peak_tokens ==
 	// capacity, runs admitted alone). The policy no longer derives one; an
 	// operator still can, so say what it costs.
-	if e.cpuPolicy && timeoutMS <= 0 && e.cpuGate != nil && intraThreads >= e.cpuGate.Capacity() {
+	if cpuPolicy && timeoutMS <= 0 && e.cpuGate != nil && intraThreads >= e.cpuGate.Capacity() {
 		log.Printf("  %s: intra_op_threads=%d fills the admission budget %d — its runs are admitted alone; lower intra_op_threads to overlap runs", e.Name, intraThreads, e.cpuGate.Capacity())
 	}
 
@@ -854,7 +935,7 @@ func (e *ModelEntry) ensurePool() error {
 		if err != nil {
 			return nil, err
 		}
-		if e.cpuGate != nil {
+		if cpuPolicy && e.cpuGate != nil {
 			return &budgetedSession{Session: sess, gate: e.cpuGate, width: intraThreads}, nil
 		}
 		return sess, nil
@@ -879,8 +960,8 @@ func (e *ModelEntry) ensurePool() error {
 // newNamedSession creates one named-tensor session for the scripted/image
 // paths. It is a package var so tests can inject a partial-construction failure
 // and count that already-opened sessions are closed.
-var newNamedSession = func(data []byte, modelPath string, inputNames, outputNames []string, intraOpThreads, interOpThreads, execMode int, allowSpinning bool) (onnx.NamedSession, error) {
-	return onnx.NewNamedRuntimeSessionFromBytes(data, modelPath, inputNames, outputNames, intraOpThreads, interOpThreads, execMode, allowSpinning)
+var newNamedSession = func(data []byte, modelPath string, inputNames, outputNames []string, intraOpThreads, interOpThreads, execMode int, allowSpinning bool, provider onnx.ProviderConfig) (onnx.NamedSession, error) {
+	return onnx.NewNamedRuntimeSessionFromBytes(data, modelPath, inputNames, outputNames, intraOpThreads, interOpThreads, execMode, allowSpinning, provider)
 }
 
 // ScriptResources lazily opens the generic named-tensor session and the
@@ -921,6 +1002,13 @@ func (e *ModelEntry) ScriptAutotune() (class string, inflight, current, target i
 
 func (e *ModelEntry) openScriptResources() (*ScriptResources, error) {
 	cfg := e.cfg
+	resolvedProvider, err := e.resolveProvider()
+	if err != nil {
+		return nil, fmt.Errorf("resolving execution provider for %q: %w", e.Name, err)
+	}
+	isCUDA := resolvedProvider.Resolved.Provider == onnx.ProviderCUDA
+	providerCfg := resolvedProvider.Resolved
+	cpuPolicy := e.cpuPolicy && !isCUDA
 
 	// The tokenizer is shared with the embedding pool, so a model that serves
 	// both EMB and scripts loads exactly one.
@@ -984,13 +1072,16 @@ func (e *ModelEntry) openScriptResources() (*ScriptResources, error) {
 	// verbatim as an operator override (memory for parallelism), never clamped.
 	numSessions := cfg.ScriptWorkers
 	if numSessions <= 0 {
-		if e.cpuPolicy {
+		switch {
+		case isCUDA:
 			numSessions = 1
-		} else {
+		case cpuPolicy:
+			numSessions = 1
+		default:
 			numSessions = effectiveEmbeddingSessions(&cfg)
 		}
 	}
-	if tuned := int(e.tunedWorkers.Load()); e.cpuPolicy && cfg.ScriptWorkers <= 0 && tuned > 0 {
+	if tuned := int(e.tunedWorkers.Load()); cpuPolicy && cfg.ScriptWorkers <= 0 && tuned > 0 {
 		numSessions = tuned
 	}
 
@@ -998,7 +1089,7 @@ func (e *ModelEntry) openScriptResources() (*ScriptResources, error) {
 	// so workers × threads stays near the core count instead of multiplying it.
 	// An explicit value is honoured verbatim.
 	intraThreads := scriptIntraOpThreads(cfg.IntraOpThreads, numSessions, EffectiveNumCPU())
-	if e.cpuPolicy && cfg.IntraOpThreads <= 0 {
+	if cpuPolicy && cfg.IntraOpThreads <= 0 {
 		intraThreads = e.cpuThreads
 		if tuned := int(e.tunedThreads.Load()); tuned > 0 {
 			intraThreads = tuned
@@ -1008,7 +1099,7 @@ func (e *ModelEntry) openScriptResources() (*ScriptResources, error) {
 	sessions := make([]onnx.NamedSession, 0, numSessions)
 	for i := 0; i < numSessions; i++ {
 		sess, err := newNamedSession(
-			modelData, cfg.ONNX, inputNames, outputNames, intraThreads, cfg.InterOpThreads, execMode, spinning,
+			modelData, cfg.ONNX, inputNames, outputNames, intraThreads, cfg.InterOpThreads, execMode, spinning, providerCfg,
 		)
 		if err != nil {
 			for _, opened := range sessions {
@@ -1016,7 +1107,7 @@ func (e *ModelEntry) openScriptResources() (*ScriptResources, error) {
 			}
 			return nil, fmt.Errorf("creating scripted session %d for %q: %w", i, e.Name, err)
 		}
-		if e.cpuGate != nil {
+		if cpuPolicy && e.cpuGate != nil {
 			// The pool leases one session to at most ScriptCallers() concurrent
 			// callers, so dividing the width charges the session's threads once
 			// in total while they share its pool. Charging the full width per

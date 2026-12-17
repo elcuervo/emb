@@ -139,7 +139,7 @@ func TestNewNamedRuntimeSessionOptionError(t *testing.T) {
 	boom := errors.New("boom")
 	newSessionOptionsRaw = func() (*ort.SessionOptions, error) { return nil, boom }
 
-	if _, err := NewNamedRuntimeSessionFromBytes(nil, "", nil, nil, 1, 1, ExecModeSequential, true); !errors.Is(err, boom) {
+	if _, err := NewNamedRuntimeSessionFromBytes(nil, "", nil, nil, 1, 1, ExecModeSequential, true, ProviderConfig{}); !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want boom", err)
 	}
 }
@@ -151,7 +151,7 @@ func TestNewNamedRuntimeSessionExternalInitializerError(t *testing.T) {
 	boom := errors.New("boom")
 	addSessionConfigEntry = func(*ort.SessionOptions, string, string) error { return boom }
 
-	if _, err := NewNamedRuntimeSessionFromBytes(nil, "/models/m/model.onnx", nil, nil, 1, 1, ExecModeSequential, true); !errors.Is(err, boom) {
+	if _, err := NewNamedRuntimeSessionFromBytes(nil, "/models/m/model.onnx", nil, nil, 1, 1, ExecModeSequential, true, ProviderConfig{}); !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want boom", err)
 	}
 }
@@ -160,7 +160,7 @@ func namedSessionForRun(t *testing.T) *NamedRuntimeSession {
 	t.Helper()
 	data := namedTestModel(t)
 	inputNames, outNames := namedTestInputs(t)
-	sess, err := NewNamedRuntimeSessionFromBytes(data, "", inputNames, outNames, 1, 2, ExecModeSequential, true)
+	sess, err := NewNamedRuntimeSessionFromBytes(data, "", inputNames, outNames, 1, 2, ExecModeSequential, true, ProviderConfig{})
 	if err != nil {
 		t.Fatalf("creating named session: %v", err)
 	}

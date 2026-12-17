@@ -139,7 +139,7 @@ func TestImageResourcesErrorBranches(t *testing.T) {
 			return map[string]onnx.OutputInfo{"pooler_output": {Name: "pooler_output", Rank: 2, Dim: 3}}, nil
 		})
 		e.cfg.ONNX = filepath.Join(t.TempDir(), "missing.onnx")
-		if _, err := e.buildImageResources(1); err == nil || !strings.Contains(err.Error(), "reading model file") {
+		if _, err := e.buildImageResources(1); err == nil || !strings.Contains(err.Error(), "reading image graph") {
 			t.Fatalf("build error = %v, want the read failure", err)
 		}
 	})
@@ -176,7 +176,7 @@ func TestImageResourcesErrorBranches(t *testing.T) {
 		t.Cleanup(func() { newNamedSession = real })
 		var threads, mode int
 		var spinning bool
-		newNamedSession = func(_ []byte, _ string, _, _ []string, intra, _ int, execMode int, allowSpinning bool) (onnx.NamedSession, error) {
+		newNamedSession = func(_ []byte, _ string, _, _ []string, intra, _ int, execMode int, allowSpinning bool, _ onnx.ProviderConfig) (onnx.NamedSession, error) {
 			threads, mode, spinning = intra, execMode, allowSpinning
 			return &countingSession{closes: new(atomic.Int64)}, nil
 		}

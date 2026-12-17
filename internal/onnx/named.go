@@ -71,9 +71,10 @@ type NamedRuntimeSession struct {
 // session.intra_op.allow_spinning. modelPath is the file the bytes came from
 // (or "" for inline test bytes); its directory is where ORT resolves external
 // initializers, so a graph whose weights live in a sidecar loads independently
-// of the working directory.
-func NewNamedRuntimeSessionFromBytes(data []byte, modelPath string, inputNames, outputNames []string, intraOpThreads, interOpThreads int, execMode int, allowSpinning bool) (*NamedRuntimeSession, error) {
-	opts, err := newSessionOptions(intraOpThreads, interOpThreads, execMode, allowSpinning)
+// of the working directory. provider is the resolved execution provider
+// applied to the session options.
+func NewNamedRuntimeSessionFromBytes(data []byte, modelPath string, inputNames, outputNames []string, intraOpThreads, interOpThreads int, execMode int, allowSpinning bool, provider ProviderConfig) (*NamedRuntimeSession, error) {
+	opts, err := newSessionOptions(intraOpThreads, interOpThreads, execMode, allowSpinning, provider)
 	if err != nil {
 		return nil, err
 	}

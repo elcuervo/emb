@@ -5,6 +5,41 @@ All notable changes to `emb` are documented here. The format follows
 `vMAJOR.MINOR.PATCH`, with a `.preN` suffix for a prerelease. The client gem's
 changelog is [gems/emb/CHANGELOG.md](gems/emb/CHANGELOG.md).
 
+## [Unreleased]
+
+### Added
+
+- Per-model execution provider selection: `execution_provider` (`auto` | `cpu` |
+  `cuda`), `cuda_device_id`, and CUDA session options across embedding, image,
+  and scripted sessions. `auto` resolves CUDA when usable and falls back to CPU
+  with a recorded reason; explicit `cuda` fails model load instead of silently
+  falling back. Boot logs and `EMB.INFO`/`EMB.STATS` report configured and
+  resolved provider, device, reason, and effective tolerance.
+- Provider-aware batch determinism: CPU stays byte-exact; CUDA compares with
+  `batch_determinism_tolerance` (default `1e-4`, explicit `0` restores
+  byte-exactness). Failed probes still degrade to the unbatched path.
+- GPU-aware session sizing: CUDA models default unset `workers`,
+  `script_workers`, and image session counts to one session and skip CPU
+  calibration/policy multiplication; explicit worker counts remain honored.
+- Optional `image.onnx` for split text/vision exports (for example SigLIP2
+  `text_model.onnx` + `vision_model.onnx`); preprocessing metadata resolves
+  beside the image graph and the image branch uses the model's resolved
+  provider.
+- CUDA server image (`Dockerfile.cuda`, linux/amd64) built from the pinned
+  `Microsoft.ML.OnnxRuntime.Gpu` package and CUDA/cuDNN runtime base, CI build
+  coverage (`cuda-image` job), `just docker-cuda`, a guarded
+  `scripts/gpu-smoke.sh`, AWS ECS/EKS fixtures under `deploy/aws/`, and
+  `docs/aws-gpu-deployment.md` (RESP over TCP; SageMaker endpoints need a
+  separate HTTP adapter).
+- CLI flags `-model-execution-provider`, `-model-cuda-device-id`,
+  `-model-batch-determinism-tolerance`, and `-model-image-onnx`.
+
+### Changed
+
+- Model fingerprints include `execution_provider`, `cuda_device_id`, effective
+  `batch_determinism_tolerance`, and `image.onnx` path/content identity. Changing
+  any of these invalidates a previously persisted cache snapshot once.
+
 ## [0.5.0.pre1] - 2026-11-30
 
 ### Added

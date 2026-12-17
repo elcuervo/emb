@@ -93,7 +93,10 @@ models:
     pooling: none
     normalize: true
     dim: 512
+    execution_provider: auto          # auto | cpu | cuda
+    cuda_device_id: 0
     image:
+      # onnx: ./models/clip/vision_model.onnx  # optional separate image graph
       input: pixel_values             # image branch input tensor
       size: 224                       # square input edge
       preset: clip                    # clip | siglip | imagenet | dinov3
@@ -167,8 +170,8 @@ models:
 | `output_tensor` | auto-detected | ONNX output tensor name |
 | `preload` | `false` | Decide the model's layout at startup instead of on first use. A lazy (default) model answers the first requests after a cold start with `ERR not ready: model "x" is initializing` while it lays out in the background; `preload: true` moves that work to boot, where readiness waits for it |
 | `pad_output` | `false` | Pad sequences to `max_length` with trailing zeros (compatibility with legacy implementations that don't pass attention mask) |
-| `workers` | calibrated when unset with `cpu_budget: auto`; legacy auto-tuning with `off` | Embedding sessions for the unbatched path; explicit values remain honored |
-| `script_workers` | `1` with `cpu_budget: auto`; legacy auto-tuning with `off` | Named-tensor sessions for scripted models (`EMB.EVAL`/`EMB.EVSHA`); explicit values remain honored |
+| `workers` | `1` on CUDA; calibrated when unset with `cpu_budget: auto`; legacy auto-tuning with `off` | Embedding sessions for the unbatched path; explicit values remain honored. On CUDA unset defaults to one session to avoid multiplying GPU contexts |
+| `script_workers` | `1` on CUDA, `1` with `cpu_budget: auto`; legacy auto-tuning with `off` | Named-tensor sessions for scripted models (`EMB.EVAL`/`EMB.EVSHA`); explicit values remain honored |
 | `script_callers_per_session` | `4` | Concurrent evaluations allowed per scripted session (the analyzed sweet spot). ORT sessions are safe for concurrent `Run`, so a lone scripted model is not serialized behind one session. `0`/absent = 4; set `1` to serialize |
 | `allow_spinning` | off for embedding/image under automatic budgeting | Maps to ORT `session.intra_op.allow_spinning`; explicit values remain honored |
 | `autotune` | `auto` | `auto`/`callers` enable the runtime concurrency controller; `off` fixes concurrency at the configured value. Applies to scripted sessions |
@@ -176,11 +179,87 @@ models:
 | `intra_op_threads` | calibrated when unset with `cpu_budget: auto`; legacy default with `off` | ONNX intra-op threads per session. An explicit value is honored; runs wider than the process budget are admitted alone |
 | `inter_op_threads` | ORT default | ONNX inter-op threads; only used when `execution_mode` is `parallel` |
 | `execution_mode` | `sequential` | ORT execution mode: `sequential` (right for mostly-serial encoder graphs) or `parallel` |
+| `execution_provider` | `auto` | ONNX Runtime execution provider: `auto` (resolve CUDA when usable, else CPU), `cpu`, or `cuda`. Explicit `cuda` fails model load when CUDA/device initialization fails instead of silently falling back |
+| `cuda_device_id` | `0` | CUDA device id used when the resolved provider is `cuda`; must be non-negative |
+| `batch_determinism_tolerance` | `1e-4` on CUDA, `0` on CPU | Per-element absolute tolerance when comparing embeddings across batch compositions on a non-CPU provider. CPU always compares byte-exact (`0`); an explicit `0` restores byte-exact comparison on CUDA too |
 | `script_preload` | `false` | Warm the scripted session and tokenizer at load time instead of on first `EMB.EVAL` |
 | `scripts` | `[]` | List of file paths to Lua scripts to preload at boot. Relative paths resolve against the config file's directory; absolute paths are used as-is. Invalid scripts (bad syntax, missing file, oversized) fail startup |
-| `image` | — | Image block (enables `EMB.IMG`): `input`, `size`, `preset`, `crop`, `resample`, `rescale`, `mean`, `std`, `outputs`; see [Image models](#image-models-and-preprocessing-parity) |
+| `image` | — | Image block (enables `EMB.IMG`): `onnx`, `input`, `size`, `preset`, `crop`, `resample`, `rescale`, `mean`, `std`, `outputs`; see [Image models](#image-models-and-preprocessing-parity) |
 | `image_preload` | `false` | Warm the image named-session pool at startup instead of on first `EMB.IMG` |
 | `batching` | `{timeout: 1, max_batch: 32, max_batch_tokens: 16384}` | Smart batching settings. **Enabled by default** (1 ms window) for every model; set `timeout: 0` to use the worker pool. With batching on, `tokenize_workers` defaults to `min(4, cores)` and the token budget auto-applies. Batching is batch-determinism gated automatically (no flag): dynamic-quantized int8 graphs degrade to the worker pool at load (see *Batch determinism*) |
+
+### Execution providers
+
+Each model resolves one execution provider at load time from
+`execution_provider` and `cuda_device_id`:
+
+- `cpu` always resolves to CPU.
+- `cuda` probes CUDA for `cuda_device_id` and fails model load, naming the
+  provider, device id, and underlying CUDA error, when unavailable.
+- `auto` (default) resolves to CUDA when a CUDA provider and device can be
+  initialized, otherwise CPU with the failure recorded as the reason. It does
+  not benchmark providers.
+
+The resolved provider applies to every session of the model (embedding,
+scripted named sessions, and image sessions). Boot logs a greppable line per
+model:
+
+```text
+execution_provider=cuda configured=auto device=0 reason="cuda available on device 0"
+```
+
+`EMB.INFO <model>` reports `execution_provider` (configured),
+`execution_provider_resolved` (`cpu`, `cuda`, or `pending` before a lazy model
+is loaded), `execution_provider_reason`, `cuda_device_id`, and
+`batch_determinism_tolerance`. `EMB.STATS` reports the resolved provider and
+effective tolerance per loaded model. Equivalent CLI flags are
+`-model-execution-provider`, `-model-cuda-device-id`,
+`-model-batch-determinism-tolerance`, and `-model-image-onnx`.
+
+When the resolved provider is CUDA, unset `workers`, `script_workers`, and
+image session counts default to one session per model; CPU calibration, CPU
+policy multiplication, and CPU spinning heuristics are skipped, while explicit
+worker counts remain authoritative. Size explicit worker counts against VRAM:
+each session loads its own copy of the model's GPU weights/context.
+
+Including `execution_provider`, `cuda_device_id`,
+`batch_determinism_tolerance`, or `image.onnx` in the model fingerprint means
+changing any of them invalidates a persisted cache snapshot once (outputs can
+differ across providers/tolerances) and the snapshot is rebuilt.
+
+### Split text/vision graphs (SigLIP2)
+
+A dual-encoder model can point its image branch at a separate vision graph
+while text keeps using `onnx`:
+
+```yaml
+models:
+  siglip2:
+    onnx: ./models/siglip2/text_model.onnx
+    tokenizer: ./models/siglip2/tokenizer.json
+    output_tensor: text_embeds
+    pooling: none
+    normalize: true
+    dim: 768
+    pad_output: true
+    execution_provider: auto
+    image:
+      onnx: ./models/siglip2/vision_model.onnx
+      preset: siglip
+      size: 224
+      outputs:
+        - name: embedding
+          tensor: pooler_output
+```
+
+Absent `image.onnx`, image sessions load the top-level `onnx` graph as before.
+With `image.onnx`, preprocessing metadata (`preprocessor_config.json`, model
+`config.json`) is resolved beside the image graph first; the dual-encoder
+dimension check, cache keys, and output handling stay unchanged. A missing or
+unreadable `image.onnx` fails model load naming the model and path. Check
+pairing with `EMB <model> ...` and `EMB.IMG <model> ...` producing vectors of
+the configured `dim`. A full walkthrough is in
+[Image models](image-models.md#split-textvision-siglip2-exports).
 
 ### Script entries
 
@@ -457,6 +536,7 @@ the shortest edge then center-crops (CLIP); `crop: none` resizes directly to
 
 | Field | Default | Description |
 |-------|---------|-------------|
+| `onnx` | the model's top-level `onnx` | Image branch graph path; set for split text/vision exports (e.g. SigLIP2 `text_model.onnx` + `vision_model.onnx`) |
 | `input` | auto-detected | ONNX input tensor that receives the pixel tensor |
 | `size` | auto-detected | Target square edge length; an undeterminable value fails the load |
 | `preset` | unset | Family profile (`clip`, `siglip`, `imagenet`, `dinov3`) filling unspecified preprocessing fields |
@@ -481,7 +561,8 @@ the shortest edge then center-crops (CLIP); `crop: none` resizes directly to
 
 The boot log prints the resolved plan with each field's source, so a wrong
 family default is visible rather than silent. `workers` bounds the image session
-pool exactly as it bounds the embedding pool (unset auto-tunes by RAM).
+pool exactly as it bounds the embedding pool (unset auto-tunes by RAM, or
+defaults to one session on CUDA).
 
 **Tokenizers.** A model that declares an `image:` block loads without
 `tokenizer.json` (a DINOv3 export ships none). A text command on such a model
@@ -497,7 +578,9 @@ fails model loading when `dim` and any image output's dimension disagree naming
 that output, so a text-to-image search can never silently degrade to
 incomparable vectors.
 Use a fused/paired export (e.g. `onnx-community/siglip2-base-patch16-224-ONNX`)
-rather than mixing an unrelated vision checkpoint with a text model.
+or a split export with `image.onnx` set to the matching vision graph
+(`text_model.onnx` + `vision_model.onnx`). Do not mix an unrelated vision
+checkpoint with a text model.
 
 **Preprocessing parity caveat.** The Go preprocessing pipeline is within a
 documented tolerance of the Python/Pillow reference, not bit-identical (their
@@ -553,18 +636,22 @@ so request storms can't spawn unbounded goroutines that starve inference.
 ## Batch determinism (automatic, no config)
 
 Embeddings served by a batched model are guaranteed to be a deterministic
-function of the input text: the same text returns **byte-identical bytes**
-regardless of which other texts share its inference batch. Most graphs satisfy
-this out of the box — fp32 exports, and int8 exports with static (baked)
-activation scales (QDQ). Dynamic-quantized int8 exports do **not**: they
-derive activation scales from the whole batch tensor's min/max
-(`DynamicQuantizeLinear`), so each text's vector shifts slightly depending on
-batch composition.
+function of the input text: the same text returns identical output regardless of
+which other texts share its inference batch. On the CPU execution provider the
+returned bytes are **byte-identical** across batch compositions. On a non-CPU
+provider (including CUDA), every element may differ by at most the model's
+effective `batch_determinism_tolerance` (default `1e-4`; set `0` to restore
+byte-exact comparison). Most graphs satisfy this out of the box — fp32 exports,
+and int8 exports with static (baked) activation scales (QDQ).
+Dynamic-quantized int8 exports do **not**: they derive activation scales from
+the whole batch tensor's min/max (`DynamicQuantizeLinear`), so each text's
+vector shifts slightly depending on batch composition.
 
-No configuration is needed — determinism is enforced by construction at load
-time. Whenever a model loads with a batching window enabled, emb runs a
-one-shot probe (two canned texts, embedded once each alone and once co-batched,
-byte-compared; milliseconds, cached for the model's lifetime):
+No extra flag is needed — determinism is enforced by construction at load time.
+Whenever a model loads with a batching window enabled, emb runs a one-shot probe
+(two canned texts, embedded once each alone and once co-batched; byte-compared
+on CPU, compared with the effective tolerance on CUDA; milliseconds, cached for
+the model's lifetime):
 
 - **Probe passes** (fp32 / static-QDQ graphs): batching stays enabled.
 - **Probe fails** (dynamic-quantized int8 graphs): the model automatically
@@ -581,11 +668,12 @@ batch_determinism=failed reason=dql_batch_dependence
 ```
 
 The verdict is observable per model: `EMB.INFO <model>` reports
-`batch_determinism` (`passed` | `failed` | `untested`) and
-`batch_determinism_reason`, and the effective `batching_timeout_ms` (0 when a
-model degraded or was configured unbatched). `EMB.STATS` reports the verdict
-per loaded model. `untested` means batching is off by config (`timeout: 0`), so
-nothing needed gating.
+`batch_determinism` (`passed` | `failed` | `untested`),
+`batch_determinism_reason`, the effective `batching_timeout_ms` (0 when a model
+degraded or was configured unbatched), and `batch_determinism_tolerance`
+(`0` on CPU or when byte-exact is configured). `EMB.STATS` reports the verdict,
+effective tolerance, and resolved provider per loaded model. `untested` means
+batching is off by config (`timeout: 0`), so nothing needed gating.
 
 ### Keeping int8 size *and* batching (deployment guidance)
 

@@ -1,0 +1,140 @@
+# AWS GPU deployment (CUDA image)
+
+`Dockerfile.cuda` builds a linux/amd64 server image on the pinned NVIDIA
+CUDA/cuDNN runtime, with the matching ONNX Runtime GPU package from NuGet.
+The image is a RESP service on TCP port `6379` — like the CPU image — and
+requires the NVIDIA container runtime/device plugin on the host; the NVIDIA
+driver is never bundled.
+
+## Boundary: RESP, not SageMaker
+
+This deployment exposes `emb`'s RESP protocol over TCP (for example through an
+AWS Network Load Balancer). It is not an Amazon SageMaker AI managed endpoint:
+SageMaker endpoints expect HTTP `/ping` and `/invocations` on port 8080 with a
+`serve` entrypoint, which this image does not provide. Serving `emb` behind
+SageMaker AI requires a separate HTTP adapter; do not point a SageMaker
+endpoint at this image.
+
+The CPU multi-arch image (`Dockerfile`, published as `elcuervo/emb`) remains
+available for CPU-only deployments and supports Graviton/arm64 as well as
+amd64. The CUDA image is amd64-only.
+
+## Prerequisites
+
+- GPU instance families: EC2 `g5`/`g6` (L4/L5), `g4dn`/`g5` (T4/A10G), or
+  `p4d`/`p5` (A100/H100) depending on model size; choose enough VRAM for the
+  loaded graphs (fp16/int8 exports reduce it).
+- Approval and quota for GPU instances in the target region.
+- On EC2/EKS: the NVIDIA driver, the NVIDIA container toolkit/runtime, and —
+  on EKS — the NVIDIA device plugin with the `nvidia.com/gpu` resource.
+- On ECS: an EC2 launch type (GPU tasks are not supported on Fargate) with the
+  ECS GPU-optimized AMI or an AMI carrying the NVIDIA container runtime.
+- Model files and a `config.yaml` on a volume the container can read (`/models`
+  and `/etc/emb/config.yaml` below).
+
+## Configuration
+
+Set `execution_provider: auto` (default) to resolve CUDA when the GPU is usable
+and fall back to CPU with a logged reason otherwise, or `execution_provider:
+cuda` to fail model load loudly when CUDA/device initialization fails. Select a
+specific GPU with `cuda_device_id` (default `0`).
+
+```yaml
+listen: ":6379"
+models:
+  siglip2:
+    onnx: /models/siglip2/text_model.onnx
+    tokenizer: /models/siglip2/tokenizer.json
+    output_tensor: text_embeds
+    pooling: none
+    normalize: true
+    dim: 768
+    pad_output: true
+    execution_provider: auto   # or cuda
+    cuda_device_id: 0
+    preload: true
+    batching:
+      timeout: 1
+    image:
+      onnx: /models/siglip2/vision_model.onnx
+      preset: siglip
+      size: 224
+      outputs:
+        - name: embedding
+          tensor: pooler_output
+```
+
+On CUDA, unset `workers` and `script_workers` default to one session per
+model, and image sessions default to one; set `workers` explicitly only after
+sizing VRAM (each session loads its own GPU weights/context). Batch determinism
+uses `batch_determinism_tolerance` (default `1e-4` on CUDA, `0` on CPU) and a
+failed probe still degrades to the unbatched path. Boot logs report
+`execution_provider=<resolved> configured=<configured> device=<id> reason=...`;
+`EMB.INFO <model>` and `EMB.STATS` report the resolved provider and tolerance.
+
+Changing `execution_provider`, `cuda_device_id`, `batch_determinism_tolerance`,
+or `image.onnx` changes the model fingerprint, so a persisted cache snapshot
+tied to the old configuration is rejected once and rebuilt.
+
+## Build and push to ECR
+
+```bash
+aws ecr create-repository --repository-name emb || true
+aws ecr get-login-password --region us-east-1 | \
+  docker login --username AWS --password-stdin 123456789012.dkr.ecr.us-east-1.amazonaws.com
+docker buildx build --platform linux/amd64 -f Dockerfile.cuda \
+  --build-arg EMB_VERSION=v0.5.0 \
+  -t 123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-v0.5.0 --push .
+```
+
+Pins live in `.github/versions.env` (`ORT_VERSION`, `TOKENIZERS_VERSION`,
+`CUDA_VERSION`, `CUDNN_VERSION`); passing a mismatched build arg fails the
+build. ONNX Runtime GPU `1.27.1` links against CUDA 13 (`libcudart.so.13`,
+`libcublas.so.13`, `libcufft.so.12`, `libnvrtc.so.13`) and cuDNN 9, so the
+shipped pins are `CUDA_VERSION=13.1.1` and `CUDNN_VERSION=9`; the runtime base
+tag carries that CUDA/cuDNN userspace, and the build verifies the base provides
+the requested cuDNN major. The host NVIDIA driver is never bundled; the NVIDIA
+container runtime injects `libcuda.so.1` at run time.
+
+## ECS (EC2 GPU capacity)
+
+Use `deploy/aws/ecs-task-definition.json` as a starting point. It requests one
+`GPU` resource, mounts `/models` and `/etc/emb` from EFS, exposes TCP 6379,
+and health-checks with a RESP `PING` through `redis-cli` (no HTTP endpoint).
+
+Create a target group with the `tcp` protocol on port 6379 and attach it to a
+Network Load Balancer (NLB) listener; the ECS service registers tasks in that
+target group. The NLB health check is TCP, and the container health check runs
+the RESP `PING` above. For a ready check that reflects model readiness, watch
+the server's readiness (`EMB.READY` / `EMB.MODELS`) rather than only the port.
+
+## EKS (GPU node group)
+
+Use `deploy/aws/eks-gpu.yaml` as a starting point. The Deployment requests
+`nvidia.com/gpu: 1`, mounts model storage at `/models` and a ConfigMap at
+`/etc/emb`, and its readiness/liveness probes run RESP `PING`. The Service is a
+`LoadBalancer` annotated as an NLB on TCP 6379. Install the NVIDIA device plugin
+on the GPU node group and use an amd64 node pool.
+
+## Health and readiness
+
+There is no HTTP `/ping` or `/invocations` endpoint. Health checks are RESP
+`PING` (or an ECS/NLB TCP check on 6379). A `PONG` proves the listener is up;
+`EMB.INFO <model>` reports `execution_provider_resolved` (`pending`, `cpu`, or
+`cuda`) and `batch_determinism_tolerance` once the model is loaded. Use
+`preload: true` (and `image_preload: true` for image models) so readiness
+reflects loaded models rather than a first request paying model load.
+
+## GPU runtime smoke test
+
+CI builds the CUDA image but has no GPU, so driver initialization is not
+covered there. On a GPU host run:
+
+```bash
+scripts/gpu-smoke.sh <image> <model-dir> <config-file> <model-name>
+```
+
+The script is guarded by Docker's NVIDIA runtime and `--gpus all`, starts the
+image, waits for `PING`, runs `EMB`, and asserts `EMB.INFO` reports
+`execution_provider_resolved: cuda` (override with `EXPECT_PROVIDER=cpu` to
+smoke an explicit CPU configuration).

@@ -3,8 +3,10 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/elcuervo/emb/internal/onnx"
 	"github.com/elcuervo/emb/internal/tokenizer"
@@ -25,16 +27,42 @@ var probeTexts = [2]string{
 	"quantum entanglement and the nature of spacetime curvature across many nested scales of physical description",
 }
 
-// ProbeBatchDeterminism verifies that a model's output bytes are independent
-// of batch composition: it embeds two probe texts alone (1-row runs at their
-// natural lengths) and co-batched (1 2-row run, where the short row is padded
-// to the long row's width exactly as serving pads a multi-text request), then
-// byte-compares each text's alone vs co-batched output (exact, no tolerance —
-// same process/build, so any difference is batch or padding dependence).
+// EmbeddingsEqual reports whether two embedding byte slices are equal under
+// tolerance: byte equality always passes; tolerance 0 requires byte equality;
+// otherwise each little-endian float32 element may differ by at most tolerance.
+// Non-finite values only compare equal when byte-identical (differing NaN or
+// infinity values fail).
+func EmbeddingsEqual(a, b []byte, tolerance float64) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
+	if tolerance <= 0 || len(a) != len(b) || len(a)%4 != 0 {
+		return false
+	}
+	for i := 0; i < len(a); i += 4 {
+		fa := math.Float32frombits(binary.LittleEndian.Uint32(a[i:]))
+		fb := math.Float32frombits(binary.LittleEndian.Uint32(b[i:]))
+		if math.IsNaN(float64(fa)) || math.IsNaN(float64(fb)) ||
+			math.IsInf(float64(fa), 0) || math.IsInf(float64(fb), 0) {
+			return false
+		}
+		if math.Abs(float64(fa)-float64(fb)) > tolerance {
+			return false
+		}
+	}
+	return true
+}
+
+// ProbeBatchDeterminism verifies that a model's output is independent of batch
+// composition: it embeds two probe texts alone (1-row runs at their natural
+// lengths) and co-batched (1 2-row run, where the short row is padded to the
+// long row's width exactly as serving pads a multi-text request), then compares
+// each text's alone vs co-batched output with tolerance (0 on CPU = byte-exact;
+// the model's effective tolerance on non-CPU providers).
 //
 // It returns nil for batch-invariant graphs and ErrBatchDependence otherwise.
 // Cost: one session + three small runs, intended to run once per model at load.
-func ProbeBatchDeterminism(sessionFactory func() (onnx.Session, error), tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string) error {
+func ProbeBatchDeterminism(sessionFactory func() (onnx.Session, error), tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, tolerance float64) error {
 	if dim <= 0 || maxLen <= 0 {
 		return fmt.Errorf("probe requires dim and max_length > 0 (got dim=%d max_length=%d)", dim, maxLen)
 	}
@@ -77,7 +105,7 @@ func ProbeBatchDeterminism(sessionFactory func() (onnx.Session, error), tok toke
 		return fmt.Errorf("probe co-batched run: %w", err)
 	}
 
-	if !bytes.Equal(aloneA[0], co[0]) || !bytes.Equal(aloneB[0], co[1]) {
+	if !EmbeddingsEqual(aloneA[0], co[0], tolerance) || !EmbeddingsEqual(aloneB[0], co[1], tolerance) {
 		return ErrBatchDependence
 	}
 	return nil

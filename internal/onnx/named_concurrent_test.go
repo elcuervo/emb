@@ -85,7 +85,7 @@ func TestNamedSessionConcurrentRunsMatchSerial(t *testing.T) {
 
 	data := namedTestModel(t)
 	inputNames, outNames := namedTestInputs(t)
-	sess, err := NewNamedRuntimeSessionFromBytes(data, "", inputNames, outNames, 1, 2, ExecModeSequential, true)
+	sess, err := NewNamedRuntimeSessionFromBytes(data, "", inputNames, outNames, 1, 2, ExecModeSequential, true, ProviderConfig{})
 	if err != nil {
 		t.Fatalf("creating named session: %v", err)
 	}
@@ -125,7 +125,7 @@ func TestSessionOptionsAllowSpinning(t *testing.T) {
 	}
 	defer func() { _ = DestroyEnvironment() }()
 
-	off, err := newSessionOptions(1, 2, ExecModeSequential, false)
+	off, err := newSessionOptions(1, 2, ExecModeSequential, false, ProviderConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestSessionOptionsAllowSpinning(t *testing.T) {
 		t.Fatalf("session.intra_op.allow_spinning = %q, want \"0\"", v)
 	}
 
-	on, err := newSessionOptions(1, 2, ExecModeSequential, true)
+	on, err := newSessionOptions(1, 2, ExecModeSequential, true, ProviderConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}

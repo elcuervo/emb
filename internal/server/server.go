@@ -1435,9 +1435,9 @@ func (s *Server) handleINFO(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	if s.cache != nil {
-		writePairs(conn, 59)
+		writePairs(conn, 64)
 	} else {
-		writePairs(conn, 52)
+		writePairs(conn, 57)
 	}
 	conn.WriteBulkString("dim")
 	conn.WriteInt(entry.Dim)
@@ -1471,6 +1471,17 @@ func (s *Server) handleINFO(conn redcon.Conn, cmd redcon.Command) {
 	conn.WriteBulkString(verdict)
 	conn.WriteBulkString("batch_determinism_reason")
 	conn.WriteBulkString(reason)
+	configuredProvider, resolvedProvider, providerReason, cudaDeviceID := entry.ProviderStatus()
+	conn.WriteBulkString("execution_provider")
+	conn.WriteBulkString(configuredProvider)
+	conn.WriteBulkString("execution_provider_resolved")
+	conn.WriteBulkString(resolvedProvider)
+	conn.WriteBulkString("execution_provider_reason")
+	conn.WriteBulkString(providerReason)
+	conn.WriteBulkString("cuda_device_id")
+	conn.WriteInt(cudaDeviceID)
+	conn.WriteBulkString("batch_determinism_tolerance")
+	conn.WriteBulkString(fmt.Sprintf("%g", entry.BatchDeterminismTolerance()))
 	conn.WriteBulkString("padding_efficiency")
 	conn.WriteBulkString(fmt.Sprintf("%.4f", stats.PaddingEfficiency))
 	conn.WriteBulkString("quantization")
@@ -1665,12 +1676,14 @@ func (s *Server) handleSTATS(conn redcon.Conn, cmd redcon.Command) {
 			if v := m.BatchDeterminism; v != "" && v != "untested" {
 				det = v
 			}
-			// Always surface the verdict, reason, and effective timeout (0 when
-			// batching is off or degraded): the batch-determinism spec requires
-			// both in EMB.STATS regardless of gating outcome.
-			perModel = append(perModel, fmt.Sprintf("%s: req=%d avg=%dus tok=%d err=%d pool=%s norm=%t det=%s/%s timeout=%d%s wait=%dus admit=%dus run=%dus runs=%d busy=%d/%d",
+			// Always surface the verdict, reason, effective timeout (0 when
+			// batching is off or degraded), resolved provider, and effective
+			// tolerance: the batch-determinism spec requires these in EMB.STATS
+			// regardless of gating outcome.
+			_, resolvedProvider, _, _ := m.ProviderStatus()
+			perModel = append(perModel, fmt.Sprintf("%s: req=%d avg=%dus tok=%d err=%d pool=%s norm=%t det=%s/%s timeout=%d tolerance=%g provider=%s%s wait=%dus admit=%dus run=%dus runs=%d busy=%d/%d",
 				m.Name, st.Requests, int(st.AvgLatency), st.Tokens, st.Errors, st.Pooling, st.Normalize,
-				det, m.BatchDeterminismReason, st.BatchingTimeout, batchInfo,
+				det, m.BatchDeterminismReason, st.BatchingTimeout, m.BatchDeterminismTolerance(), resolvedProvider, batchInfo,
 				st.DispatchWaitUs, st.AdmissionWaitUs, st.RunUs, st.Runs, st.SessionsBusy, st.SessionsTotal))
 		}
 	}

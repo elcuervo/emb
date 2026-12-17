@@ -42,6 +42,7 @@ jobs:
       smoke: ${{ steps.diff.outputs.smoke }}
       image: ${{ steps.diff.outputs.image }}
       images: ${{ steps.diff.outputs.images }}
+      cuda_image: ${{ steps.diff.outputs.cuda_image }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -82,6 +83,7 @@ jobs:
             echo "smoke=true" >> "$GITHUB_OUTPUT"
             echo "image=true" >> "$GITHUB_OUTPUT"
             echo "images=true" >> "$GITHUB_OUTPUT"
+            echo "cuda_image=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -98,6 +100,7 @@ jobs:
             echo "smoke=true" >> "$GITHUB_OUTPUT"
             echo "image=true" >> "$GITHUB_OUTPUT"
             echo "images=true" >> "$GITHUB_OUTPUT"
+            echo "cuda_image=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -151,12 +154,18 @@ jobs:
             '^(Dockerfile|dns/Dockerfile|\.github/versions\.env)$'; then
             images=true
           fi
+          cuda_image=false
+          if [ -n "$changed" ] && printf '%s\n' "$changed" | grep -Eq \
+            '^(Dockerfile\.cuda|\.github/versions\.env|go\.mod|go\.sum|VERSION|cmd/|internal/)'; then
+            cuda_image=true
+          fi
 
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "sandbox=$sandbox" >> "$GITHUB_OUTPUT"
           echo "smoke=$smoke" >> "$GITHUB_OUTPUT"
           echo "image=$image" >> "$GITHUB_OUTPUT"
           echo "images=$images" >> "$GITHUB_OUTPUT"
+          echo "cuda_image=$cuda_image" >> "$GITHUB_OUTPUT"
 
   lint:
     needs: changes
@@ -500,6 +509,50 @@ jobs:
           cache-to: type=gha,mode=max
           build-args: |
             EMB_VERSION=ci
+
+  # The CUDA server image (Dockerfile.cuda): built by hand before an AWS GPU
+  # deployment. Build it whenever its definition, version pins, or Go/CUDA build
+  # inputs change so a broken NuGet GPU download, base tag, or missing library
+  # fails a pull request instead of a release. A plain CI build proves the image
+  # assembly; it cannot prove driver initialization (that needs a GPU host, see
+  # scripts/gpu-smoke.sh).
+  cuda-image:
+    needs: changes
+    if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.cuda_image == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the CUDA image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.cuda
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: emb-cuda:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            EMB_VERSION=ci
+
+      - name: Smoke the image entrypoint and libraries
+        run: |
+          docker run --rm emb-cuda:ci -version
+          docker run --rm --entrypoint sh emb-cuda:ci -c 'for lib in /usr/lib/libonnxruntime*.so*; do ldd "$lib" | grep -q "not found" && exit 1; done'
+
+      - name: Version drift fails the CUDA build
+        run: |
+          if docker build -f Dockerfile.cuda --build-arg ORT_VERSION=0.0.0 -t emb-cuda:drift .; then
+            echo "expected a mismatched ORT_VERSION build arg to fail" >&2
+            exit 1
+          fi
 
   # The product site's gates. No Go, no ONNX, no browser, no network: three
   # static assertions over `website/` that were previously never run by CI at

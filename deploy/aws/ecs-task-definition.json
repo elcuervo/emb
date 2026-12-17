@@ -1,0 +1,80 @@
+{
+  "family": "emb-gpu",
+  "networkMode": "host",
+  "requiresCompatibilities": ["EC2"],
+  "cpu": "8192",
+  "memory": "16384",
+  "executionRoleArn": "arn:aws:iam::123456789012:role/embEcsTaskExecutionRole",
+  "containerDefinitions": [
+    {
+      "name": "emb",
+      "image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-v0.5.0",
+      "essential": true,
+      "command": ["-config", "/etc/emb/config.yaml"],
+      "resourceRequirements": [
+        {
+          "type": "GPU",
+          "value": "1"
+        }
+      ],
+      "portMappings": [
+        {
+          "containerPort": 6379,
+          "hostPort": 6379,
+          "protocol": "tcp"
+        }
+      ],
+      "mountPoints": [
+        {
+          "sourceVolume": "emb-models",
+          "containerPath": "/models",
+          "readOnly": true
+        },
+        {
+          "sourceVolume": "emb-config",
+          "containerPath": "/etc/emb",
+          "readOnly": true
+        }
+      ],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG"],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 60
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/emb-gpu",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "emb"
+        }
+      }
+    }
+  ],
+  "volumes": [
+    {
+      "name": "emb-models",
+      "efsVolumeConfiguration": {
+        "fileSystemId": "fs-0123456789abcdef0",
+        "rootDirectory": "/models",
+        "transitEncryption": "ENABLED"
+      }
+    },
+    {
+      "name": "emb-config",
+      "efsVolumeConfiguration": {
+        "fileSystemId": "fs-0123456789abcdef0",
+        "rootDirectory": "/emb-config",
+        "transitEncryption": "ENABLED"
+      }
+    }
+  ],
+  "placementConstraints": [
+    {
+      "type": "memberOf",
+      "expression": "attribute:ecs.instance-type =~ g5.* or attribute:ecs.instance-type =~ g6.*"
+    }
+  ]
+}

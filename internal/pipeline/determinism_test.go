@@ -1,7 +1,9 @@
 package pipeline
 
 import (
+	"encoding/binary"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/elcuervo/emb/internal/onnx"
@@ -83,7 +85,7 @@ func TestProbeBatchDeterminismPassesInvariantGraph(t *testing.T) {
 		sess := &invariantSession{pooled: pooling == "none"}
 		err := ProbeBatchDeterminism(
 			func() (onnx.Session, error) { return sess, nil },
-			fakeTok{}, 4, 128, true, pooling,
+			fakeTok{}, 4, 128, true, pooling, 0,
 		)
 		if err != nil {
 			t.Fatalf("pooling=%s: batch-invariant graph must pass, got %v", pooling, err)
@@ -96,7 +98,7 @@ func TestProbeBatchDeterminismFailsSensitiveGraph(t *testing.T) {
 		sess := &batchSensitiveSession{pooled: pooling == "none"}
 		err := ProbeBatchDeterminism(
 			func() (onnx.Session, error) { return sess, nil },
-			fakeTok{}, 4, 128, true, pooling,
+			fakeTok{}, 4, 128, true, pooling, 0,
 		)
 		if !errors.Is(err, ErrBatchDependence) {
 			t.Fatalf("pooling=%s: batch-sensitive graph must fail with ErrBatchDependence, got %v", pooling, err)
@@ -113,7 +115,7 @@ func TestProbeBatchDeterminismRunsExactlyThreeRuns(t *testing.T) {
 	sess := &invariantSession{}
 	err := ProbeBatchDeterminism(
 		func() (onnx.Session, error) { return sess, nil },
-		fakeTok{}, 2, 128, true, "mean",
+		fakeTok{}, 2, 128, true, "mean", 0,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -136,11 +138,63 @@ func TestProbeBatchDeterminismRunsExactlyThreeRuns(t *testing.T) {
 	}
 }
 
+func floatsToBytes(vals ...float32) []byte {
+	out := make([]byte, 4*len(vals))
+	for i, v := range vals {
+		binary.LittleEndian.PutUint32(out[i*4:], math.Float32bits(v))
+	}
+	return out
+}
+
+func TestEmbeddingsEqual(t *testing.T) {
+	nanA := math.Float32frombits(0x7fc00001)
+	nanB := math.Float32frombits(0x7fc00002)
+	inf := float32(math.Inf(1))
+	negInf := float32(math.Inf(-1))
+
+	cases := []struct {
+		name string
+		a, b []byte
+		tol  float64
+		want bool
+	}{
+		{"identical bytes even with NaN", floatsToBytes(nanA), floatsToBytes(nanA), 0, true},
+		{"identical with zero tolerance", floatsToBytes(1, 2), floatsToBytes(1, 2), 0, true},
+		{"differing with zero tolerance", floatsToBytes(1), floatsToBytes(1.0001), 0, false},
+		{"within tolerance", floatsToBytes(1, 2), floatsToBytes(1.00005, 2.00005), 1e-4, true},
+		{"out of tolerance", floatsToBytes(1), floatsToBytes(1.01), 1e-4, false},
+		{"length mismatch", floatsToBytes(1), floatsToBytes(1, 2), 1, false},
+		{"non float length", []byte{1, 2, 3}, []byte{1, 2, 4}, 1, false},
+		{"distinct NaN payloads", floatsToBytes(nanA), floatsToBytes(nanB), 1, false},
+		{"NaN vs finite", floatsToBytes(nanA), floatsToBytes(1), 1, false},
+		{"differing infinities", floatsToBytes(inf), floatsToBytes(negInf), 1, false},
+		{"infinity vs finite", floatsToBytes(inf), floatsToBytes(1), 1, false},
+		{"mixed finite and non-finite", floatsToBytes(1, nanA), floatsToBytes(1, 1), 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EmbeddingsEqual(tc.a, tc.b, tc.tol); got != tc.want {
+				t.Fatalf("EmbeddingsEqual = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProbeBatchDeterminismUsesTolerance(t *testing.T) {
+	sess := &batchSensitiveSession{}
+	if err := ProbeBatchDeterminism(func() (onnx.Session, error) { return sess, nil }, fakeTok{}, 4, 128, false, "mean", 2); err != nil {
+		t.Fatalf("within tolerance probe = %v, want pass", err)
+	}
+	if err := ProbeBatchDeterminism(func() (onnx.Session, error) { return sess, nil }, fakeTok{}, 4, 128, false, "mean", 0); !errors.Is(err, ErrBatchDependence) {
+		t.Fatalf("zero tolerance probe = %v, want ErrBatchDependence", err)
+	}
+}
+
 func TestProbeBatchDeterminismRequiresValidDims(t *testing.T) {
-	if err := ProbeBatchDeterminism(func() (onnx.Session, error) { return nil, nil }, fakeTok{}, 0, 128, true, "mean"); err == nil {
+	if err := ProbeBatchDeterminism(func() (onnx.Session, error) { return nil, nil }, fakeTok{}, 0, 128, true, "mean", 0); err == nil {
 		t.Fatal("expected error for dim=0")
 	}
-	if err := ProbeBatchDeterminism(func() (onnx.Session, error) { return nil, nil }, fakeTok{}, 4, 0, true, "mean"); err == nil {
+	if err := ProbeBatchDeterminism(func() (onnx.Session, error) { return nil, nil }, fakeTok{}, 4, 0, true, "mean", 0); err == nil {
 		t.Fatal("expected error for max_length=0")
 	}
 }
