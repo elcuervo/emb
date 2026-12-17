@@ -1126,6 +1126,20 @@ func ParseFlags(args []string) (*FlagConfig, error) {
 		}
 		m.Image.ONNX = s
 	})
+	fs.Func("model-image-output", "", func(s string) error {
+		name, tensor, ok := strings.Cut(s, "=")
+		name, tensor = strings.TrimSpace(name), strings.TrimSpace(tensor)
+		if !ok || name == "" || tensor == "" {
+			return fmt.Errorf("-model-image-output must be NAME=TENSOR, got %q", s)
+		}
+		withModel(func(m *ModelConfig) {
+			if m.Image == nil {
+				m.Image = &ImageConfig{}
+			}
+			m.Image.Outputs = append(m.Image.Outputs, ImageOutputConfig{Name: name, Tensor: tensor})
+		})
+		return nil
+	})
 	modelString("model-repo", func(m *ModelConfig, s string) { m.ModelRepo = s })
 	modelString("model-subfolder", func(m *ModelConfig, s string) { m.ModelSubfolder = s })
 	modelString("model-tokenizer", func(m *ModelConfig, s string) { m.Tokenizer = s })

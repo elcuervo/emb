@@ -64,10 +64,16 @@ if [ "$ready" != "true" ]; then
   exit 1
 fi
 
-# EMB proves the model loaded and inference ran; EMB.INFO proves the resolved
-# provider is CUDA rather than a silent CPU fallback.
-redis-cli -p 16379 EMB "$MODEL_NAME" "gpu smoke test" >/dev/null
-info=$(redis-cli -p 16379 EMB.INFO "$MODEL_NAME")
+# A unique input avoids a restored-cache hit: EMB must execute an uncached
+# inference, and -e fails the script on a RESP error. EMB.INFO then proves the
+# resolved provider is CUDA rather than a silent CPU fallback.
+nonce="gpu-smoke-$(date +%s 2>/dev/null || echo 0)-$$"
+reply=$(redis-cli -e --raw -p 16379 EMB "$MODEL_NAME" VALUES "gpu smoke $nonce")
+if [ -z "$reply" ] || ! printf '%s\n' "$reply" | grep -qx 'FLOAT'; then
+  echo "error: EMB did not return a FLOAT VALUES envelope" >&2
+  exit 1
+fi
+info=$(redis-cli -e --raw -p 16379 EMB.INFO "$MODEL_NAME")
 echo "$info"
 
 resolved=$(printf '%s\n' "$info" | awk 'c&&c--{print; exit} $0=="execution_provider_resolved"{c=1}')
@@ -75,8 +81,18 @@ if [ "$resolved" != "$EXPECT_PROVIDER" ]; then
   echo "error: execution_provider_resolved=${resolved:-<missing>}, want $EXPECT_PROVIDER" >&2
   exit 1
 fi
+dim=$(printf '%s\n' "$info" | awk 'c&&c--{print; exit} $0=="dim"{c=1}')
+if ! [[ "${dim:-}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: EMB.INFO dim=${dim:-<missing>} is not a positive integer" >&2
+  exit 1
+fi
+values=$(printf '%s\n' "$reply" | awk 'f && /^[-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$/{n++} $0=="values"{f=1} END{print n+0}')
+if [ "$values" -ne "$dim" ]; then
+  echo "error: EMB returned $values value(s), want model dim $dim" >&2
+  exit 1
+fi
 if ! printf '%s\n' "$info" | grep -q '^batch_determinism_tolerance$'; then
   echo "error: EMB.INFO is missing batch_determinism_tolerance" >&2
   exit 1
 fi
-echo "GPU smoke passed: provider=$resolved"
+echo "GPU smoke passed: provider=$resolved dim=$dim"

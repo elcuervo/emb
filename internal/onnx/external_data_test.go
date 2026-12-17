@@ -177,3 +177,18 @@ func TestExternalInitializersMissingIsNamed(t *testing.T) {
 		t.Fatalf("error %q must name the model path and its directory", err)
 	}
 }
+
+func TestExternalDataFilesListsSidecar(t *testing.T) {
+	graphPath := writeExternalDataModel(t)
+	files, err := ExternalDataFiles(graphPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(filepath.Dir(graphPath), "model.onnx.data")
+	if len(files) != 1 || files[0] != want {
+		t.Fatalf("ExternalDataFiles = %v, want [%s]", files, want)
+	}
+	if got, err := ExternalDataFiles(filepath.Join(t.TempDir(), "plain.onnx")); err == nil {
+		t.Fatalf("missing graph returned %v, want read error", got)
+	}
+}

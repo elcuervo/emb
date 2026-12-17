@@ -84,6 +84,7 @@ func TestCLIExecutionProviderFlags(t *testing.T) {
 		"-model-cuda-device-id", "2",
 		"-model-batch-determinism-tolerance", "0.001",
 		"-model-image-onnx", "./vision.onnx",
+		"-model-image-output", "embedding=pooler_output",
 	})
 	if err != nil {
 		t.Fatalf("ParseFlags: %v", err)
@@ -97,6 +98,9 @@ func TestCLIExecutionProviderFlags(t *testing.T) {
 	}
 	if m.Image == nil || m.Image.ONNX != "./vision.onnx" {
 		t.Fatalf("image = %+v, want image.onnx ./vision.onnx", m.Image)
+	}
+	if len(m.Image.Outputs) != 1 || m.Image.Outputs[0].Name != "embedding" || m.Image.Outputs[0].Tensor != "pooler_output" {
+		t.Fatalf("image outputs = %+v, want embedding=pooler_output", m.Image.Outputs)
 	}
 }
 
@@ -119,6 +123,9 @@ func TestCLIExecutionProviderDefaultsAndInvalid(t *testing.T) {
 	}
 	if _, err := ParseFlags([]string{"-model", "m", "-model-onnx", "./m.onnx", "-model-batch-determinism-tolerance", "-0.1"}); err == nil || !strings.Contains(err.Error(), "batch_determinism_tolerance") {
 		t.Fatalf("negative tolerance err = %v", err)
+	}
+	if _, err := ParseFlags([]string{"-model", "m", "-model-onnx", "./m.onnx", "-model-image-output", "embedding"}); err == nil || !strings.Contains(err.Error(), "model-image-output") {
+		t.Fatalf("malformed image-output err = %v", err)
 	}
 }
 

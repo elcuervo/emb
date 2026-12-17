@@ -784,6 +784,26 @@ func staticSquareSize(dims []int64) int {
 	return 0
 }
 
+// loadImageModelMetadata prefers config.json beside the image graph and falls
+// back to the top-level graph's metadata when the split image graph has none.
+func loadImageModelMetadata(cfg config.ModelConfig, graphPath string) modelImageMetadata {
+	md := loadModelImageMetadata(graphPath)
+	if cfg.ONNX == "" || cfg.ONNX == graphPath {
+		return md
+	}
+	if md.PatchSize != 0 && md.NumRegisterTokens != nil {
+		return md
+	}
+	fallback := loadModelImageMetadata(cfg.ONNX)
+	if md.PatchSize == 0 {
+		md.PatchSize = fallback.PatchSize
+	}
+	if md.NumRegisterTokens == nil {
+		md.NumRegisterTokens = fallback.NumRegisterTokens
+	}
+	return md
+}
+
 // resolveImageResources produces the immutable preprocessing plan and the named
 // outputs for a model. Preprocessing fields follow a fixed authority order —
 // explicit config, then the export's preprocessor_config.json, then the named
@@ -803,7 +823,7 @@ func resolveImageResources(cfg config.ModelConfig, name string) (imageproc.Plan,
 	if err != nil {
 		return imageproc.Plan{}, nil, src, fmt.Errorf("model %q: reading output info for image graph %q: %w", name, graphPath, err)
 	}
-	outputs, err := resolveImageOutputs(cfg, name, plan.Size, preset, presetSet, outInfo, loadModelImageMetadata(graphPath))
+	outputs, err := resolveImageOutputs(cfg, name, plan.Size, preset, presetSet, outInfo, loadImageModelMetadata(cfg, graphPath))
 	if err != nil {
 		return imageproc.Plan{}, nil, src, err
 	}
@@ -890,6 +910,9 @@ func resolveImagePlan(cfg config.ModelConfig, name string) (imageproc.Plan, imag
 
 	graphPath := imageGraphPath(cfg)
 	pp, err := loadPreprocessorConfig(graphPath)
+	if err == nil && pp == nil && cfg.ONNX != "" && cfg.ONNX != graphPath {
+		pp, err = loadPreprocessorConfig(cfg.ONNX)
+	}
 	if err != nil {
 		return imageproc.Plan{}, src, fmt.Errorf("model %q: %w", name, err)
 	}

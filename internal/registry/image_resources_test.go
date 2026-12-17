@@ -12,6 +12,7 @@ import (
 
 func imageFixtureConfig() config.ModelConfig {
 	return config.ModelConfig{
+		ExecutionProvider: "cpu",
 		Image: &config.ImageConfig{
 			Input:   "pixel_values",
 			Size:    4,

@@ -25,3 +25,5 @@ github.com/elcuervo/emb/internal/server TestScriptMemoryBudgetRawTensor # opt-in
 github.com/elcuervo/emb/internal/server TestScriptMetalParityBudget # opt-in EMB_BENCH_BUDGETS
 github.com/elcuervo/emb/internal/server TestScriptPackedReadBudget # opt-in EMB_BENCH_BUDGETS
 github.com/elcuervo/emb/internal/server TestScriptThroughputScalingBudget # opt-in EMB_BENCH_BUDGETS
+github.com/elcuervo/emb/internal/onnx TestRuntimeSessionCUDAIntegration # optional GPU test; skips without CUDA
+github.com/elcuervo/emb/internal/registry TestCUDAExecutionProviderIntegration # optional GPU test; skips without CUDA

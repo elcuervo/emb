@@ -197,6 +197,41 @@ func TestCUDAPoolDefaultsToOneSessionAndHonorsWorkers(t *testing.T) {
 	}
 }
 
+func TestCUDABatchedLayoutReportsEffectiveWorkers(t *testing.T) {
+	swapCUDA(t, func(int) error { return nil })
+	stubPoolMeta(t)
+	stubFakeTokenizer(t)
+	onnxPath, tokPath := tempModelFiles(t)
+	orig := newRuntimeSession
+	t.Cleanup(func() { newRuntimeSession = orig })
+	newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool, onnx.ProviderConfig) (onnx.Session, error) {
+		return &fakeSession{}, nil
+	}
+	window := 5
+	entry, err := LoadModel(config.ModelConfig{
+		ONNX: onnxPath, Tokenizer: tokPath, Dim: 4, MaxLength: 16,
+		OutputTensor: "out", Pooling: "mean", Normalize: true,
+		ExecutionProvider: "cuda", Workers: 3,
+		Batching: config.BatchingConfig{Timeout: &window},
+	}, "gpubatch")
+	if err != nil {
+		t.Fatalf("LoadModel: %v", err)
+	}
+	reg := New()
+	reg.Add("gpubatch", entry)
+	t.Cleanup(func() { _ = reg.Close() })
+	if err := reg.Initialize("gpubatch"); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	layout, ok := entry.Layout()
+	if !ok || layout.Source != "gpu" || layout.Workers != 1 {
+		t.Fatalf("layout = %+v ok=%v, want gpu with 1 effective worker", layout, ok)
+	}
+	if got := entry.Pool.Stats().NumWorkers; got != 1 {
+		t.Fatalf("pool workers = %d, want 1", got)
+	}
+}
+
 func TestCUDAScriptAndImageSizingHonorOverrides(t *testing.T) {
 	swapCUDA(t, func(int) error { return nil })
 	stubPoolMeta(t)

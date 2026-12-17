@@ -162,6 +162,57 @@ func TestSplitSigLIP2ImageGraphAndMetadata(t *testing.T) {
 	}
 }
 
+func TestSplitImageGraphFallsBackToTopLevelMetadata(t *testing.T) {
+	stubFakeTokenizer(t)
+	root := t.TempDir()
+	textDir := filepath.Join(root, "text")
+	visionDir := filepath.Join(root, "vision")
+	for _, dir := range []string{textDir, visionDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	textPath := filepath.Join(textDir, "text_model.onnx")
+	visionPath := filepath.Join(visionDir, "vision_model.onnx")
+	for path, data := range map[string]string{textPath: "text-weights", visionPath: "vision-weights"} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(textDir, "preprocessor_config.json"),
+		[]byte(`{"size":{"height":224,"width":224},"rescale_factor":0.00392156862745098,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(textDir, "config.json"),
+		[]byte(`{"patch_size":16,"num_register_tokens":4}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origOut := imageGraphOutputInfo
+	t.Cleanup(func() { imageGraphOutputInfo = origOut })
+	imageGraphOutputInfo = func(path string) (map[string]onnx.OutputInfo, error) {
+		if path != visionPath {
+			t.Fatalf("image graph metadata read from %q, want %q", path, visionPath)
+		}
+		return map[string]onnx.OutputInfo{"last_hidden_state": {Name: "last_hidden_state", Rank: 3, Dim: 4}}, nil
+	}
+	plan, outputs, _, err := resolveImageResources(config.ModelConfig{
+		ONNX: textPath, Dim: 4, MaxLength: 64, Pooling: "mean",
+		Image: &config.ImageConfig{
+			ONNX: visionPath, Input: "pixel_values", Preset: "dinov3",
+			Outputs: []config.ImageOutputConfig{{Name: "tokens", Tensor: "last_hidden_state", Select: "tokens"}},
+		},
+	}, "fallback")
+	if err != nil {
+		t.Fatalf("resolveImageResources: %v", err)
+	}
+	if plan.Size != 224 {
+		t.Fatalf("plan size = %d, want 224 from top-level preprocessor metadata", plan.Size)
+	}
+	if len(outputs) != 1 || outputs[0].Start != 5 || outputs[0].Grid != 14 || outputs[0].Rows != 196 {
+		t.Fatalf("outputs = %+v, want start=5 grid=14 rows=196 from top-level config metadata", outputs)
+	}
+}
+
 func TestSplitImageGraphMissingFailsLoad(t *testing.T) {
 	initORT(t)
 	onnxPath, tokPath := tempModelFiles(t)

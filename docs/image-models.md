@@ -76,30 +76,13 @@ Preprocessing itself is unchanged from the rest of the image path: decode →
 resize (square squash unless `crop: center`) → rescale → per-channel normalize,
 producing `[1, 3, size, size]` float32 RGB.
 
-## Fused and split SigLIP2 exports
+## Split SigLIP2 exports
 
-A fused SigLIP2 export serves text and images from one graph; omit `image.onnx`:
-
-```yaml
-models:
-  siglip2:
-    onnx: ./models/siglip2/model.onnx
-    tokenizer: ./models/siglip2/tokenizer.json
-    output_tensor: text_embeds
-    pooling: none
-    normalize: true
-    dim: 768
-    max_length: 64
-    pad_output: true
-    image:
-      preset: siglip
-      size: 224
-      outputs:
-        - name: embedding
-          tensor: image_embeds
-```
-
-When a SigLIP2 export publishes separate text and vision graphs
+`EMB.IMG` supplies only the image tensor and requires the image graph to run
+from it alone. A fused SigLIP2 export that declares both `input_ids` and
+`pixel_values` therefore cannot serve `EMB.IMG` directly (it fails with a
+missing `input_ids` input); use the split export and point `image.onnx` at the
+vision graph. When a SigLIP2 export publishes separate text and vision graphs
 (`text_model.onnx` + `vision_model.onnx`), set `image.onnx` so text requests use
 the text graph and image requests use the vision graph:
 
@@ -127,17 +110,18 @@ models:
 
 Preprocessing metadata is resolved beside the vision graph first
 (`vision_model.onnx`'s directory, then its parent for `preprocessor_config.json`
-and `config.json`), still in the order explicit config → metadata → preset →
-graph → default. Both branches must produce `dim`-wide vectors; the dual-encoder
-pairing check rejects a mismatch at load. A missing or unreadable `image.onnx`
-fails model load naming the model and path, and `image.onnx` participates in the
-model fingerprint.
+and `config.json`), falling back to the top-level text graph's directory before
+the preset and built-in defaults, still in the order explicit config → metadata
+→ preset → graph → default. Both branches must produce `dim`-wide vectors; the
+dual-encoder pairing check rejects a mismatch at load. A missing or unreadable
+`image.onnx` fails model load naming the model and path, and `image.onnx` and
+its external initializer sidecars participate in the model fingerprint.
 
 Pairing check after boot:
 
 ```bash
 redis-cli EMB siglip2 "a photo of a cat" | wc -c
-redis-cli EMB.IMG siglip2 < photo.jpg
+redis-cli -x EMB.IMG siglip2 < photo.jpg
 redis-cli EMB.INFO siglip2
 ```
 

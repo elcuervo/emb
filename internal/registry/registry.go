@@ -334,22 +334,42 @@ func hashFile(h io.Writer, path string) error {
 	return closeErr
 }
 
+func hashGraphFile(h io.Writer, path string) error {
+	if err := hashFile(h, path); err != nil {
+		return err
+	}
+	files, err := onnx.ExternalDataFiles(path)
+	if err != nil {
+		return fmt.Errorf("reading external initializers for %q: %w", path, err)
+	}
+	for _, file := range files {
+		if err := hashFile(h, file); err != nil {
+			return fmt.Errorf("hashing external initializer %q referenced by %q: %w", file, path, err)
+		}
+		_, _ = fmt.Fprintf(h, "\x00external_initializer=%s", file)
+	}
+	return nil
+}
+
 // Fingerprint identifies every model input that intentionally affects emitted
 // embedding bytes. It is computed only when cache persistence asks for it.
 func (e *ModelEntry) Fingerprint() (string, error) {
 	e.fingerprintOnce.Do(func() {
 		h := sha256.New()
-		for _, path := range []string{e.cfg.ONNX, e.cfg.Tokenizer} {
-			if path == "" {
-				continue
+		if e.cfg.ONNX != "" {
+			if err := hashGraphFile(h, e.cfg.ONNX); err != nil {
+				e.fingerprintErr = fmt.Errorf("hashing %q: %w", e.cfg.ONNX, err)
+				return
 			}
-			if err := hashFile(h, path); err != nil {
-				e.fingerprintErr = fmt.Errorf("hashing %q: %w", path, err)
+		}
+		if e.cfg.Tokenizer != "" {
+			if err := hashFile(h, e.cfg.Tokenizer); err != nil {
+				e.fingerprintErr = fmt.Errorf("hashing %q: %w", e.cfg.Tokenizer, err)
 				return
 			}
 		}
 		if imgPath := e.cfg.Image; imgPath != nil && imgPath.ONNX != "" {
-			if err := hashFile(h, imgPath.ONNX); err != nil {
+			if err := hashGraphFile(h, imgPath.ONNX); err != nil {
 				e.fingerprintErr = fmt.Errorf("hashing image graph %q: %w", imgPath.ONNX, err)
 				return
 			}
@@ -359,16 +379,12 @@ func (e *ModelEntry) Fingerprint() (string, error) {
 		// batching, tokenizer workers, ORT threads, and execution mode do not
 		// alter the intended embedding output. The execution provider and
 		// determinism tolerance do: output bits can differ across providers.
-		// Resolve auto from the probe without mutating ProviderStatus, so the
-		// fingerprint is stable whether it is computed before or after load.
+		// Use the same memoized decision the serving sessions will use, so a
+		// pre-load fingerprint cannot admit entries for another provider.
 		configuredProvider := e.cfg.EffectiveExecutionProvider()
 		effectiveProvider := configuredProvider
-		if st := e.providerState.Load(); st != nil && st.err == nil {
-			effectiveProvider = string(st.resolution.Resolved.Provider)
-		} else if configuredProvider == string(onnx.ProviderAuto) {
-			if res, err := onnx.ResolveProvider(configuredProvider, e.cfg.CUDADeviceID, onnx.CUDAProviderAvailable); err == nil {
-				effectiveProvider = string(res.Resolved.Provider)
-			}
+		if res, err := e.resolveProvider(); err == nil {
+			effectiveProvider = string(res.Resolved.Provider)
 		}
 		effectiveTolerance := config.EffectiveBatchDeterminismTolerance(effectiveProvider, e.cfg.BatchDeterminismTolerance)
 		configuredTolerance := "unset"
@@ -912,9 +928,16 @@ func (e *ModelEntry) ensurePool() error {
 	// whether the pool batches: an unbatched pool serves several runs at once, so
 	// the share is split to leave room for a second run (see policyPoolLayout).
 	if isCUDA {
-		e.setLayout(layoutOutcome{Source: "gpu", Reason: "execution_provider=cuda", Workers: numWorkers, Threads: intraThreads})
+		// The batcher holds one session regardless of the configured worker
+		// count; report the effective layout, keeping numWorkers for an
+		// unbatched pool.
+		reportedWorkers := numWorkers
+		if timeoutMS > 0 {
+			reportedWorkers = 1
+		}
+		e.setLayout(layoutOutcome{Source: "gpu", Reason: "execution_provider=cuda", Workers: reportedWorkers, Threads: intraThreads})
 		log.Printf("  %s: execution_provider=cuda layout workers=%d intra_op_threads=%d batched=%t explicit_workers=%t",
-			e.Name, numWorkers, intraThreads, timeoutMS > 0, cfg.Workers > 0)
+			e.Name, reportedWorkers, intraThreads, timeoutMS > 0, cfg.Workers > 0)
 	} else if e.cpuPolicy {
 		numWorkers, intraThreads = policyPoolLayout(e.cpuThreads, cfg.Workers, cfg.IntraOpThreads, timeoutMS > 0)
 		e.policyThreads.Store(int64(intraThreads))

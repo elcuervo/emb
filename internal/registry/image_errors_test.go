@@ -94,9 +94,10 @@ func TestImageResourcesErrorBranches(t *testing.T) {
 	preResolved := func(t *testing.T) *ModelEntry {
 		t.Helper()
 		e := &ModelEntry{Name: "tiny", cfg: config.ModelConfig{
-			ONNX:    writeTinyImageModel(t),
-			Workers: 1,
-			Image:   &config.ImageConfig{Outputs: []config.ImageOutputConfig{{Name: "e", Tensor: "pooler_output"}}},
+			ONNX:              writeTinyImageModel(t),
+			ExecutionProvider: "cpu",
+			Workers:           1,
+			Image:             &config.ImageConfig{Outputs: []config.ImageOutputConfig{{Name: "e", Tensor: "pooler_output"}}},
 		}}
 		if _, err := e.ImagePlan(); err != nil {
 			t.Fatalf("resolving the tiny plan: %v", err)
@@ -159,11 +160,12 @@ func TestImageResourcesErrorBranches(t *testing.T) {
 
 	t.Run("cpu policy and gate", func(t *testing.T) {
 		e := &ModelEntry{Name: "tuned", cfg: config.ModelConfig{
-			ONNX:           writeTinyImageModel(t),
-			Workers:        0,
-			ExecutionMode:  "parallel",
-			IntraOpThreads: 0,
-			Image:          &config.ImageConfig{Outputs: []config.ImageOutputConfig{{Name: "e", Tensor: "pooler_output"}}},
+			ONNX:              writeTinyImageModel(t),
+			ExecutionProvider: "cpu",
+			Workers:           0,
+			ExecutionMode:     "parallel",
+			IntraOpThreads:    0,
+			Image:             &config.ImageConfig{Outputs: []config.ImageOutputConfig{{Name: "e", Tensor: "pooler_output"}}},
 		}}
 		e.cpuPolicy = true
 		e.cpuThreads = 2

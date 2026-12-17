@@ -224,18 +224,27 @@ is loaded), `execution_provider_reason`, `cuda_device_id`, and
 `batch_determinism_tolerance`. `EMB.STATS` reports the resolved provider and
 effective tolerance per loaded model. Equivalent CLI flags are
 `-model-execution-provider`, `-model-cuda-device-id`,
-`-model-batch-determinism-tolerance`, and `-model-image-onnx`.
+`-model-batch-determinism-tolerance`, `-model-image-onnx`, and a repeatable
+`-model-image-output NAME=TENSOR` (for example `-model-image-output
+embedding=pooler_output`) for declaring each image output.
 
 When the resolved provider is CUDA, unset `workers`, `script_workers`, and
 image session counts default to one session per model; CPU calibration, CPU
 policy multiplication, and CPU spinning heuristics are skipped, while explicit
 worker counts remain authoritative. Size explicit worker counts against VRAM:
-each session loads its own copy of the model's GPU weights/context.
+each session loads its own copy of the model's GPU weights/context. CUDA
+sessions are outside the process CPU admission gate: CPU nodes the CUDA
+provider falls back to execute without drawing `cpu_budget` permits. If strict
+CPU containment across models matters, pin CPU work to `execution_provider:
+cpu` or isolate GPU models in a separate process.
 
 Including `execution_provider`, `cuda_device_id`,
-`batch_determinism_tolerance`, or `image.onnx` in the model fingerprint means
-changing any of them invalidates a persisted cache snapshot once (outputs can
-differ across providers/tolerances) and the snapshot is rebuilt.
+`batch_determinism_tolerance`, or `image.onnx` (and the graph's external
+initializer sidecars) in the model fingerprint means changing any of them
+invalidates a persisted cache snapshot once (outputs can differ across
+providers/tolerances) and the snapshot is rebuilt. The `auto` decision is
+resolved and pinned once per model, so the fingerprint that admits cached
+entries always matches the provider later used for inference.
 
 ### Split text/vision graphs (SigLIP2)
 
@@ -262,14 +271,16 @@ models:
           tensor: pooler_output
 ```
 
-Absent `image.onnx`, image sessions load the top-level `onnx` graph as before.
-With `image.onnx`, preprocessing metadata (`preprocessor_config.json`, model
-`config.json`) is resolved beside the image graph first; the dual-encoder
+Absent `image.onnx`, image sessions load the top-level `onnx` graph as before
+(only a graph that implements the image branch from the image input alone can
+serve `EMB.IMG` this way). With `image.onnx`, preprocessing metadata
+(`preprocessor_config.json`, model `config.json`) is resolved beside the image
+graph first, then from the top-level `onnx` graph's directory; the dual-encoder
 dimension check, cache keys, and output handling stay unchanged. A missing or
 unreadable `image.onnx` fails model load naming the model and path. Check
 pairing with `EMB <model> ...` and `EMB.IMG <model> ...` producing vectors of
 the configured `dim`. A full walkthrough is in
-[Image models](image-models.md#fused-and-split-siglip2-exports).
+[Image models](image-models.md#split-siglip2-exports).
 
 ### Script entries
 
@@ -587,10 +598,11 @@ How to add a family, the DINOv3 catalog and both published export dialects:
 fails model loading when `dim` and any image output's dimension disagree naming
 that output, so a text-to-image search can never silently degrade to
 incomparable vectors.
-Use a fused/paired export (e.g. `onnx-community/siglip2-base-patch16-224-ONNX`)
-or a split export with `image.onnx` set to the matching vision graph
-(`text_model.onnx` + `vision_model.onnx`). Do not mix an unrelated vision
-checkpoint with a text model.
+Use the paired split export with `image.onnx` set to the matching vision graph
+(`text_model.onnx` + `vision_model.onnx`). `EMB.IMG` supplies only the image
+tensor, so a fused graph that also requires `input_ids` fails with a missing
+input; point `image.onnx` at the vision-only graph. Do not mix an unrelated
+vision checkpoint with a text model.
 
 **Preprocessing parity caveat.** The Go preprocessing pipeline is within a
 documented tolerance of the Python/Pillow reference, not bit-identical (their

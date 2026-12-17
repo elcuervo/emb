@@ -84,7 +84,10 @@ sizing VRAM (each session loads its own GPU weights/context). `cuda_device_id`
 selects one GPU per model; for multi-GPU replicas run one process/container per
 GPU (restricting visible devices with `--gpus '"device=N"'` or
 `NVIDIA_VISIBLE_DEVICES`), or configure separate model entries with distinct
-`cuda_device_id`s. Batch determinism uses `batch_determinism_tolerance` (default
+`cuda_device_id`s. CUDA-selected models are outside the process CPU admission
+budget, including CPU nodes the CUDA provider falls back to; use
+`execution_provider: cpu` or a separate process when strict CPU containment is
+required. Batch determinism uses `batch_determinism_tolerance` (default
 `1e-4` on CUDA, `0` on CPU) and a failed probe still degrades to the unbatched
 path. Boot logs report
 `execution_provider=<resolved> configured=<configured> device=<id> reason=...`;
@@ -128,13 +131,21 @@ the RESP `PING` above. For a ready check that reflects model readiness, watch
 the server's readiness (`EMB.READY` / `EMB.MODELS`) rather than only the port.
 The example uses `networkMode: host`; restrict the instance/security group to
 the NLB only and enable `password`/TLS in the mounted config (or move to
-`awsvpc` with restricted ingress) before exposing the service.
+`awsvpc` with restricted ingress) before exposing the service. The shipped
+health checks are plaintext RESP `PING`; when TLS is enabled the listener
+accepts only TLS even on loopback, so update the ECS container health check,
+EKS readiness/liveness/startup probes, and the smoke script's `redis-cli`
+invocations to pass `--tls --cacert <trusted-ca>` (do not disable TLS to keep
+plaintext probes).
 
 ## EKS (GPU node group)
 
 Use `deploy/aws/eks-gpu.yaml` as a starting point. The Deployment requests
 `nvidia.com/gpu: 1`, mounts model storage at `/models` and a ConfigMap at
-`/etc/emb`, and its readiness/liveness probes run RESP `PING`. The Service is a
+`/etc/emb`, and its startup/readiness/liveness probes run RESP `PING` (the
+startup probe gives synchronous model preload time to finish before liveness
+restarts the container). The model PVC uses `ReadWriteMany` with a read-only
+mount, the mode EFS CSI dynamic provisioning supports. The Service is a
 `LoadBalancer` annotated as an NLB on TCP 6379. Install the NVIDIA device plugin
 on the GPU node group and use an amd64 node pool.
 
@@ -157,9 +168,11 @@ scripts/gpu-smoke.sh <image> <model-dir> <config-file> <model-name>
 ```
 
 The script is guarded by Docker's NVIDIA runtime and `--gpus all`, starts the
-image, waits for `PING`, runs `EMB`, and asserts `EMB.INFO` reports
-`execution_provider_resolved: cuda` (override with `EXPECT_PROVIDER=cpu` to
-smoke an explicit CPU configuration).
+image, waits for `PING`, runs a fresh uncached `EMB ... VALUES` request and
+checks the returned vector length matches the model's `dim`, then asserts
+`EMB.INFO` reports `execution_provider_resolved: cuda` (override with
+`EXPECT_PROVIDER=cpu` to smoke an explicit CPU configuration). On a TLS-enabled
+configuration, pass `--tls --cacert ...` to its `redis-cli` calls as well.
 
 For a code-level GPU check, run the guarded integration test on a GPU host or
 GPU CI runner:

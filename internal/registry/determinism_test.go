@@ -96,16 +96,17 @@ func requireMinilm(t *testing.T) {
 func modelConfigOnMinilm(timeoutMS int, workers int) config.ModelConfig {
 	t := timeoutMS
 	return config.ModelConfig{
-		ONNX:         "../../models/minilm/model.onnx",
-		Tokenizer:    "../../models/minilm/tokenizer.json",
-		Quantize:     "off",
-		OutputTensor: "last_hidden_state",
-		Pooling:      "mean",
-		Normalize:    true,
-		MaxLength:    128,
-		Dim:          384,
-		Workers:      workers,
-		Batching:     config.BatchingConfig{Timeout: &t},
+		ONNX:              "../../models/minilm/model.onnx",
+		Tokenizer:         "../../models/minilm/tokenizer.json",
+		ExecutionProvider: "cpu",
+		Quantize:          "off",
+		OutputTensor:      "last_hidden_state",
+		Pooling:           "mean",
+		Normalize:         true,
+		MaxLength:         128,
+		Dim:               384,
+		Workers:           workers,
+		Batching:          config.BatchingConfig{Timeout: &t},
 	}
 }
 

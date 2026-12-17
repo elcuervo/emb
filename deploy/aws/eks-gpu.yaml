@@ -11,7 +11,9 @@ kind: PersistentVolumeClaim
 metadata:
   name: emb-models
 spec:
-  accessModes: ["ReadOnlyMany"]
+  # EFS CSI dynamic provisioning supports ReadWriteMany, not ReadOnlyMany;
+  # the Deployment mounts it readOnly: true below.
+  accessModes: ["ReadWriteMany"]
   storageClassName: efs-sc
   resources:
     requests:
@@ -75,6 +77,12 @@ spec:
             requests:
               memory: 8Gi
               cpu: "4"
+          startupProbe:
+            exec:
+              command: ["sh", "-c", "redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
           readinessProbe:
             exec:
               command: ["sh", "-c", "redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG"]

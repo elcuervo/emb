@@ -662,6 +662,9 @@ func TestEnsurePoolHonoursParallelExecutionMode(t *testing.T) {
 // ensurePool runs the calibration and admission paths.
 func covPolicyEntry(t *testing.T, cfg config.ModelConfig, gate *permit.Budget, share int, session func() (onnx.Session, error)) *ModelEntry {
 	t.Helper()
+	if cfg.ExecutionProvider == "" {
+		cfg.ExecutionProvider = "cpu"
+	}
 	covSwapSeams(t)
 	newTokenizer = func(string, bool) (tokenizer.Tokenizer, error) { return registryTok{}, nil }
 	newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool, onnx.ProviderConfig) (onnx.Session, error) {
@@ -799,6 +802,7 @@ func TestOpenScriptResourcesPolicyWrapsSessionsInTheGate(t *testing.T) {
 
 	e := &ModelEntry{Name: "script", cfg: config.ModelConfig{
 		ONNX:                    model,
+		ExecutionProvider:       "cpu",
 		IntraOpThreads:          4,
 		ScriptCallersPerSession: 2,
 	}}
@@ -830,7 +834,7 @@ func TestOpenScriptResourcesUsesTunedCounts(t *testing.T) {
 		threads = intra
 		return &fakeNamedSession{}, nil
 	}
-	e := &ModelEntry{Name: "tuned", cfg: config.ModelConfig{ONNX: model}}
+	e := &ModelEntry{Name: "tuned", cfg: config.ModelConfig{ONNX: model, ExecutionProvider: "cpu"}}
 	e.cpuPolicy = true
 	e.cpuThreads = 2
 	e.tunedWorkers.Store(3)

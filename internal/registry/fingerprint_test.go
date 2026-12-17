@@ -150,7 +150,7 @@ func TestFingerprintIncludesProviderToleranceAndImageGraph(t *testing.T) {
 	want := fp(t, base)
 
 	changed := []struct {
-		name     string
+		name      string
 		configure func(*config.ModelConfig)
 	}{
 		{"execution provider", func(c *config.ModelConfig) { c.ExecutionProvider = "cpu" }},
@@ -237,7 +237,7 @@ func TestFingerprintIncludesResolvedImagePlanMetadata(t *testing.T) {
 	}
 }
 
-func TestFingerprintAutoProviderIsStableAndDoesNotResolveStatus(t *testing.T) {
+func TestFingerprintPinsAutoProviderDecision(t *testing.T) {
 	dir := t.TempDir()
 	model := filepath.Join(dir, "model.onnx")
 	tok := filepath.Join(dir, "tokenizer.json")
@@ -250,31 +250,109 @@ func TestFingerprintAutoProviderIsStableAndDoesNotResolveStatus(t *testing.T) {
 	origCUDA := onnx.CUDAProviderAvailable
 	t.Cleanup(func() { onnx.CUDAProviderAvailable = origCUDA })
 
-	fp := func(t *testing.T, available bool) (string, *ModelEntry) {
-		t.Helper()
-		onnx.CUDAProviderAvailable = func(int) error {
-			if available {
-				return nil
-			}
-			return fmt.Errorf("no cuda")
+	available := true
+	onnx.CUDAProviderAvailable = func(int) error {
+		if available {
+			return nil
 		}
-		e := &ModelEntry{cfg: cfg, Dim: cfg.Dim, Quantization: "fp32"}
-		got, err := e.Fingerprint()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return got, e
+		return fmt.Errorf("no cuda")
 	}
-	cpuFP, cpuEntry := fp(t, false)
-	if _, resolved, _, _ := cpuEntry.ProviderStatus(); resolved != "pending" {
-		t.Fatalf("fingerprint mutated provider status to %q, want pending", resolved)
+	e := &ModelEntry{cfg: cfg, Dim: cfg.Dim, Quantization: "fp32"}
+	cudaFP, err := e.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
 	}
-	cudaFP, _ := fp(t, true)
+	if _, resolved, _, _ := e.ProviderStatus(); resolved != "cuda" {
+		t.Fatalf("fingerprint provider status = %q, want cuda", resolved)
+	}
+	// A later probe difference cannot relabel the same model's entries.
+	available = false
+	if again, err := e.Fingerprint(); err != nil || again != cudaFP {
+		t.Fatalf("fingerprint after probe change = %q/%v, want %q", again, err, cudaFP)
+	}
+	if res, err := e.resolveProvider(); err != nil || res.Resolved.Provider != onnx.ProviderCUDA {
+		t.Fatalf("load provider = %+v/%v, want the pinned CUDA decision", res, err)
+	}
+	fresh := &ModelEntry{cfg: cfg, Dim: cfg.Dim, Quantization: "fp32"}
+	cpuFP, err := fresh.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, resolved, _, _ := fresh.ProviderStatus(); resolved != "cpu" {
+		t.Fatalf("fresh fingerprint provider status = %q, want cpu", resolved)
+	}
 	if cpuFP == cudaFP {
 		t.Fatal("auto-resolved CPU and CUDA fingerprints must differ")
 	}
-	if again, _ := fp(t, false); again != cpuFP {
-		t.Fatal("auto CPU fingerprint is not stable across calls")
+}
+
+func externalGraphBytes(location string) []byte {
+	varint := func(dst []byte, v uint64) []byte {
+		for v >= 0x80 {
+			dst = append(dst, byte(v)|0x80)
+			v >>= 7
+		}
+		return append(dst, byte(v))
+	}
+	bytesField := func(dst []byte, field int, b []byte) []byte {
+		dst = varint(dst, uint64(field<<3|2))
+		dst = varint(dst, uint64(len(b)))
+		return append(dst, b...)
+	}
+	strField := func(dst []byte, field int, s string) []byte { return bytesField(dst, field, []byte(s)) }
+	varintField := func(dst []byte, field int, v uint64) []byte {
+		dst = varint(dst, uint64(field<<3|0))
+		return varint(dst, v)
+	}
+	entry := strField(strField(nil, 1, "location"), 2, location)
+	tensor := bytesField(nil, 13, entry)
+	tensor = varintField(tensor, 14, 1) // EXTERNAL
+	graph := bytesField(nil, 5, tensor)
+	return bytesField(nil, 7, graph)
+}
+
+func TestFingerprintIncludesImageGraphExternalInitializers(t *testing.T) {
+	onnxPath, tokPath := tempModelFiles(t)
+	dir := filepath.Dir(onnxPath)
+	vision := filepath.Join(dir, "vision.onnx")
+	sidecar := vision + ".data"
+	if err := os.WriteFile(vision, externalGraphBytes("vision.onnx.data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sidecar, []byte("weights-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origOut := imageGraphOutputInfo
+	t.Cleanup(func() { imageGraphOutputInfo = origOut })
+	imageGraphOutputInfo = func(string) (map[string]onnx.OutputInfo, error) {
+		return map[string]onnx.OutputInfo{"out": {Name: "out", Rank: 2, Dim: 4}}, nil
+	}
+	cfg := config.ModelConfig{
+		ONNX: onnxPath, Tokenizer: tokPath, Dim: 4, MaxLength: 16,
+		OutputTensor: "out", Pooling: "mean",
+		Image: &config.ImageConfig{
+			ONNX: vision, Input: "pixel_values", Size: 8,
+			Outputs: []config.ImageOutputConfig{{Name: "embedding", Tensor: "out"}},
+		},
+	}
+	fp := func() string {
+		t.Helper()
+		e := &ModelEntry{cfg: cfg, Dim: cfg.Dim, Quantization: "fp32"}
+		if res := e.resolveImage(); res.err != nil {
+			t.Fatalf("resolveImage: %v", res.err)
+		}
+		got, err := e.Fingerprint()
+		if err != nil {
+			t.Fatalf("Fingerprint: %v", err)
+		}
+		return got
+	}
+	first := fp()
+	if err := os.WriteFile(sidecar, []byte("weights-2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if second := fp(); second == first {
+		t.Fatal("external initializer content change did not alter fingerprint")
 	}
 }
 

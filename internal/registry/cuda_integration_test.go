@@ -49,8 +49,11 @@ func TestCUDAExecutionProviderIntegration(t *testing.T) {
 	if configured != "cuda" || resolved != "cuda" || device != 0 {
 		t.Fatalf("provider status = %q/%q/%d reason=%q, want cuda/cuda/0", configured, resolved, device, reason)
 	}
-	if entry.BatchDeterminism == "untested" || entry.BatchDeterminism == "" {
-		t.Fatalf("determinism probe did not run: verdict=%q reason=%q", entry.BatchDeterminism, entry.BatchDeterminismReason)
+	if entry.BatchDeterminism != "passed" || entry.BatchDeterminismReason != "passed" {
+		t.Fatalf("determinism probe did not pass: verdict=%q reason=%q", entry.BatchDeterminism, entry.BatchDeterminismReason)
+	}
+	if got := entry.Pool.Stats().BatchingTimeout; got <= 0 {
+		t.Fatalf("effective batching timeout = %d, want > 0", got)
 	}
 
 	solo, err := entry.Pool.Embed([]string{"a photo of a cat"})

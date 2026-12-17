@@ -28,15 +28,15 @@ var probeTexts = [2]string{
 }
 
 // EmbeddingsEqual reports whether two embedding byte slices are equal under
-// tolerance: byte equality always passes; tolerance 0 requires byte equality;
-// otherwise each little-endian float32 element may differ by at most tolerance.
-// Non-finite values only compare equal when byte-identical (differing NaN or
-// infinity values fail).
+// tolerance. With tolerance 0 (CPU or byte-exact mode) equality is byte
+// equality, preserving historical behavior for identical bytes. With positive
+// tolerance, every little-endian float32 element must be finite and differ by
+// at most tolerance; non-finite values never compare equal.
 func EmbeddingsEqual(a, b []byte, tolerance float64) bool {
-	if bytes.Equal(a, b) {
-		return true
+	if !(tolerance > 0) {
+		return bytes.Equal(a, b)
 	}
-	if !(tolerance > 0) || len(a) != len(b) || len(a)%4 != 0 {
+	if len(a) != len(b) || len(a)%4 != 0 {
 		return false
 	}
 	for i := 0; i < len(a); i += 4 {
