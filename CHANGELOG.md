@@ -61,6 +61,15 @@ changelog is [gems/emb/CHANGELOG.md](gems/emb/CHANGELOG.md).
   guarded real-host CUDA integration test (`TestCUDAExecutionProviderIntegration`)
   covering provider probe/arch inference, session creation, embedding, and
   batch-composition tolerance on the committed plain-emb fixture.
+- Release workflow verifies published image architectures with
+  `scripts/check-image-platforms.sh` (CPU `linux/amd64,linux/arm64`; CUDA
+  `linux/amd64`) and supports manual `workflow_dispatch` image publishing via
+  `publish_images`/`image_tag` without moving stable `latest`/`cuda-latest`.
+  CUDA remains amd64-only because the official ONNX Runtime GPU Linux NuGet
+  package ships only `linux-x64`; documentation now records the supported AWS
+  GPU and CPU architectures, release verification steps, and a live-manifest
+  architecture comparison with TEI, Infinity, and vLLM (CPU multi-arch parity;
+  CUDA amd64 parity; arm64 CUDA gap pending an aarch64 ONNX Runtime GPU build).
 
 ## [0.5.0.pre1] - 2026-11-30
 
