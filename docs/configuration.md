@@ -200,12 +200,22 @@ Each model resolves one execution provider at load time from
   initialized, otherwise CPU with the failure recorded as the reason. It does
   not benchmark providers.
 
+The CUDA probe opens a tiny session with CPU fallback disabled and runs one
+Add kernel on `cuda_device_id`, proving device initialization, CUDA/cuDNN
+runtime compatibility, and GPU architecture coverage (the CUDA 13 packages ship
+SASS with no PTX fallback). When CUDA resolves, the compute capability is
+inferred automatically from the CUDA driver and appended to the resolution
+reason as `arch sm_XX` (for example `arch sm_86`); no per-architecture image or
+build selection is required. An unsupported GPU compute capability fails the
+probe, so `auto` falls back to CPU with that error and explicit `cuda` fails
+model load.
+
 The resolved provider applies to every session of the model (embedding,
 scripted named sessions, and image sessions). Boot logs a greppable line per
 model:
 
 ```text
-execution_provider=cuda configured=auto device=0 reason="cuda available on device 0"
+execution_provider=cuda configured=auto device=0 reason="cuda available on device 0 (arch sm_86)"
 ```
 
 `EMB.INFO <model>` reports `execution_provider` (configured),

@@ -24,10 +24,11 @@ amd64. The CUDA image is amd64-only.
 - GPU instance families: EC2 `g4dn` (T4, sm75), `g5` (A10G, sm86), `g6`
   (L4/L40S, sm89), `p4d` (A100, sm80), `p5` (H100, sm90), or Blackwell families
   depending on model size; choose enough VRAM for the loaded graphs (fp16/int8
-  exports reduce it). The ONNX Runtime 1.27.1 CUDA 13 packages ship SASS for
-  covered compute capabilities (no PTX fallback), so an unsupported GPU fails
-  the CUDA probe and `auto` resolves to CPU; check your GPU is covered before
-  choosing `execution_provider: cuda`.
+  exports reduce it). A single image covers the compute capabilities in the
+  ONNX Runtime 1.27.1 CUDA 13 package (SASS only, no PTX fallback); `auto`
+  infers the GPU compute capability automatically, reports it as `arch sm_XX`
+  in the provider reason/boot log, and falls back to CPU when the probe kernel
+  cannot run on that GPU. Explicit `cuda` fails model load instead.
 - A host NVIDIA driver supporting CUDA 13: R580 or newer for the pinned CUDA
   13.0 runtime (the driver is injected by the NVIDIA container runtime, never
   bundled in the image).
@@ -150,3 +151,15 @@ The script is guarded by Docker's NVIDIA runtime and `--gpus all`, starts the
 image, waits for `PING`, runs `EMB`, and asserts `EMB.INFO` reports
 `execution_provider_resolved: cuda` (override with `EXPECT_PROVIDER=cpu` to
 smoke an explicit CPU configuration).
+
+For a code-level GPU check, run the guarded integration test on a GPU host or
+GPU CI runner:
+
+```bash
+go test ./internal/registry/ -run TestCUDAExecutionProviderIntegration -v -count=1
+```
+
+It skips when CUDA cannot initialize, and on a GPU host exercises the real
+provider probe/arch inference, session creation, embedding run, load-time
+batch-determinism probe, and solo-vs-batched tolerance using the committed
+`testdata/plain-emb` fixture.

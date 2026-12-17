@@ -661,6 +661,11 @@ func (e *ModelEntry) resolveProvider() (onnx.ProviderResolution, error) {
 	e.providerOnce.Do(func() {
 		res, err := onnx.ResolveProvider(e.cfg.EffectiveExecutionProvider(), e.cfg.CUDADeviceID, onnx.CUDAProviderAvailable)
 		if err == nil {
+			if res.Resolved.Provider == onnx.ProviderCUDA {
+				if major, minor, archErr := onnx.CUDAComputeCapability(res.Resolved.DeviceID); archErr == nil && major > 0 {
+					res.Reason = fmt.Sprintf("%s (arch %s)", res.Reason, onnx.CUDAArch(major, minor))
+				}
+			}
 			log.Printf("  %s: execution_provider=%s configured=%s device=%d reason=%q",
 				e.Name, res.Resolved.Provider, res.Configured, res.Resolved.DeviceID, res.Reason)
 		}

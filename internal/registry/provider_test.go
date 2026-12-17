@@ -61,8 +61,16 @@ func TestProviderResolutionAndStatus(t *testing.T) {
 		}
 	})
 
-	t.Run("auto selects cuda", func(t *testing.T) {
+	t.Run("auto selects cuda and infers arch", func(t *testing.T) {
 		swapCUDA(t, func(int) error { return nil })
+		origArch := onnx.CUDAComputeCapability
+		onnx.CUDAComputeCapability = func(device int) (int, int, error) {
+			if device != 0 {
+				t.Fatalf("capability queried for device %d, want 0", device)
+			}
+			return 8, 6, nil
+		}
+		t.Cleanup(func() { onnx.CUDAComputeCapability = origArch })
 		e := &ModelEntry{Name: "m", cfg: config.ModelConfig{ExecutionProvider: "auto"}}
 		res, err := e.resolveProvider()
 		if err != nil {
@@ -72,8 +80,8 @@ func TestProviderResolutionAndStatus(t *testing.T) {
 			t.Fatalf("resolved = %+v, want cuda", res)
 		}
 		configured, resolved, reason, _ := e.ProviderStatus()
-		if configured != "auto" || resolved != "cuda" || !strings.Contains(reason, "cuda") {
-			t.Fatalf("status = %q/%q/%q, want auto/cuda/cuda reason", configured, resolved, reason)
+		if configured != "auto" || resolved != "cuda" || !strings.Contains(reason, "cuda") || !strings.Contains(reason, "sm_86") {
+			t.Fatalf("status = %q/%q/%q, want auto/cuda/cuda reason with sm_86", configured, resolved, reason)
 		}
 	})
 

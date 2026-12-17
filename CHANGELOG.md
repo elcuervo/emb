@@ -46,6 +46,11 @@ changelog is [gems/emb/CHANGELOG.md](gems/emb/CHANGELOG.md).
   `cuda_device_id`, and unsupported GPU compute capabilities fall back to CPU
   instead of failing later at model load; the CUDA image pins CUDA 13.0.2 /
   cuDNN 9 to match ONNX Runtime GPU 1.27.1 (driver R580+).
+- `auto` CUDA resolution infers the GPU compute capability automatically and
+  reports `arch sm_XX` in the provider resolution reason/boot log. Added a
+  guarded real-host CUDA integration test (`TestCUDAExecutionProviderIntegration`)
+  covering provider probe/arch inference, session creation, embedding, and
+  batch-composition tolerance on the committed plain-emb fixture.
 
 ## [0.5.0.pre1] - 2026-11-30
 

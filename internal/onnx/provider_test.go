@@ -115,6 +115,24 @@ func TestApplyExecutionProviderCPUIgnoresCUDA(t *testing.T) {
 	}
 }
 
+func TestCUDAArchFormatting(t *testing.T) {
+	cases := []struct {
+		major, minor int
+		want         string
+	}{
+		{7, 5, "sm_75"},
+		{8, 6, "sm_86"},
+		{9, 0, "sm_90"},
+		{10, 0, "sm_100"},
+		{12, 1, "sm_121"},
+	}
+	for _, tc := range cases {
+		if got := CUDAArch(tc.major, tc.minor); got != tc.want {
+			t.Errorf("CUDAArch(%d, %d) = %q, want %q", tc.major, tc.minor, got, tc.want)
+		}
+	}
+}
+
 func TestCUDAProbeModelRunsOnCPU(t *testing.T) {
 	ensureORT(t)
 	opts, err := newSessionOptions(1, 1, ExecModeSequential, true, ProviderConfig{Provider: ProviderCPU})
