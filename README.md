@@ -182,6 +182,13 @@ just docker-cuda-save                 # dist/emb-cuda-<version>.tar
 just docker-push-cuda
 ```
 
+The CUDA image is linux/amd64 only because the official ONNX Runtime GPU Linux
+NuGet package ships only `linux-x64`; the CPU image remains amd64+arm64. The
+release workflow verifies both image manifests (`scripts/check-image-platforms.sh`)
+and supports a manual `workflow_dispatch` image test publish via
+`publish_images`/`image_tag`; see
+[docs/operations.md](docs/operations.md#docker-release-images-and-architectures).
+
 The image requires the host NVIDIA driver (R580+ for CUDA 13) and container
 runtime; the driver is never bundled. See
 [AWS GPU deployment](docs/aws-gpu-deployment.md) for ECR/ECS/EKS/EC2 usage,

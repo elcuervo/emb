@@ -7,6 +7,10 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   HOMEBREW_NO_REQUIRE_TAP_TRUST: 1
   DOCKER_USER: ${{ vars.DOCKER_USER || 'elcuervo' }}
+  # CUDA image is amd64-only: the official ONNX Runtime GPU Linux NuGet package
+  # ships only runtimes/linux-x64. The CPU image covers amd64 + arm64.
+  CPU_IMAGE_PLATFORMS: linux/amd64,linux/arm64
+  CUDA_IMAGE_PLATFORMS: linux/amd64
   # A tag suffix marks a pre-release. Nothing moves the stable channels to it.
   PRERELEASE: ${{ contains(github.ref_name, '-') || contains(github.ref_name, '.pre') }}
 
@@ -21,6 +25,14 @@ on:
         description: "Tag name for testing (e.g., v0.0.1-test)"
         required: false
         default: "v0.0.0-ci"
+      publish_images:
+        description: "Build and push Docker images on workflow_dispatch (set image_tag)"
+        type: boolean
+        default: false
+      image_tag:
+        description: "Image tag to publish when publish_images is true (e.g. ci or 0.5.0-test; never latest)"
+        required: false
+        default: ""
 
 concurrency:
   group: release-${{ github.ref }}
@@ -396,17 +408,27 @@ jobs:
 
   docker:
     needs: [build-linux-amd64, build-linux-arm64, build-darwin-arm64]
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_images == true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+
+      - name: Validate dispatched image tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          if [ -z "$IMAGE_TAG" ] || ! printf '%s' "$IMAGE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' || [ "$IMAGE_TAG" = "latest" ]; then
+            echo "::error::workflow_dispatch image publishing needs image_tag (letters, digits, . _ -, not latest)"
+            exit 1
+          fi
 
       - name: Source versions
         run: cat .github/versions.env >> $GITHUB_ENV
 
       - name: Set build version
         run: |
-          TAG="${{ github.event.release.tag_name || github.ref_name || inputs.tag_name }}"
+          TAG="${{ github.event.release.tag_name || inputs.tag_name || github.ref_name }}"
           echo "EMB_VERSION=${TAG#v}" >> $GITHUB_ENV
 
       - uses: docker/setup-qemu-action@v3
@@ -426,12 +448,13 @@ jobs:
             latest=false
           tags: |
             type=match,pattern=v(.*),group=1
-            type=raw,value=latest,enable=${{ env.PRERELEASE != 'true' }}
+            type=raw,value=latest,enable=${{ env.PRERELEASE != 'true' && github.event_name != 'workflow_dispatch' }}
+            type=raw,value=${{ inputs.image_tag || 'unused-dispatch' }},enable=${{ github.event_name == 'workflow_dispatch' }}
 
       - name: Require a derived tag
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
-          TAG_NAME: ${{ github.event.release.tag_name || github.ref_name }}
+          TAG_NAME: ${{ github.event.release.tag_name || inputs.tag_name || github.ref_name }}
         run: |
           if [ -z "$TAGS" ]; then
             echo "::error::no image tag derived from ${TAG_NAME}"
@@ -442,7 +465,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ env.CPU_IMAGE_PLATFORMS }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
@@ -450,19 +473,40 @@ jobs:
             TOKENIZERS_VERSION=${{ env.TOKENIZERS_VERSION }}
             EMB_VERSION=${{ env.EMB_VERSION }}
 
+      - name: Verify published CPU image platforms
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          PLATFORMS: ${{ env.CPU_IMAGE_PLATFORMS }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            scripts/check-image-platforms.sh "$tag" "$PLATFORMS"
+          done <<< "$TAGS"
+
   docker-cuda:
     needs: [docker]
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_images == true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+
+      - name: Validate dispatched image tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          if [ -z "$IMAGE_TAG" ] || ! printf '%s' "$IMAGE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' || [ "$IMAGE_TAG" = "latest" ] || [ "$IMAGE_TAG" = "cuda-latest" ]; then
+            echo "::error::workflow_dispatch image publishing needs image_tag (letters, digits, . _ -, not latest)"
+            exit 1
+          fi
 
       - name: Source versions
         run: cat .github/versions.env >> $GITHUB_ENV
 
       - name: Set build version
         run: |
-          TAG="${{ github.event.release.tag_name || github.ref_name || inputs.tag_name }}"
+          TAG="${{ github.event.release.tag_name || inputs.tag_name || github.ref_name }}"
           echo "EMB_VERSION=${TAG#v}" >> $GITHUB_ENV
 
       - uses: docker/setup-buildx-action@v3
@@ -479,12 +523,13 @@ jobs:
             latest=false
           tags: |
             type=match,pattern=v(.*),group=1,prefix=cuda-
-            type=raw,value=cuda-latest,enable=${{ env.PRERELEASE != 'true' }}
+            type=raw,value=cuda-latest,enable=${{ env.PRERELEASE != 'true' && github.event_name != 'workflow_dispatch' }}
+            type=raw,value=cuda-${{ inputs.image_tag || 'unused-dispatch' }},enable=${{ github.event_name == 'workflow_dispatch' }}
 
       - name: Require a derived CUDA tag
         env:
           TAGS: ${{ steps.meta-cuda.outputs.tags }}
-          TAG_NAME: ${{ github.event.release.tag_name || github.ref_name }}
+          TAG_NAME: ${{ github.event.release.tag_name || inputs.tag_name || github.ref_name }}
         run: |
           if [ -z "$TAGS" ]; then
             echo "::error::no CUDA image tag derived from ${TAG_NAME}"
@@ -496,7 +541,7 @@ jobs:
         with:
           context: .
           file: Dockerfile.cuda
-          platforms: linux/amd64
+          platforms: ${{ env.CUDA_IMAGE_PLATFORMS }}
           push: true
           tags: ${{ steps.meta-cuda.outputs.tags }}
           build-args: |
@@ -505,6 +550,17 @@ jobs:
             CUDA_VERSION=${{ env.CUDA_VERSION }}
             CUDNN_VERSION=${{ env.CUDNN_VERSION }}
             EMB_VERSION=${{ env.EMB_VERSION }}
+
+      - name: Verify published CUDA image platforms
+        env:
+          TAGS: ${{ steps.meta-cuda.outputs.tags }}
+          PLATFORMS: ${{ env.CUDA_IMAGE_PLATFORMS }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            scripts/check-image-platforms.sh "$tag" "$PLATFORMS"
+          done <<< "$TAGS"
 
       - name: Verify published CUDA image reports the tag
         env:

@@ -17,7 +17,11 @@ endpoint at this image.
 
 The CPU multi-arch image (`Dockerfile`, published as `elcuervo/emb`) remains
 available for CPU-only deployments and supports Graviton/arm64 as well as
-amd64. The CUDA image is amd64-only.
+amd64. The CUDA image is amd64-only: the official
+`Microsoft.ML.OnnxRuntime.Gpu.Linux` NuGet package (1.27.1, pinned in
+`.github/versions.env`) ships native libraries only for `linux-x64`. AWS
+arm64 GPU instances such as `g5g` (Graviton + T4g) are therefore not covered
+until an arm64 ONNX Runtime GPU build is available.
 
 ## Prerequisites
 
@@ -109,6 +113,22 @@ just docker-cuda                      # build elcuervo/emb:cuda-<version> locall
 just docker-cuda-save                 # write dist/emb-cuda-<version>.tar (docker save)
 just docker-push-cuda                 # build linux/amd64 and push the versioned tag
 ```
+
+The release workflow verifies every published image manifest with
+`scripts/check-image-platforms.sh`: the CPU image must list
+`linux/amd64,linux/arm64` and the CUDA image must list only `linux/amd64` (no
+arm64 claim). Check a published tag locally with:
+
+```bash
+scripts/check-image-platforms.sh elcuervo/emb:0.5.0 linux/amd64,linux/arm64
+scripts/check-image-platforms.sh elcuervo/emb:cuda-0.5.0 linux/amd64
+```
+
+Maintainers can test the image publishing path from the Release workflow's
+`workflow_dispatch` without moving stable channels: set `publish_images: true`
+and `image_tag: ci` to push only `elcuervo/emb:ci` and
+`elcuervo/emb:cuda-ci`. Publishing requires the repository `DOCKER_PASSWORD`
+secret and `DOCKER_USER` variable (default `elcuervo`).
 
 For ECR/private registries, tag and push the locally built image (or use the
 workflow's published image as a source):

@@ -131,6 +131,32 @@ without its leading `v`.
 `install.sh` verifies the manifest before extraction and refuses a release
 without one; `EMB_SKIP_VERIFY=1` installs without the check.
 
+### Docker release images and architectures
+
+Every tag also builds and pushes the server images to Docker Hub. Stable
+releases (`vX.Y.Z`) publish `elcuervo/emb:<version>`, `elcuervo/emb:latest`,
+`elcuervo/emb:cuda-<version>`, and `elcuervo/emb:cuda-latest`; prereleases
+(`vX.Y.Z.preN`) publish only their versioned tags. The CPU image supports
+`linux/amd64,linux/arm64`; the CUDA image is `linux/amd64` only because the
+official ONNX Runtime GPU Linux NuGet package ships only `linux-x64`.
+
+The workflow verifies every pushed image tag with
+`scripts/check-image-platforms.sh` before a release succeeds, and verifies the
+CUDA image reports the release version. Re-check a published tag by hand with:
+
+```bash
+scripts/check-image-platforms.sh elcuervo/emb:0.5.0 linux/amd64,linux/arm64
+scripts/check-image-platforms.sh elcuervo/emb:cuda-0.5.0 linux/amd64
+```
+
+Image publishing uses the repository `DOCKER_PASSWORD` secret and
+`DOCKER_USER` variable (default `elcuervo`). To test the image build/push path
+without creating a release, run the Release workflow manually with
+`publish_images: true` and `image_tag: ci`; this pushes only
+`elcuervo/emb:ci` and `elcuervo/emb:cuda-ci` and never moves `latest` or
+`cuda-latest`. For local builds and private registries see
+[AWS GPU deployment](aws-gpu-deployment.md#build-and-push-the-cuda-image).
+
 ### Verifying a deployment
 
 The sandbox bridge and the DNS service are deployed by hand, so a release can
