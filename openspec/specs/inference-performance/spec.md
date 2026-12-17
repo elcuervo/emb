@@ -134,7 +134,7 @@ When a model resolves to the CUDA execution provider, the server SHALL default t
 
 #### Scenario: Explicit worker override is preserved
 
-- **WHEN** a model with `execution_provider: cuda` declares `workers: 3`
+- **WHEN** a model with `execution_provider: cuda` declares `workers: 3` and sets `batching.timeout: 0`
 - **THEN** the embedding pool contains three sessions
 - **AND** the layout report names the resolved provider and explicit worker count
 

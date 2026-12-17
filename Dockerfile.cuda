@@ -116,6 +116,8 @@ COPY --from=builder /opt/onnx-libs/libonnxruntime*.so* /usr/lib/
 COPY --from=builder /emb /usr/local/bin/emb
 COPY --from=builder /emb-top /usr/local/bin/emb-top
 COPY --from=builder /emb-stress /usr/local/bin/emb-stress
+COPY scripts/emb-healthcheck.sh /usr/local/bin/emb-healthcheck
+RUN chmod 0755 /usr/local/bin/emb-healthcheck
 
 RUN set -eux; \
     ldconfig; \
@@ -141,6 +143,6 @@ RUN mkdir -p /etc/emb && printf 'listen: ":6379"\nmodels: {}\n' > /etc/emb/confi
 
 EXPOSE 6379
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG
+  CMD /usr/local/bin/emb-healthcheck
 
 ENTRYPOINT ["emb", "-config", "/etc/emb/config.yaml"]

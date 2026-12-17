@@ -254,7 +254,16 @@ func pbWalk(data []byte, fn func(field, wire int, u uint64, b []byte) bool) bool
 	return true
 }
 
+const maxProtoGroupDepth = 64
+
 func skipProtoGroup(data []byte, groupField int) (int, bool) {
+	return skipProtoGroupDepth(data, groupField, 1)
+}
+
+func skipProtoGroupDepth(data []byte, groupField, depth int) (int, bool) {
+	if depth > maxProtoGroupDepth {
+		return 0, false
+	}
 	i := 0
 	for i < len(data) {
 		tag, n, ok := pbReadVarint(data[i:])
@@ -282,7 +291,7 @@ func skipProtoGroup(data []byte, groupField int) (int, bool) {
 			}
 			i += m + int(length)
 		case 3:
-			consumed, ok := skipProtoGroup(data[i:], field)
+			consumed, ok := skipProtoGroupDepth(data[i:], field, depth+1)
 			if !ok {
 				return 0, false
 			}

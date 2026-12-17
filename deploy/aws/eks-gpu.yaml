@@ -79,20 +79,20 @@ spec:
               cpu: "4"
           startupProbe:
             exec:
-              command: ["sh", "-c", "redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG"]
+              command: ["/usr/local/bin/emb-healthcheck"]
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 30
           readinessProbe:
             exec:
-              command: ["sh", "-c", "redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG"]
+              command: ["/usr/local/bin/emb-healthcheck"]
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 12
           livenessProbe:
             exec:
-              command: ["sh", "-c", "redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG"]
+              command: ["/usr/local/bin/emb-healthcheck"]
             initialDelaySeconds: 30
             periodSeconds: 30
             timeoutSeconds: 5

@@ -12,6 +12,11 @@
 # The config file is mounted at /etc/emb/config.yaml; its model paths must
 # point inside the mounted model directory (/models). The model must declare
 # execution_provider: auto or cuda.
+#
+# Optional secure-connection environment:
+#   EMB_SMOKE_PASSWORD=<password>      authenticate with AUTH
+#   EMB_SMOKE_TLS=1                    connect over TLS
+#   EMB_SMOKE_TLS_CACERT=<ca-file>     verify the server certificate against this CA
 set -euo pipefail
 
 IMAGE="${1:-}"
@@ -39,6 +44,18 @@ if ! docker run --rm --gpus all --entrypoint sh "$IMAGE" -c 'test -e /dev/nvidia
   exit 2
 fi
 
+REDIS_ARGS=(-p 16379)
+if [ "${EMB_SMOKE_TLS:-0}" = "1" ]; then
+  REDIS_ARGS+=(--tls)
+  if [ -n "${EMB_SMOKE_TLS_CACERT:-}" ]; then
+    REDIS_ARGS+=(--cacert "$EMB_SMOKE_TLS_CACERT")
+  fi
+fi
+if [ -n "${EMB_SMOKE_PASSWORD:-}" ]; then
+  export REDISCLI_AUTH="$EMB_SMOKE_PASSWORD"
+fi
+rcli() { redis-cli "${REDIS_ARGS[@]}" "$@"; }
+
 container="emb-gpu-smoke-$$"
 cleanup() { docker rm -f "$container" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
@@ -52,7 +69,7 @@ docker run -d --name "$container" --gpus all \
 echo "waiting for RESP PING..."
 ready=false
 for _ in $(seq 1 60); do
-  if [ "$(redis-cli -p 16379 ping 2>/dev/null || true)" = "PONG" ]; then
+  if [ "$(rcli ping 2>/dev/null || true)" = "PONG" ]; then
     ready=true
     break
   fi
@@ -68,14 +85,14 @@ fi
 # a unique input: EMB must execute an uncached inference, and -e fails the
 # script on a RESP error. EMB.INFO then proves the resolved provider is CUDA
 # rather than a silent CPU fallback.
-redis-cli -e -p 16379 EMB.CACHE.FLUSH "$MODEL_NAME" >/dev/null
+rcli -e EMB.CACHE.FLUSH "$MODEL_NAME" >/dev/null
 nonce="gpu-smoke-$(date +%s 2>/dev/null || echo 0)-$$"
-reply=$(redis-cli -e --raw -p 16379 EMB "$MODEL_NAME" VALUES "gpu smoke $nonce")
+reply=$(rcli -e --raw EMB "$MODEL_NAME" VALUES "gpu smoke $nonce")
 if [ -z "$reply" ] || ! grep -qx 'FLOAT' <<< "$reply"; then
   echo "error: EMB did not return a FLOAT VALUES envelope" >&2
   exit 1
 fi
-info=$(redis-cli -e --raw -p 16379 EMB.INFO "$MODEL_NAME")
+info=$(rcli -e --raw EMB.INFO "$MODEL_NAME")
 echo "$info"
 
 resolved=$(awk 'c&&c--{print; exit} $0=="execution_provider_resolved"{c=1}' <<< "$info")

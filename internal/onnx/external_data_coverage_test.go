@@ -85,6 +85,26 @@ func TestExternalDataLocationsReturnsNilOnMalformedGraph(t *testing.T) {
 	}
 }
 
+func TestWalkProtobufGroupsDepthBounded(t *testing.T) {
+	nested := func(depth int) []byte {
+		out := make([]byte, 0, depth*2)
+		for range depth {
+			out = append(out, pbTag(nil, 1, 3)...)
+		}
+		for range depth {
+			out = append(out, pbTag(nil, 1, 4)...)
+		}
+		return out
+	}
+	always := func(int, int, uint64, []byte) bool { return true }
+	if !pbWalk(nested(maxProtoGroupDepth), always) {
+		t.Fatal("group depth at the limit rejected")
+	}
+	if pbWalk(nested(maxProtoGroupDepth+1), always) {
+		t.Fatal("group depth beyond the limit accepted")
+	}
+}
+
 func TestWalkProtobufBranches(t *testing.T) {
 	always := func(int, int, uint64, []byte) bool { return true }
 	never := func(int, int, uint64, []byte) bool { return false }

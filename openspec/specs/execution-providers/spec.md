@@ -69,7 +69,7 @@ When a model resolves to `cuda`, unset `workers`, `script_workers`, and image-se
 
 #### Scenario: Explicit GPU worker count is honored
 
-- **WHEN** a model resolves to `cuda` and declares `workers: 2`
+- **WHEN** a model resolves to `cuda`, declares `workers: 2`, and sets `batching.timeout: 0`
 - **THEN** the embedding pool opens two sessions as configured
 
 #### Scenario: CPU behavior is unchanged

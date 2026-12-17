@@ -114,16 +114,18 @@ For ECR/private registries, tag and push the locally built image (or use the
 workflow's published image as a source):
 
 ```bash
+VERSION=$(cat VERSION)
 aws ecr create-repository --repository-name emb || true
 aws ecr get-login-password --region us-east-1 | \
   docker login --username AWS --password-stdin 123456789012.dkr.ecr.us-east-1.amazonaws.com
-docker tag elcuervo/emb:cuda-0.5.0 \
-  123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-0.5.0
-docker push 123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-0.5.0
+docker tag "elcuervo/emb:cuda-${VERSION}" \
+  "123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-${VERSION}"
+docker push "123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-${VERSION}"
 ```
 
 `just docker-cuda-save` creates a Docker-loadable archive for hosts without
-registry access; `docker load -i dist/emb-cuda-0.5.0.tar` restores the image.
+registry access; `docker load -i "dist/emb-cuda-${VERSION}.tar"` restores the
+image.
 Pins live in `.github/versions.env` (`ORT_VERSION`, `TOKENIZERS_VERSION`,
 `CUDA_VERSION`, `CUDNN_VERSION`); passing a mismatched build arg fails the
 build. ONNX Runtime GPU `1.27.1` links against CUDA 13 (`libcudart.so.13`,
@@ -169,7 +171,8 @@ on RESP TCP 6379 only; there is no HTTP `/ping` or `/invocations` endpoint.
 
 Use `deploy/aws/ecs-task-definition.json` as a starting point. It requests one
 `GPU` resource, mounts `/models` and `/etc/emb` from EFS, exposes TCP 6379,
-and health-checks with a RESP `PING` through `redis-cli` (no HTTP endpoint).
+and health-checks through `/usr/local/bin/emb-healthcheck`, which sends a RESP
+`PING` over plaintext or TLS (no HTTP endpoint; `PING` is authentication-exempt).
 
 Create a target group with the `tcp` protocol on port 6379 and attach it to a
 Network Load Balancer (NLB) listener; the ECS service registers tasks in that
@@ -179,21 +182,21 @@ the server's readiness (`EMB.READY` / `EMB.MODELS`) rather than only the port.
 The example uses `networkMode: host`; restrict the instance/security group to
 the NLB only and enable `password`/TLS in the mounted config (or move to
 `awsvpc` with restricted ingress) before exposing the service. The shipped
-health checks are plaintext RESP `PING`; when TLS is enabled the listener
-accepts only TLS even on loopback, so update the ECS container health check,
-EKS readiness/liveness/startup probes, and the smoke script's `redis-cli`
-invocations to pass `--tls --cacert <trusted-ca>` (do not disable TLS to keep
-plaintext probes).
+image healthcheck and ECS/EKS probes use `/usr/local/bin/emb-healthcheck`,
+which tries plaintext and then TLS on loopback, so they work with TLS enabled;
+for TLS client connections use `--tls --cacert <trusted-ca>` and authenticate
+after `PING`.
 
 ## EKS (GPU node group)
 
 Use `deploy/aws/eks-gpu.yaml` as a starting point. The Deployment requests
 `nvidia.com/gpu: 1`, mounts model storage at `/models` and a ConfigMap at
-`/etc/emb`, and its startup/readiness/liveness probes run RESP `PING` (the
-startup probe gives synchronous model preload time to finish before liveness
-restarts the container). The model PVC uses `ReadWriteMany` with a read-only
-mount, the mode EFS CSI dynamic provisioning supports. The Service is a
-`LoadBalancer` annotated as an internal NLB on TCP 6379 (both the modern
+`/etc/emb`, and its startup/readiness/liveness probes run
+`/usr/local/bin/emb-healthcheck` (plaintext or TLS RESP `PING`; the startup
+probe gives synchronous model preload time to finish before liveness restarts
+the container). The model PVC uses `ReadWriteMany` with a read-only mount, the
+mode EFS CSI dynamic provisioning supports. The Service is a `LoadBalancer`
+annotated as an internal NLB on TCP 6379 (both the modern
 `aws-load-balancer-scheme: internal` and legacy `aws-load-balancer-internal:
 "true"` annotations are set so either controller keeps it private); verify the
 created load balancer scheme and security groups before admitting traffic.
@@ -225,8 +228,11 @@ The script is guarded by Docker's NVIDIA runtime and `--gpus all`, starts the
 image, waits for `PING`, runs a fresh uncached `EMB ... VALUES` request and
 checks the returned vector length matches the model's `dim`, then asserts
 `EMB.INFO` reports `execution_provider_resolved: cuda` (override with
-`EXPECT_PROVIDER=cpu` to smoke an explicit CPU configuration). On a TLS-enabled
-configuration, pass `--tls --cacert ...` to its `redis-cli` calls as well.
+`EXPECT_PROVIDER=cpu` to smoke an explicit CPU configuration). For a
+password-protected or TLS-enabled configuration, set
+`EMB_SMOKE_PASSWORD=<password>`, `EMB_SMOKE_TLS=1`, and optionally
+`EMB_SMOKE_TLS_CACERT=<ca-file>`; the script authenticates its non-`PING`
+commands and uses TLS for every client connection.
 
 For a one-off cloud check without provisioning AWS or a Docker GPU host,
 `just bench-gpu-modal [T4|L4|...]` builds `Dockerfile.cuda` on Modal and runs the

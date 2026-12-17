@@ -37,7 +37,7 @@
         }
       ],
       "healthCheck": {
-        "command": ["CMD-SHELL", "redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG"],
+        "command": ["CMD", "/usr/local/bin/emb-healthcheck"],
         "interval": 30,
         "timeout": 5,
         "retries": 3,
