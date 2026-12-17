@@ -354,6 +354,54 @@ func TestFingerprintIncludesImageGraphExternalInitializers(t *testing.T) {
 	if second := fp(); second == first {
 		t.Fatal("external initializer content change did not alter fingerprint")
 	}
+	// A missing referenced sidecar fails fingerprinting naming it.
+	if err := os.Remove(sidecar); err != nil {
+		t.Fatal(err)
+	}
+	e := &ModelEntry{cfg: cfg, Dim: cfg.Dim, Quantization: "fp32"}
+	if _, err := e.Fingerprint(); err == nil || !strings.Contains(err.Error(), "vision.onnx.data") {
+		t.Fatalf("missing sidecar err = %v, want sidecar named", err)
+	}
+}
+
+func TestFingerprintIncludesPublishedImageResources(t *testing.T) {
+	base := config.ModelConfig{OutputTensor: "out", Dim: 4, MaxLength: 16, Pooling: "mean"}
+	res := &ImageResources{
+		Plan:    imageproc.Plan{Input: "pixel_values", Size: 8, Crop: imageproc.CropCenter, Resample: imageproc.ResampleBicubic, Rescale: 1.0 / 255, Mean: [3]float64{0.5, 0.5, 0.5}, Std: [3]float64{0.5, 0.5, 0.5}},
+		Outputs: []ImageOutput{{Name: "embedding", Tensor: "out", Select: "none", Rows: 1, Dim: 4}},
+	}
+	want := fingerprintEntryWithImage(t, base, []byte("model"), []byte("tokenizer"), res)
+	dir := t.TempDir()
+	cfg := base
+	cfg.ONNX = filepath.Join(dir, "model.onnx")
+	cfg.Tokenizer = filepath.Join(dir, "tokenizer.json")
+	if err := os.WriteFile(cfg.ONNX, []byte("model"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.Tokenizer, []byte("tokenizer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e := &ModelEntry{cfg: cfg, Dim: 4, Quantization: "fp32"}
+	e.imageResPtr.Store(res)
+	got, err := e.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("published image fingerprint = %q, want %q", got, want)
+	}
+}
+
+func TestFingerprintTokenizerErrorAndImagePtrCache(t *testing.T) {
+	onnxPath, tokPath := tempModelFiles(t)
+	cfg := config.ModelConfig{ONNX: onnxPath, Tokenizer: tokPath, OutputTensor: "out", Dim: 4, MaxLength: 16, Pooling: "mean"}
+	e := &ModelEntry{cfg: cfg, Dim: cfg.Dim}
+	if err := os.Remove(tokPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Fingerprint(); err == nil || !strings.Contains(err.Error(), "tokenizer.json") {
+		t.Fatalf("missing tokenizer err = %v, want tokenizer named", err)
+	}
 }
 
 func TestFingerprintIsCached(t *testing.T) {

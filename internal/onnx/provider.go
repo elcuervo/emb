@@ -47,38 +47,58 @@ var CUDAProviderAvailable = func(deviceID int) error {
 // cudaProviderAvailable is the inner seam for tests in this package.
 var cudaProviderAvailable = probeCUDAProvider
 
+type cudaProbeSession interface {
+	Run(inputs, outputs []ort.Value) error
+	Destroy() error
+}
+
+var (
+	newProbeOptions = func(deviceID int) (*ort.SessionOptions, error) {
+		return newSessionOptions(1, 1, ExecModeSequential, true, ProviderConfig{Provider: ProviderCUDA, DeviceID: deviceID})
+	}
+	newProbeSession = func(opts *ort.SessionOptions) (cudaProbeSession, error) {
+		return ort.NewDynamicAdvancedSessionWithONNXData(cudaProbeModelBytes(), []string{"x", "y"}, []string{"z"}, opts)
+	}
+	newProbeTensor = func(v float32) (*ort.Tensor[float32], error) {
+		return ort.NewTensor(ort.NewShape(1), []float32{v})
+	}
+	newProbeOutputTensor = func() (*ort.Tensor[float32], error) {
+		return ort.NewEmptyTensor[float32](ort.NewShape(1))
+	}
+)
+
 // probeCUDAProvider verifies that the CUDA execution provider can initialize
 // and execute a kernel on deviceID. Session options alone only load the provider
 // library: device id validation, CUDA/cuDNN runtime compatibility, and GPU
 // architecture coverage (CUDA 13 packages ship SASS with no PTX fallback) are
 // only proven by initializing a session and running a node on the device.
 func probeCUDAProvider(deviceID int) error {
-	opts, err := newSessionOptions(1, 1, ExecModeSequential, true, ProviderConfig{Provider: ProviderCUDA, DeviceID: deviceID})
+	opts, err := newProbeOptions(deviceID)
 	if err != nil {
 		return fmt.Errorf("CUDA execution provider unavailable on device %d: %w", deviceID, err)
 	}
 	defer func() { _ = opts.Destroy() }()
 	// Fail session creation instead of silently falling back to the CPU EP.
-	if err := opts.AddSessionConfigEntry("session.disable_cpu_ep_fallback", "1"); err != nil {
+	if err := addSessionConfigEntry(opts, "session.disable_cpu_ep_fallback", "1"); err != nil {
 		return fmt.Errorf("configuring CUDA probe on device %d: %w", deviceID, err)
 	}
-	sess, err := ort.NewDynamicAdvancedSessionWithONNXData(cudaProbeModelBytes(), []string{"x", "y"}, []string{"z"}, opts)
+	sess, err := newProbeSession(opts)
 	if err != nil {
 		return fmt.Errorf("CUDA execution provider unavailable on device %d: %w", deviceID, err)
 	}
 	defer func() { _ = sess.Destroy() }()
 
-	x, err := ort.NewTensor(ort.NewShape(1), []float32{1})
+	x, err := newProbeTensor(1)
 	if err != nil {
 		return fmt.Errorf("CUDA probe input on device %d: %w", deviceID, err)
 	}
 	defer func() { _ = x.Destroy() }()
-	y, err := ort.NewTensor(ort.NewShape(1), []float32{2})
+	y, err := newProbeTensor(2)
 	if err != nil {
 		return fmt.Errorf("CUDA probe input on device %d: %w", deviceID, err)
 	}
 	defer func() { _ = y.Destroy() }()
-	out, err := ort.NewEmptyTensor[float32](ort.NewShape(1))
+	out, err := newProbeOutputTensor()
 	if err != nil {
 		return fmt.Errorf("CUDA probe output on device %d: %w", deviceID, err)
 	}
@@ -97,10 +117,7 @@ func probeCUDAProvider(deviceID int) error {
 // inputs) used only to initialize and exercise the CUDA execution provider.
 func cudaProbeModelBytes() []byte {
 	varint := func(dst []byte, v uint64) []byte {
-		for v >= 0x80 {
-			dst = append(dst, byte(v)|0x80)
-			v >>= 7
-		}
+		// Every field number, length, and fixed value in this model is < 128.
 		return append(dst, byte(v))
 	}
 	field := func(dst []byte, num, wire int) []byte {
@@ -194,9 +211,9 @@ var ErrProviderConfig = errors.New("configuring execution provider")
 // CUDA option-wiring failure and cleanup paths are testable without a GPU.
 var newCUDAProviderOptionsRaw = ort.NewCUDAProviderOptions
 
-var appendExecutionProviderCUDA = func(opts *ort.SessionOptions, cudaOpts *ort.CUDAProviderOptions) error {
-	return opts.AppendExecutionProviderCUDA(cudaOpts)
-}
+var updateCUDAProviderOptions = (*ort.CUDAProviderOptions).Update
+
+var appendExecutionProviderCUDA = (*ort.SessionOptions).AppendExecutionProviderCUDA
 
 // applyExecutionProvider attaches provider to opts. CPU is the zero-effect
 // path; CUDA creates provider options, sets device_id, and appends the CUDA
@@ -210,7 +227,7 @@ func applyExecutionProvider(opts *ort.SessionOptions, provider ProviderConfig) e
 		return fmt.Errorf("%w: execution_provider=cuda device=%d: %w", ErrProviderConfig, provider.DeviceID, err)
 	}
 	defer func() { _ = cudaOpts.Destroy() }()
-	if err := cudaOpts.Update(map[string]string{"device_id": strconv.Itoa(provider.DeviceID)}); err != nil {
+	if err := updateCUDAProviderOptions(cudaOpts, map[string]string{"device_id": strconv.Itoa(provider.DeviceID)}); err != nil {
 		return fmt.Errorf("%w: execution_provider=cuda device=%d: %w", ErrProviderConfig, provider.DeviceID, err)
 	}
 	if err := appendExecutionProviderCUDA(opts, cudaOpts); err != nil {

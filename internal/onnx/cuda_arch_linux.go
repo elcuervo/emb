@@ -18,22 +18,29 @@ type cudaDriverAPI struct {
 }
 
 var (
-	cudaDriverOnce sync.Once
+	cudaDriverOnce = new(sync.Once)
 	cudaDriver     cudaDriverAPI
+)
+
+var (
+	cudaDlopen       = purego.Dlopen
+	cudaDlsym        = purego.Dlsym
+	cudaDlclose      = purego.Dlclose
+	cudaRegisterFunc = purego.RegisterFunc
 )
 
 func loadCUDADriver() cudaDriverAPI {
 	cudaDriverOnce.Do(func() {
 		var lastErr error
 		for _, name := range []string{"libcuda.so.1", "libcuda.so"} {
-			lib, err := purego.Dlopen(name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+			lib, err := cudaDlopen(name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 			if err != nil {
 				lastErr = err
 				continue
 			}
 			var api cudaDriverAPI
 			if err := registerCUDAFuncs(lib, &api); err != nil {
-				_ = purego.Dlclose(lib)
+				_ = cudaDlclose(lib)
 				lastErr = err
 				continue
 			}
@@ -54,11 +61,11 @@ func registerCUDAFuncs(lib uintptr, api *cudaDriverAPI) error {
 		{"cuDeviceGet", &api.getDevice},
 		{"cuDeviceGetAttribute", &api.getAttribute},
 	} {
-		addr, err := purego.Dlsym(lib, sym.name)
+		addr, err := cudaDlsym(lib, sym.name)
 		if err != nil {
 			return fmt.Errorf("resolving %s: %w", sym.name, err)
 		}
-		purego.RegisterFunc(sym.dst, addr)
+		cudaRegisterFunc(sym.dst, addr)
 	}
 	return nil
 }

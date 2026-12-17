@@ -322,6 +322,7 @@ func (r *ScriptResources) TrafficClass() string {
 func (r *ScriptResources) Sessions() []onnx.NamedSession { return r.sessions }
 
 func hashFile(h io.Writer, path string) error {
+	// #nosec G703 -- local model, tokenizer, and confined external-initializer paths hashed for identity only
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -335,14 +336,12 @@ func hashFile(h io.Writer, path string) error {
 }
 
 func hashGraphFile(h io.Writer, path string) error {
-	if err := hashFile(h, path); err != nil {
+	data, err := os.ReadFile(path)
+	if err != nil {
 		return err
 	}
-	files, err := onnx.ExternalDataFiles(path)
-	if err != nil {
-		return fmt.Errorf("reading external initializers for %q: %w", path, err)
-	}
-	for _, file := range files {
+	_, _ = h.Write(data)
+	for _, file := range onnx.ExternalDataFilesFromData(data, path) {
 		if err := hashFile(h, file); err != nil {
 			return fmt.Errorf("hashing external initializer %q referenced by %q: %w", file, path, err)
 		}

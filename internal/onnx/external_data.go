@@ -3,6 +3,7 @@ package onnx
 import (
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // ExternalDataFiles returns the external initializer sidecar paths referenced
@@ -18,42 +19,48 @@ func ExternalDataFiles(modelPath string) ([]string, error) {
 	if len(locs) == 0 {
 		return nil, nil
 	}
+	return ExternalDataFilesFromData(data, modelPath), nil
+}
+
+// ExternalDataFilesFromData resolves external initializer sidecar paths from
+// already-read graph bytes relative to modelPath's directory.
+func ExternalDataFilesFromData(data []byte, modelPath string) []string {
+	locs := externalDataLocations(data)
+	if len(locs) == 0 {
+		return nil
+	}
 	dir := filepath.Dir(modelPath)
 	seen := make(map[string]struct{}, len(locs))
 	files := make([]string, 0, len(locs))
 	for _, loc := range locs {
-		if loc == "" {
+		if loc == "" || filepath.IsAbs(loc) {
 			continue
 		}
-		path := loc
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(dir, loc)
+		path := filepath.Clean(filepath.Join(dir, loc))
+		rel, err := filepath.Rel(dir, path)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
 		}
-		path = filepath.Clean(path)
 		if _, ok := seen[path]; ok {
 			continue
 		}
 		seen[path] = struct{}{}
 		files = append(files, path)
 	}
-	return files, nil
+	return files
 }
 
 // externalDataLocations parses the ONNX protobuf wire format for TensorProto
 // external_data location references whose data_location is EXTERNAL.
 func externalDataLocations(data []byte) []string {
 	var locs []string
-	valid := true
 	ok := pbWalk(data, func(field, wire int, _ uint64, b []byte) bool {
 		if field == 7 && wire == 2 {
-			if !walkGraphProto(b, &locs, 0) {
-				valid = false
-				return false
-			}
+			return walkGraphProto(b, &locs, 0)
 		}
 		return true
 	})
-	if !ok || !valid {
+	if !ok {
 		return nil
 	}
 	return locs
@@ -170,7 +177,7 @@ func walkTensorProto(data []byte, locs *[]string) bool {
 			}) {
 				return false
 			}
-			if key == "location" && value != "" {
+			if key == "location" {
 				entries = append(entries, value)
 			}
 		}

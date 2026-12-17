@@ -115,6 +115,14 @@ func TestProviderResolutionAndStatus(t *testing.T) {
 		}
 	})
 
+	t.Run("pending tolerance uses configured provider", func(t *testing.T) {
+		e := &ModelEntry{Name: "m", cfg: config.ModelConfig{ExecutionProvider: "auto"}}
+		_ = e.BatchDeterminismTolerance()
+		if _, resolved, _, _ := e.ProviderStatus(); resolved != "pending" {
+			t.Fatalf("BatchDeterminismTolerance resolved provider to %q, want pending", resolved)
+		}
+	})
+
 	t.Run("resolution happens once under concurrency", func(t *testing.T) {
 		var calls atomic.Int64
 		swapCUDA(t, func(int) error { calls.Add(1); return nil })
@@ -195,6 +203,53 @@ func TestCUDAPoolDefaultsToOneSessionAndHonorsWorkers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveProviderErrorsPropagateToResources(t *testing.T) {
+	swapCUDA(t, func(int) error { return errors.New("no cuda") })
+	stubPoolMeta(t)
+	stubFakeTokenizer(t)
+	onnxPath, tokPath := tempModelFiles(t)
+	baseCfg := config.ModelConfig{
+		ONNX: onnxPath, Tokenizer: tokPath, Dim: 4, MaxLength: 16,
+		OutputTensor: "out", Pooling: "mean", ExecutionProvider: "cuda",
+	}
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "resolving execution provider") {
+			t.Fatalf("err = %v, want execution provider error", err)
+		}
+	}
+
+	t.Run("ensurePool", func(t *testing.T) {
+		e := &ModelEntry{Name: "m", Dim: 4, cfg: baseCfg}
+		check(t, e.ensurePool())
+	})
+	t.Run("openScriptResources", func(t *testing.T) {
+		e := &ModelEntry{Name: "m", Dim: 4, cfg: baseCfg}
+		_, err := e.openScriptResources()
+		check(t, err)
+	})
+	t.Run("openImageResources", func(t *testing.T) {
+		cfg := baseCfg
+		cfg.Image = &config.ImageConfig{
+			Input: "pixel_values", Size: 8,
+			Outputs: []config.ImageOutputConfig{{Name: "e", Tensor: "out"}},
+		}
+		e := &ModelEntry{Name: "m", Dim: 4, cfg: cfg}
+		_, err := e.openImageResources()
+		check(t, err)
+	})
+	t.Run("buildImageResources", func(t *testing.T) {
+		cfg := baseCfg
+		cfg.Image = &config.ImageConfig{
+			Input: "pixel_values", Size: 8,
+			Outputs: []config.ImageOutputConfig{{Name: "e", Tensor: "out"}},
+		}
+		e := &ModelEntry{Name: "m", Dim: 4, cfg: cfg}
+		_, err := e.buildImageResources(1)
+		check(t, err)
+	})
 }
 
 func TestCUDABatchedLayoutReportsEffectiveWorkers(t *testing.T) {

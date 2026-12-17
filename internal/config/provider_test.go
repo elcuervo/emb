@@ -127,6 +127,31 @@ func TestCLIExecutionProviderDefaultsAndInvalid(t *testing.T) {
 	if _, err := ParseFlags([]string{"-model", "m", "-model-onnx", "./m.onnx", "-model-image-output", "embedding"}); err == nil || !strings.Contains(err.Error(), "model-image-output") {
 		t.Fatalf("malformed image-output err = %v", err)
 	}
+	if _, err := ParseFlags([]string{"-model", "m", "-model-onnx", "./m.onnx", "-model-batch-determinism-tolerance", "abc"}); err == nil || !strings.Contains(err.Error(), "model-batch-determinism-tolerance") {
+		t.Fatalf("malformed tolerance err = %v", err)
+	}
+	if _, err := ParseFlags([]string{
+		"-model", "m", "-model-onnx", "./m.onnx",
+		"-model-image-output", "embedding=out",
+		"-model-image-output", "embedding=out2",
+	}); err == nil || !strings.Contains(err.Error(), "duplicate image output name") {
+		t.Fatalf("duplicate image-output err = %v", err)
+	}
+	// The flag creates the image block when -model-image-onnx is absent.
+	fc, err = ParseFlags([]string{"-model", "m", "-model-onnx", "./m.onnx", "-model-image-output", "embedding=out"})
+	if err != nil {
+		t.Fatalf("ParseFlags image output only: %v", err)
+	}
+	if img := fc.Models["m"].Image; img == nil || len(img.Outputs) != 1 || img.Outputs[0].Name != "embedding" {
+		t.Fatalf("image block = %+v, want one output", img)
+	}
+}
+
+func TestConfigValidateChecksModelProvider(t *testing.T) {
+	cfg := &Config{Models: map[string]ModelConfig{"m": {ONNX: "model.onnx", ExecutionProvider: "metal"}}}
+	if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), `model "m"`) || !strings.Contains(err.Error(), "execution_provider") {
+		t.Fatalf("validate err = %v, want model provider rejection", err)
+	}
 }
 
 func TestEffectiveBatchDeterminismTolerance(t *testing.T) {
