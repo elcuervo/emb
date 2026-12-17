@@ -30,7 +30,7 @@ on:
         type: boolean
         default: false
       image_tag:
-        description: "Image tag to publish when publish_images is true (e.g. ci or 0.5.0-test; never latest)"
+        description: "Image tag to publish when publish_images is true (e.g. ci or 0.5.0-test; never latest or cuda-*)"
         required: false
         default: ""
 
@@ -418,8 +418,8 @@ jobs:
         env:
           IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
-          if [ -z "$IMAGE_TAG" ] || ! printf '%s' "$IMAGE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' || [ "$IMAGE_TAG" = "latest" ]; then
-            echo "::error::workflow_dispatch image publishing needs image_tag (letters, digits, . _ -, not latest)"
+          if [ -z "$IMAGE_TAG" ] || ! printf '%s' "$IMAGE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' || [ "$IMAGE_TAG" = "latest" ] || [ "${IMAGE_TAG#cuda-}" != "$IMAGE_TAG" ]; then
+            echo "::error::workflow_dispatch image publishing needs image_tag (letters, digits, . _ -, not latest or cuda-*)"
             exit 1
           fi
 
@@ -447,7 +447,7 @@ jobs:
           flavor: |
             latest=false
           tags: |
-            type=match,pattern=v(.*),group=1
+            type=match,pattern=v(.*),group=1,enable=${{ github.event_name != 'workflow_dispatch' }}
             type=raw,value=latest,enable=${{ env.PRERELEASE != 'true' && github.event_name != 'workflow_dispatch' }}
             type=raw,value=${{ inputs.image_tag || 'unused-dispatch' }},enable=${{ github.event_name == 'workflow_dispatch' }}
 
@@ -496,8 +496,8 @@ jobs:
         env:
           IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
-          if [ -z "$IMAGE_TAG" ] || ! printf '%s' "$IMAGE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' || [ "$IMAGE_TAG" = "latest" ] || [ "$IMAGE_TAG" = "cuda-latest" ]; then
-            echo "::error::workflow_dispatch image publishing needs image_tag (letters, digits, . _ -, not latest)"
+          if [ -z "$IMAGE_TAG" ] || ! printf '%s' "$IMAGE_TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' || [ "$IMAGE_TAG" = "latest" ] || [ "${IMAGE_TAG#cuda-}" != "$IMAGE_TAG" ]; then
+            echo "::error::workflow_dispatch image publishing needs image_tag (letters, digits, . _ -, not latest or cuda-*)"
             exit 1
           fi
 
@@ -522,7 +522,7 @@ jobs:
           flavor: |
             latest=false
           tags: |
-            type=match,pattern=v(.*),group=1,prefix=cuda-
+            type=match,pattern=v(.*),group=1,prefix=cuda-,enable=${{ github.event_name != 'workflow_dispatch' }}
             type=raw,value=cuda-latest,enable=${{ env.PRERELEASE != 'true' && github.event_name != 'workflow_dispatch' }}
             type=raw,value=cuda-${{ inputs.image_tag || 'unused-dispatch' }},enable=${{ github.event_name == 'workflow_dispatch' }}
 
