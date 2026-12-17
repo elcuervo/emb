@@ -189,6 +189,19 @@ and supports a manual `workflow_dispatch` image test publish via
 `publish_images`/`image_tag`; see
 [docs/operations.md](docs/operations.md#docker-release-images-and-architectures).
 
+| Image/artifact | `emb` | TEI 1.10 | Infinity v3 | vLLM `vllm-openai` |
+|---|---|---|---|---|
+| CPU | Single `linux/amd64,linux/arm64` image | Separate amd64 + arm64 tags | v3 `cpu-3.0.0` amd64 only | Not the primary artifact |
+| CUDA | `linux/amd64` only | amd64 per-SM tags; `121-1.10` arm64 (sm_121) | `nvidia-3.0.0` amd64 only | `linux/amd64,linux/arm64` multi-arch CUDA |
+| GPU packaging | One image, sm_70–sm_120 ORT SASS; tested T4 sm_75 | Per-SM images | Per-SM tags | One image per CUDA release |
+
+The CPU artifacts match or exceed peer coverage. CUDA amd64 covers all
+documented AWS GPU instance families and matches TEI/Infinity mainstream GPU
+tags. Arm64 CUDA remains the gap versus vLLM and TEI's arm64 sm_121 image until
+an aarch64 ONNX Runtime GPU build is available. Full registry-inspected
+comparison (2026-12-17):
+[docs/aws-gpu-deployment.md#architecture-comparison-with-peer-embedding-servers](docs/aws-gpu-deployment.md#architecture-comparison-with-peer-embedding-servers).
+
 The image requires the host NVIDIA driver (R580+ for CUDA 13) and container
 runtime; the driver is never bundled. See
 [AWS GPU deployment](docs/aws-gpu-deployment.md) for ECR/ECS/EKS/EC2 usage,

@@ -138,7 +138,9 @@ releases (`vX.Y.Z`) publish `elcuervo/emb:<version>`, `elcuervo/emb:latest`,
 `elcuervo/emb:cuda-<version>`, and `elcuervo/emb:cuda-latest`; prereleases
 (`vX.Y.Z.preN`) publish only their versioned tags. The CPU image supports
 `linux/amd64,linux/arm64`; the CUDA image is `linux/amd64` only because the
-official ONNX Runtime GPU Linux NuGet package ships only `linux-x64`.
+official ONNX Runtime GPU Linux NuGet package ships only `linux-x64`. Peer
+image-platform comparison (TEI, Infinity, vLLM): see
+[AWS GPU deployment](aws-gpu-deployment.md#architecture-comparison-with-peer-embedding-servers).
 
 The workflow verifies every pushed image tag with
 `scripts/check-image-platforms.sh` before a release succeeds, and verifies the

@@ -67,7 +67,9 @@ changelog is [gems/emb/CHANGELOG.md](gems/emb/CHANGELOG.md).
   `publish_images`/`image_tag` without moving stable `latest`/`cuda-latest`.
   CUDA remains amd64-only because the official ONNX Runtime GPU Linux NuGet
   package ships only `linux-x64`; documentation now records the supported AWS
-  GPU and CPU architectures and release verification steps.
+  GPU and CPU architectures, release verification steps, and a live-manifest
+  architecture comparison with TEI, Infinity, and vLLM (CPU multi-arch parity;
+  CUDA amd64 parity; arm64 CUDA gap pending an aarch64 ONNX Runtime GPU build).
 
 ## [0.5.0.pre1] - 2026-11-30
 

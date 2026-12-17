@@ -23,6 +23,26 @@ amd64. The CUDA image is amd64-only: the official
 arm64 GPU instances such as `g5g` (Graviton + T4g) are therefore not covered
 until an arm64 ONNX Runtime GPU build is available.
 
+## Architecture comparison with peer embedding servers
+
+Live registry manifests for the published images were inspected on 2026-12-17:
+
+| Artifact | `emb` | TEI 1.10 | Infinity v3 3.0 | vLLM `vllm-openai` |
+|---|---|---|---|---|
+| CPU image | Single `linux/amd64,linux/arm64` manifest list (`elcuervo/emb`) | Separate `cpu-1.10` (amd64) and `cpu-arm64-1.10` (arm64) tags | `cpu-3.0.0` linux/amd64 only; legacy `michaelf34/infinity:latest` is amd64+arm64 | Not the primary artifact |
+| CUDA image | `linux/amd64` only (`Dockerfile.cuda`) | `cuda-1.10`, `turing-1.10`, `86-1.10`, `89-1.10`, `hopper-1.10`, `100-1.10` amd64; `121-1.10` arm64 (Blackwell 12.1/DGX Spark); other arm64 builds from source | `nvidia-3.0.0` linux/amd64 only | `latest` and `v0.11.2` linux/amd64,linux/arm64 (both CUDA images) |
+| GPU architecture packaging | One image with ORT fatbin SASS (`sm_70/75/80/86/89/90/100/120` strings in the pinned package; tested on T4 `sm_75`) | Separate per-SM tags (`86`, `89`, `hopper`, `100`, `120`, …) | Separate per-SM tags (`turing`, `86`, `89`, `hopper`, `blackwell`, `sm120`) | One image per CUDA release |
+
+**Verdict:** the CPU artifact is right for arm64 and amd64 hosts and is broader
+than Infinity v3's amd64-only CPU image. The CUDA artifact is right for every
+documented AWS GPU family (`g4dn`, `g5`, `g6`, `p4d`, `p5` — all x86_64) and
+matches the mainstream TEI and Infinity v3 GPU images. The remaining gap is
+arm64 CUDA: vLLM publishes multi-arch CUDA images and TEI publishes an arm64
+`sm_121` image, while this repository cannot publish arm64 CUDA until an
+aarch64 ONNX Runtime GPU build exists (the official NuGet package ships only
+`linux-x64`). The single CUDA image covers the pinned package's SASS targets
+like vLLM; no per-SM image split is needed for the current support matrix.
+
 ## Prerequisites
 
 - GPU instance families: EC2 `g4dn` (T4, sm75), `g5` (A10G, sm86), `g6`
