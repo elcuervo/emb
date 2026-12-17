@@ -118,20 +118,35 @@ def _text(value: object) -> str:
     return str(value)
 
 
-def _config(provider: str, device_id: int = 0) -> str:
-    return f"""listen: "127.0.0.1:{PORT}"
-models:
-  {MODEL_NAME}:
-    onnx: /models/minilm/model.onnx
-    tokenizer: /models/minilm/tokenizer.json
-    dim: {MODEL_DIM}
-    max_length: 128
-    pooling: mean
-    normalize: true
-    execution_provider: {provider}
-    cuda_device_id: {device_id}
-    preload: true
-"""
+def _config(provider: str, overrides: dict[str, object] | None = None) -> str:
+    overrides = overrides or {}
+    lines = [
+        f'listen: "127.0.0.1:{PORT}"',
+        "models:",
+        f"  {MODEL_NAME}:",
+        "    onnx: /models/minilm/model.onnx",
+        "    tokenizer: /models/minilm/tokenizer.json",
+        f"    dim: {MODEL_DIM}",
+        "    max_length: 128",
+        "    pooling: mean",
+        "    normalize: true",
+        f"    execution_provider: {provider}",
+        f"    cuda_device_id: {overrides.get('cuda_device_id', 0)}",
+        "    preload: true",
+    ]
+    for key in ("workers", "script_workers", "tokenize_workers", "intra_op_threads", "inter_op_threads"):
+        if key in overrides:
+            lines.append(f"    {key}: {overrides[key]}")
+    if "allow_spinning" in overrides:
+        lines.append(f"    allow_spinning: {str(bool(overrides['allow_spinning'])).lower()}")
+    if "execution_mode" in overrides:
+        lines.append(f"    execution_mode: {overrides['execution_mode']}")
+    batching = overrides.get("batching")
+    if isinstance(batching, dict):
+        lines.append("    batching:")
+        for key, value in batching.items():
+            lines.append(f"      {key}: {value}")
+    return "\n".join(lines) + "\n"
 
 
 def _gpu_info() -> list[str] | None:
@@ -205,8 +220,8 @@ def _stats(samples_ms: list[float]) -> dict[str, float]:
     }
 
 
-def _start(provider: str):
-    Path(CONFIG_PATH).write_text(_config(provider))
+def _start(provider: str, overrides: dict[str, object] | None = None):
+    Path(CONFIG_PATH).write_text(_config(provider, overrides))
     log_file = open(LOG_PATH, "w")
     proc = subprocess.Popen(
         [EMB_BIN, "-config", CONFIG_PATH],
@@ -255,8 +270,14 @@ def _stop(proc, client, log_file) -> None:
     log_file.close()
 
 
-def _benchmark(provider: str, requests: int) -> dict[str, object]:
-    proc, r, log_file = _start(provider)
+def _benchmark(
+    provider: str,
+    requests: int,
+    overrides: dict[str, object] | None = None,
+    require_batching: bool = True,
+    label: str = "",
+) -> dict[str, object]:
+    proc, r, log_file = _start(provider, overrides)
     try:
         deadline = time.time() + 180
         while True:
@@ -271,14 +292,14 @@ def _benchmark(provider: str, requests: int) -> dict[str, object]:
         determinism = info.get("batch_determinism")
         tolerance = float(info.get("batch_determinism_tolerance", "0") or 0)
 
-        if provider == "cuda":
+        if provider in ("cuda", "auto"):
             if resolved != "cuda":
                 raise RuntimeError(
-                    f"CUDA requested but provider resolved to {resolved!r} ({reason!r})"
+                    f"{provider} requested but provider resolved to {resolved!r} ({reason!r})"
                 )
             if "arch sm_" not in str(reason):
                 raise RuntimeError(f"CUDA reason did not include an SM arch: {reason!r}")
-            if determinism != "passed":
+            if require_batching and determinism != "passed":
                 raise RuntimeError(
                     f"batch_determinism = {determinism!r}, want 'passed' "
                     f"(server log: {Path(LOG_PATH).read_text(errors='replace')[-2000:]})"
@@ -346,44 +367,59 @@ def _benchmark(provider: str, requests: int) -> dict[str, object]:
         batch["batches_per_s"] = batch_rounds / batch_wall if batch_wall else 0.0
         batch["texts_per_s"] = batch_rounds * batch_size / batch_wall if batch_wall else 0.0
 
-        # Concurrent single-text throughput.
-        concurrency = 4
-        per_worker = max(1, requests // concurrency)
+        # Concurrent single-text throughput at 4 and 16 clients.
+        def concurrent_arm(concurrency: int) -> dict[str, object]:
+            per_worker = max(1, requests // concurrency)
 
-        def worker(_: int) -> list[float]:
-            c = _RespClient("127.0.0.1", PORT)
-            samples = []
-            try:
-                c.ping()
-                for _ in range(per_worker):
-                    t0 = time.perf_counter()
-                    _vector(c.command("EMB", MODEL_NAME, "hello world"))
-                    samples.append((time.perf_counter() - t0) * 1000)
-            finally:
-                c.close()
-            return samples
+            def worker(_: int) -> list[float]:
+                c = _RespClient("127.0.0.1", PORT)
+                samples = []
+                try:
+                    c.ping()
+                    for _ in range(per_worker):
+                        t0 = time.perf_counter()
+                        _vector(c.command("EMB", MODEL_NAME, "hello world"))
+                        samples.append((time.perf_counter() - t0) * 1000)
+                finally:
+                    c.close()
+                return samples
 
-        start = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            all_samples = [s for chunk in pool.map(worker, range(concurrency)) for s in chunk]
-        concurrent_wall = time.perf_counter() - start
-        concurrent = _stats(all_samples)
-        concurrent["requests_per_s"] = (
-            len(all_samples) / concurrent_wall if concurrent_wall else 0.0
-        )
-        concurrent["concurrency"] = concurrency
+            start = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                all_samples = [
+                    s for chunk in pool.map(worker, range(concurrency)) for s in chunk
+                ]
+            wall = time.perf_counter() - start
+            stats = _stats(all_samples)
+            stats["requests_per_s"] = len(all_samples) / wall if wall else 0.0
+            stats["concurrency"] = concurrency
+            return stats
 
+        effective = {
+            key: info.get(key)
+            for key in (
+                "workers",
+                "intra_op_threads",
+                "tokenize_workers",
+                "batching_timeout_ms",
+                "batch_determinism",
+            )
+        }
         return {
+            "label": label,
             "provider_requested": provider,
+            "requested": overrides or {},
             "execution_provider_resolved": resolved,
             "execution_provider_reason": reason,
             "batch_determinism": determinism,
             "batch_determinism_tolerance": tolerance,
             "max_determinism_diff": max_diff,
             "dim": MODEL_DIM,
+            "effective": effective,
             "sequential": sequential,
             "batch_8": batch,
-            "concurrent_4": concurrent,
+            "concurrent_4": concurrent_arm(4),
+            "concurrent_16": concurrent_arm(16),
         }
     except Exception:
         try:
@@ -398,22 +434,100 @@ def _benchmark(provider: str, requests: int) -> dict[str, object]:
         _stop(proc, r, log_file)
 
 
-@app.function(image=image, timeout=900, memory=8192)
-def smoke(gpu: str, requests: int = 200) -> dict[str, object]:
-    result: dict[str, object] = {
-        "host": {
-            "modal_gpu": gpu,
-            "nvidia_smi": _gpu_info(),
-            "platform": platform.platform(),
-            "cpu_count": os.cpu_count(),
-        },
+def _host(gpu: str) -> dict[str, object]:
+    return {
+        "modal_gpu": gpu,
+        "nvidia_smi": _gpu_info(),
+        "platform": platform.platform(),
+        "cpu_count": os.cpu_count(),
     }
-    result["cuda"] = _benchmark("cuda", requests)
-    result["cpu_baseline"] = _benchmark("cpu", requests)
+
+
+_SWEEP_ARMS = [
+    ("cpu-default", "cpu", {}, True),
+    ("cuda-auto", "auto", {}, True),
+    ("cuda-default", "cuda", {}, True),
+    ("cuda-intra1", "cuda", {"intra_op_threads": 1}, True),
+    ("cuda-intra4", "cuda", {"intra_op_threads": 4}, True),
+    ("cuda-intra8", "cuda", {"intra_op_threads": 8}, True),
+    ("cuda-tokenize8", "cuda", {"tokenize_workers": 8}, True),
+    ("cuda-intra8-tokenize8", "cuda", {"intra_op_threads": 8, "tokenize_workers": 8}, True),
+    (
+        "cuda-intra8-tokenize8-spin-off",
+        "cuda",
+        {"intra_op_threads": 8, "tokenize_workers": 8, "allow_spinning": False},
+        True,
+    ),
+    ("cuda-batch-off", "cuda", {"batching": {"timeout": 0}}, False),
+]
+
+_METRIC_PATHS = (
+    ("sequential", "p50_ms"),
+    ("sequential", "p95_ms"),
+    ("sequential", "p99_ms"),
+    ("sequential", "requests_per_s"),
+    ("batch_8", "p50_ms"),
+    ("batch_8", "p95_ms"),
+    ("batch_8", "p99_ms"),
+    ("batch_8", "batches_per_s"),
+    ("batch_8", "texts_per_s"),
+    ("concurrent_4", "p50_ms"),
+    ("concurrent_4", "p99_ms"),
+    ("concurrent_4", "requests_per_s"),
+    ("concurrent_16", "p50_ms"),
+    ("concurrent_16", "p99_ms"),
+    ("concurrent_16", "requests_per_s"),
+)
+
+
+def _median_result(samples: list[dict[str, object]]) -> dict[str, object]:
+    merged = dict(samples[0])
+    for section, metric in _METRIC_PATHS:
+        values = sorted(float(sample[section][metric]) for sample in samples)
+        mid = len(values) // 2
+        median = values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
+        merged[section] = {**merged[section], metric: median}
+    merged["samples"] = len(samples)
+    return merged
+
+
+@app.function(image=image, timeout=1800, memory=8192)
+def smoke(gpu: str, requests: int = 200) -> dict[str, object]:
+    result: dict[str, object] = {"host": _host(gpu)}
+    result["cuda"] = _benchmark("cuda", requests, label="cuda-default")
+    result["cpu_baseline"] = _benchmark("cpu", requests, label="cpu-default")
+    return result
+
+
+@app.function(image=image, timeout=1800, memory=8192)
+def sweep(gpu: str, requests: int = 200, rounds: int = 1) -> dict[str, object]:
+    result: dict[str, object] = {"host": _host(gpu), "rounds": max(1, rounds), "arms": {}}
+    samples: dict[str, list[dict[str, object]]] = {name: [] for name, _, _, _ in _SWEEP_ARMS}
+    for round_index in range(max(1, rounds)):
+        offset = round_index % len(_SWEEP_ARMS)
+        ordered = _SWEEP_ARMS[offset:] + _SWEEP_ARMS[:offset]
+        for name, provider, overrides, require_batching in ordered:
+            samples[name].append(
+                _benchmark(
+                    provider,
+                    requests,
+                    overrides=overrides,
+                    require_batching=require_batching,
+                    label=name,
+                )
+            )
+    result["arms"] = {name: _median_result(samples[name]) for name in samples}
     return result
 
 
 @app.local_entrypoint()
-def main(gpu: str = "T4", requests: int = 200):
-    result = smoke.with_options(gpu=gpu).remote(gpu=gpu, requests=requests)
+def main(gpu: str = "T4", requests: int = 200, mode: str = "smoke", rounds: int = 1):
+    if mode == "sweep":
+        result = sweep.with_options(gpu=gpu).remote(
+            gpu=gpu, requests=requests, rounds=rounds
+        )
+    elif mode == "smoke":
+        result = smoke.with_options(gpu=gpu).remote(gpu=gpu, requests=requests)
+    else:
+        raise SystemExit(f"unknown mode {mode!r}; use smoke or sweep")
     print(json.dumps(result, indent=2, sort_keys=True))

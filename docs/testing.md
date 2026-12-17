@@ -17,7 +17,11 @@ just coverage-gate   # enforce coverage-floors.txt
 `just all` runs the Go suite, builds the binary, starts a server, and runs the
 Ruby client suite. The embedding verifiers (`just verify-embeddings`,
 `just verify-emb-multi`) and `just validate-gems` are the end-to-end checks that
-accept changes to the test suite.
+accept changes to the test suite. GPU checks are optional and need a real GPU
+(or Modal): `just bench-gpu-modal` runs the CUDA image smoke and CUDA-vs-CPU
+summary, and `just bench-gpu-sweep` runs the configuration sweep; see
+[AWS GPU deployment](aws-gpu-deployment.md) and
+[BENCHMARK.md](../BENCHMARK.md#cuda-gpu-modal-t4).
 
 Model- and fixture-dependent tests skip with a named message when their fixture
 is absent (`models/minilm`, `models/sigl2-vision`, `models/gliner2`). Run

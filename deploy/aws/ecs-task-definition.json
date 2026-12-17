@@ -8,7 +8,7 @@
   "containerDefinitions": [
     {
       "name": "emb",
-      "image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-v0.5.0",
+      "image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-0.5.0",
       "essential": true,
       "command": ["-config", "/etc/emb/config.yaml"],
       "resourceRequirements": [

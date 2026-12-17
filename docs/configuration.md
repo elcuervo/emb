@@ -173,10 +173,10 @@ models:
 | `workers` | `1` on CUDA; calibrated when unset with `cpu_budget: auto`; legacy auto-tuning with `off` | Embedding sessions for the unbatched path; explicit values remain honored. On CUDA unset defaults to one session to avoid multiplying GPU contexts |
 | `script_workers` | `1` on CUDA, `1` with `cpu_budget: auto`; legacy auto-tuning with `off` | Named-tensor sessions for scripted models (`EMB.EVAL`/`EMB.EVSHA`); explicit values remain honored |
 | `script_callers_per_session` | `4` | Concurrent evaluations allowed per scripted session (the analyzed sweet spot). ORT sessions are safe for concurrent `Run`, so a lone scripted model is not serialized behind one session. `0`/absent = 4; set `1` to serialize |
-| `allow_spinning` | off for embedding/image under automatic budgeting | Maps to ORT `session.intra_op.allow_spinning`; explicit values remain honored |
+| `allow_spinning` | off for embedding/image under automatic budgeting; ORT default otherwise | Maps to ORT `session.intra_op.allow_spinning`; explicit values remain honored. CUDA uses the ORT default (true) unless explicitly set to false |
 | `autotune` | `auto` | `auto`/`callers` enable the runtime concurrency controller; `off` fixes concurrency at the configured value. Applies to scripted sessions |
 | `capacity` | `auto` | Creation-time layout: `auto` (derived layout plus runtime adaptation), `latency` (spinning on, one caller per session), or `throughput` (spinning off, shared sessions) |
-| `intra_op_threads` | calibrated when unset with `cpu_budget: auto`; legacy default with `off` | ONNX intra-op threads per session. An explicit value is honored; runs wider than the process budget are admitted alone |
+| `intra_op_threads` | `cores−2` on CUDA and with `cpu_budget: off`; calibrated when unset with `cpu_budget: auto` | ONNX intra-op threads per session. An explicit value is honored; runs wider than the process budget are admitted alone |
 | `inter_op_threads` | ORT default | ONNX inter-op threads; only used when `execution_mode` is `parallel` |
 | `execution_mode` | `sequential` | ORT execution mode: `sequential` (right for mostly-serial encoder graphs) or `parallel` |
 | `execution_provider` | `auto` | ONNX Runtime execution provider: `auto` (resolve CUDA when usable, else CPU), `cpu`, or `cuda`. Explicit `cuda` fails model load when CUDA/device initialization fails instead of silently falling back |
@@ -237,6 +237,16 @@ sessions remain inside the process CPU admission gate: each run is charged one
 `cpu_budget` permit for CPU nodes the CUDA provider falls back to, while
 CPU-derived calibration, policy multiplication, and spinning heuristics stay
 skipped for GPU sizing.
+
+The default CUDA configuration — one session, batching on at `1 ms / 32 /
+16384`, `intra_op_threads` defaulting to `cores−2`, `tokenize_workers` to
+`min(4, cores)`, and ORT default spinning — was sweep-tested on a Modal Tesla T4
+against `intra_op_threads` 1/4/8, `tokenize_workers` 8, spinning off, and larger
+batch limits. The alternatives did not improve all workloads together beyond
+shared-host noise, so the defaults are retained; see
+[BENCHMARK.md](../BENCHMARK.md#cuda-gpu-modal-t4) and `just bench-gpu-sweep` for
+the full table and reproduction steps. Use explicit overrides when tuning a
+dedicated GPU host.
 
 Including `execution_provider`, `cuda_device_id`,
 `batch_determinism_tolerance`, or `image.onnx` (and the graph's external

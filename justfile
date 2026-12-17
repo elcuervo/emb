@@ -10,7 +10,7 @@ libtokenizers_dir := "./lib/libtokenizers"
 redis_benchmark := `which redis-benchmark 2>/dev/null || echo ""`
 image_tag := `cat VERSION 2>/dev/null || echo "dev"`
 docker_user := "elcuervo"
-image_name := "{{docker_user}}/emb"
+image_name := docker_user + "/emb"
 
 # CPU partition for benchmark runs (reference machine: 10 CPUs → 6 app / 4 bench).
 # The emb server runs in the app partition (GOMAXPROCS + intra_op_threads budget;
@@ -535,6 +535,14 @@ bench-gpu-modal gpu="T4": download-model
     @command -v modal >/dev/null 2>&1 || { echo "ERROR: modal CLI not found (pip install modal)"; exit 1; }
     @modal run bench/gpu/modal_smoke.py --gpu {{gpu}}
 
+# Run the CUDA configuration sweep on Modal (CUDA thread/tokenizer/spinning
+# arms and CPU baseline, interleaved for `rounds` runs; medians per arm).
+#   just bench-gpu-sweep            # T4, 3 rounds
+#   just bench-gpu-sweep L4 5 1000
+bench-gpu-sweep gpu="T4" rounds="3" requests="200": download-model
+    @command -v modal >/dev/null 2>&1 || { echo "ERROR: modal CLI not found (pip install modal)"; exit 1; }
+    @modal run bench/gpu/modal_smoke.py --gpu {{gpu}} --mode sweep --rounds {{rounds}} --requests {{requests}}
+
 # Run the dispatched reference workflow locally, including a Fargate bundle
 # and same-host self-diff. See the script header for model/runtime prerequisites.
 bench-reference-local:
@@ -623,6 +631,26 @@ docker-cuda:
     docker buildx build \
         --load \
         --platform linux/amd64 \
+        --build-arg EMB_VERSION={{image_tag}} \
+        -f Dockerfile.cuda \
+        -t {{image_name}}:cuda-{{image_tag}} \
+        .
+
+# Save a Docker-loadable archive of the CUDA server image for offline/ECR
+# deployment. Requires Docker and a completed `docker-cuda` build.
+# Usage: just docker-cuda-save [dest]
+docker-cuda-save dest="": docker-cuda
+    @dest="{{dest}}"; [ -n "$dest" ] || dest="dist/emb-cuda-{{image_tag}}.tar"; \
+        mkdir -p "$(dirname "$dest")" && \
+        docker save -o "$dest" {{image_name}}:cuda-{{image_tag}} && \
+        echo "✓ $dest"
+
+# Push the versioned CUDA image to Docker Hub (linux/amd64 only).
+docker-push-cuda:
+    @echo "Building and pushing {{image_name}}:cuda-{{image_tag}} for linux/amd64..."
+    docker buildx build \
+        --platform linux/amd64 \
+        --push \
         --build-arg EMB_VERSION={{image_tag}} \
         -f Dockerfile.cuda \
         -t {{image_name}}:cuda-{{image_tag}} \

@@ -97,17 +97,33 @@ Changing `execution_provider`, `cuda_device_id`, `batch_determinism_tolerance`,
 or `image.onnx` changes the model fingerprint, so a persisted cache snapshot
 tied to the old configuration is rejected once and rebuilt.
 
-## Build and push to ECR
+## Build and push the CUDA image
+
+The release workflow publishes the linux/amd64 CUDA image to Docker Hub as
+`elcuervo/emb:cuda-<version>` (for example `elcuervo/emb:cuda-0.5.0`) and
+`elcuervo/emb:cuda-latest` for stable releases; prereleases publish only their
+versioned `cuda-*` tag. Locally:
+
+```bash
+just docker-cuda                      # build elcuervo/emb:cuda-<version> locally
+just docker-cuda-save                 # write dist/emb-cuda-<version>.tar (docker save)
+just docker-push-cuda                 # build linux/amd64 and push the versioned tag
+```
+
+For ECR/private registries, tag and push the locally built image (or use the
+workflow's published image as a source):
 
 ```bash
 aws ecr create-repository --repository-name emb || true
 aws ecr get-login-password --region us-east-1 | \
   docker login --username AWS --password-stdin 123456789012.dkr.ecr.us-east-1.amazonaws.com
-docker buildx build --platform linux/amd64 -f Dockerfile.cuda \
-  --build-arg EMB_VERSION=v0.5.0 \
-  -t 123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-v0.5.0 --push .
+docker tag elcuervo/emb:cuda-0.5.0 \
+  123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-0.5.0
+docker push 123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-0.5.0
 ```
 
+`just docker-cuda-save` creates a Docker-loadable archive for hosts without
+registry access; `docker load -i dist/emb-cuda-0.5.0.tar` restores the image.
 Pins live in `.github/versions.env` (`ORT_VERSION`, `TOKENIZERS_VERSION`,
 `CUDA_VERSION`, `CUDNN_VERSION`); passing a mismatched build arg fails the
 build. ONNX Runtime GPU `1.27.1` links against CUDA 13 (`libcudart.so.13`,
@@ -117,6 +133,37 @@ ORT compatibility table, minimum driver R580+) and `CUDNN_VERSION=9`; the
 runtime base tag carries that CUDA/cuDNN userspace, and the build verifies the
 base provides the requested cuDNN major. The host NVIDIA driver is never
 bundled; the NVIDIA container runtime injects `libcuda.so.1` at run time.
+
+### CUDA configuration and measured defaults
+
+CUDA defaults are one session per model (`workers`/`script_workers`/image
+sessions), batching on at `1 ms / 32 / 16384`, `intra_op_threads` defaulting to
+`cores−2`, `tokenize_workers` to `min(4, cores)`, and ORT default spinning.
+A three-round Modal T4 sweep over `intra_op_threads` 1/4/8, `tokenize_workers`
+8, spinning off, and batching off found the defaults within shared-host noise
+and best overall; turning batching off dropped batch-8 throughput from ~4.7k
+to ~0.85k texts/s and concurrent-16 from ~6.2k to ~0.89k req/s. The selected
+`auto` provider resolved CUDA on `sm_75` and passed the batch-determinism probe.
+See [BENCHMARK.md](../BENCHMARK.md#cuda-gpu-modal-t4) for the full table and
+reproduction; explicit overrides remain available for dedicated hosts.
+
+## EC2 (single GPU host)
+
+On an EC2 GPU instance (for example `g4dn.xlarge` for T4/`sm_75` or
+`g5.xlarge` for A10G/`sm_86`) with the NVIDIA driver R580+ and NVIDIA container
+toolkit installed, run the published image directly:
+
+```bash
+docker run --rm --gpus all -p 6379:6379 \
+  -v /srv/emb/models:/models:ro \
+  -v /srv/emb/config.yaml:/etc/emb/config.yaml:ro \
+  elcuervo/emb:cuda-0.5.0
+```
+
+Restrict the instance security group to trusted clients (or put the instance
+behind a private NLB), and enable `password` plus `tls_cert`/`tls_key` in the
+mounted config if traffic crosses an untrusted network. The container listens
+on RESP TCP 6379 only; there is no HTTP `/ping` or `/invocations` endpoint.
 
 ## ECS (EC2 GPU capacity)
 
@@ -187,7 +234,9 @@ real binary against `models/minilm` (requires `pip install modal`, an
 authenticated Modal account, and a payment method for GPU functions). It
 validates provider resolution, architecture inference, reply shape, and batch
 determinism, then reports rough sequential, batched, and concurrent timings
-for CUDA against a same-container CPU baseline. It does not exercise the
+for CUDA against a same-container CPU baseline. `just bench-gpu-sweep T4 3 500`
+runs the interleaved configuration sweep (including the `auto` provider arm);
+both targets use the real CUDA image directly and do not exercise the
 Docker/NVIDIA container runtime or the AWS deployment wrapper.
 
 For a code-level GPU check, run the guarded integration test on a GPU host or

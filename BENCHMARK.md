@@ -4,7 +4,7 @@
 
 Benchmarks use the standard `redis-benchmark` tool which formats positional arguments as RESP commands via `redisFormatCommandArgv`. All results use `EMB minilm hello world` as the benchmark command with `Xenova/all-MiniLM-L6-v2` (dim=384) via ONNX Runtime.
 
-**Hardware:** Apple M4, 24 GB RAM, macOS Sequoia 26.6.2 (10 CPUs = 4 performance + 6 efficiency). All tables were re-measured on this machine on 2026-10-12; the earlier M1 Pro / 32 GB numbers they replace are preserved in git history.
+**Hardware:** Apple M4, 24 GB RAM, macOS Sequoia 26.6.2 (10 CPUs = 4 performance + 6 efficiency). All tables were re-measured on this machine on 2026-10-12; the earlier M1 Pro / 32 GB numbers they replace are preserved in git history. The [CUDA GPU (Modal T4)](#cuda-gpu-modal-t4) section below is a separate shared-host first-look on a Tesla T4, not a continuation of these Apple M4 results.
 
 **CPU partition:** every result set below is measured under a fixed partition of the
 machine's CPUs. The **app partition** hosts the emb server (bounded by `GOMAXPROCS` +
@@ -812,6 +812,81 @@ and is a close approximation for iteration — the harness tags results with
 All harness tooling (Go build, redis-benchmark, redis-cli, ruby) runs inside
 `nix develop`; Docker is the only host-level dependency (used solely to emulate
 the Fargate CPU/memory quota).
+
+## CUDA GPU (Modal T4)
+
+This is a first-look GPU comparison, not a qualified performance-reference run:
+the host is a shared Modal container, so absolute numbers are not comparable
+across hosts or runs. Measured **2026-12-17** on Modal `T4`:
+
+- GPU: NVIDIA Tesla T4, compute capability `7.5` (`sm_75`), 15,360 MiB VRAM,
+  driver `620.70.10`
+- Container: Linux gVisor x86_64, 17 vCPU; ONNX Runtime 1.27.1 GPU package on
+  CUDA 13.0.2 / cuDNN 9; `emb` built by `Dockerfile.cuda`
+- Model: `Xenova/all-MiniLM-L6-v2` (`model.onnx`, dim 384, fp32, `pooling:
+  mean`, `normalize: true`, `max_length: 128`), reply cache disabled
+- Method: `just bench-gpu-sweep T4 3 500` — three interleaved rounds, 500
+  requests per arm, median per arm. Sequential = one `EMB minilm "hello world"`
+  `BLOB` call per request; batch-8 = one `EMB` with eight texts; concurrent-4 /
+  concurrent-16 = four/sixteen independent RESP clients issuing sequential
+  `EMB` calls. CUDA and CPU use the same container and model files.
+
+Defaults validated by the sweep: CUDA resolves `execution_provider_resolved:
+cuda`, `execution_provider_reason: cuda available on device 0 (arch sm_75)`,
+`batch_determinism: passed`, tolerance `1e-4`, max solo-vs-batch drift `0.0`.
+The `auto` provider resolves to the same CUDA provider and architecture on the
+T4 without an explicit provider override.
+
+### CUDA vs CPU (defaults)
+
+| Workload | CPU baseline (17 vCPU) | CUDA (T4) | CUDA / CPU |
+|---|---:|---:|---:|
+| Sequential p50 / p99 | `4.01 / 4.71 ms` | `1.33 / 1.86 ms` | ~3.0× / 2.5× |
+| Sequential throughput | `248 req/s` | `698 req/s` | **2.8×** |
+| Batch-8 p50 / throughput | `8.96 ms / 909 texts/s` | `1.68 ms / 4,729 texts/s` | **5.2×** |
+| Concurrent-4 p50 / throughput | `8.68 ms / 442 req/s` | `2.06 ms / 1,848 req/s` | **4.2×** |
+| Concurrent-16 p50 / throughput | `16.74 ms / 936 req/s` | `2.25 ms / 6,235 req/s` | **6.7×** |
+
+The CPU baseline is the server's default `cpu_budget: auto` layout (one session,
+15 intra-op threads) in the same Modal container. Batching is on by default on
+both providers (`timeout: 1`, `max_batch: 32`, `max_batch_tokens: 16384`); with
+CUDA batching off (`batching.timeout: 0`), batch-8 throughput falls from ~4,729
+to ~849 texts/s and concurrent-16 from ~6,235 to ~887 req/s, so the default
+1 ms batching window is the important CUDA setting.
+
+### CUDA configuration sweep (T4, 3 interleaved rounds × 500 requests)
+
+| Arm | Sequential p50 | Sequential req/s | Batch-8 p50 | Batch-8 texts/s | Concurrent-4 req/s | Concurrent-16 req/s |
+|---|---:|---:|---:|---:|---:|---:|
+| `cpu-default` | 4.01 ms | 248 | 8.96 ms | 909 | 442 | 936 |
+| `cuda-auto` | 1.43 ms | 647 | 1.77 ms | 4,475 | 1,652 | 5,339 |
+| `cuda-default` | 1.33 ms | 698 | 1.68 ms | 4,729 | 1,848 | 6,235 |
+| `cuda-intra1` | 1.47 ms | 644 | 1.76 ms | 4,426 | 1,737 | 5,776 |
+| `cuda-intra4` | 1.46 ms | 658 | 1.79 ms | 4,256 | 1,595 | 5,778 |
+| `cuda-intra8` | 1.46 ms | 644 | 1.75 ms | 4,423 | 1,747 | 6,013 |
+| `cuda-tokenize8` | 1.38 ms | 667 | 1.78 ms | 4,418 | 1,688 | 5,684 |
+| `cuda-intra8-tokenize8` | 1.38 ms | 660 | 1.73 ms | 4,413 | 1,738 | 5,683 |
+| `cuda-intra8-tokenize8-spin-off` | 1.48 ms | 638 | 1.76 ms | 4,409 | 1,608 | 5,581 |
+| `cuda-batch-off` | 1.48 ms | 657 | 9.45 ms | 849 | 886 | 887 |
+
+Changing `intra_op_threads`, `tokenize_workers`, or `allow_spinning` moved
+single-request numbers within the shared-host noise band and did not improve
+all workloads together; the default CUDA layout (one session, `intra_op_threads`
+defaulting to cores−2, `tokenize_workers` defaulting to `min(4, cores)`,
+batching on, ORT default spinning) is retained. Explicit overrides remain
+available for tuning a dedicated host.
+
+Reproduce (requires Modal CLI, authenticated workspace, and a payment method
+for GPU functions; `just bench-gpu-sweep` uses T4 by default):
+
+```bash
+just bench-gpu-modal T4           # smoke + CUDA-vs-CPU summary
+just bench-gpu-sweep T4 3 500      # configuration sweep (GPU parameter, rounds, requests)
+```
+
+The Modal path runs the real `Dockerfile.cuda` image directly on the GPU; it
+does not exercise Docker's NVIDIA container runtime or the AWS deployment
+wrapper. Use `scripts/gpu-smoke.sh` on a GPU host for that boundary.
 
 ## Reproduce
 

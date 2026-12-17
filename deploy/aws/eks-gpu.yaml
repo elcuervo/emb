@@ -3,7 +3,7 @@
 # NVIDIA device plugin and NVIDIA container runtime configured. The image
 # exposes RESP over TCP on 6379; there is no HTTP inference endpoint.
 #
-# Replace 123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-v0.5.0 and the
+# Replace 123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-0.5.0 and the
 # volume references with your own. The config directory must contain config.yaml
 # (models point at files under /models).
 apiVersion: v1
@@ -63,7 +63,7 @@ spec:
           effect: NoSchedule
       containers:
         - name: emb
-          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-v0.5.0
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/emb:cuda-0.5.0
           args: ["-config", "/etc/emb/config.yaml"]
           ports:
             - name: resp

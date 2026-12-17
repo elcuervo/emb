@@ -25,14 +25,24 @@ changelog is [gems/emb/CHANGELOG.md](gems/emb/CHANGELOG.md).
   `text_model.onnx` + `vision_model.onnx`); preprocessing metadata resolves
   beside the image graph and the image branch uses the model's resolved
   provider.
-- CUDA server image (`Dockerfile.cuda`, linux/amd64) built from the pinned
-  `Microsoft.ML.OnnxRuntime.Gpu` package and CUDA/cuDNN runtime base, CI build
-  coverage (`cuda-image` job), `just docker-cuda`, a guarded
-  `scripts/gpu-smoke.sh`, AWS ECS/EKS fixtures under `deploy/aws/`, and
-  `docs/aws-gpu-deployment.md` (RESP over TCP; SageMaker endpoints need a
-  separate HTTP adapter).
-- CLI flags `-model-execution-provider`, `-model-cuda-device-id`,
-  `-model-batch-determinism-tolerance`, and `-model-image-onnx`.
+ - CUDA server image (`Dockerfile.cuda`, linux/amd64) built from the pinned
+   `Microsoft.ML.OnnxRuntime.Gpu` package and CUDA/cuDNN runtime base, CI build
+   coverage (`cuda-image` job), `just docker-cuda`, a guarded
+   `scripts/gpu-smoke.sh`, AWS ECS/EKS fixtures under `deploy/aws/`, and
+   `docs/aws-gpu-deployment.md` (RESP over TCP; SageMaker endpoints need a
+   separate HTTP adapter). Release builds publish `elcuervo/emb:cuda-<version>`
+   (and `cuda-latest` on stable releases); `just docker-cuda-save` produces a
+   Docker-loadable archive and `just docker-push-cuda` pushes the versioned image.
+ - CLI flags `-model-execution-provider`, `-model-cuda-device-id`,
+   `-model-batch-determinism-tolerance`, and `-model-image-onnx`.
+ - Modal GPU validation and benchmark targets (`bench/gpu/modal_smoke.py`,
+   `just bench-gpu-modal`, `just bench-gpu-sweep`) that build `Dockerfile.cuda`
+   remotely, verify CUDA `auto`/explicit resolution, architecture inference,
+   replies, and batch determinism, and compare CUDA with a same-container CPU
+   baseline. A Modal T4 sweep validated the default CUDA configuration (one
+   session, batching on, `intra_op_threads` cores−2, `tokenize_workers`
+   min(4, cores), ORT default spinning) as best overall; tuning alternatives
+   stayed within shared-host noise.
 
 ### Changed
 
