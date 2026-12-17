@@ -72,7 +72,7 @@ Confirmed surfaces: `EMB`, `EMB.MULTI`, `EMB.IMG`, `EMB.IMGMULTI`,
 
 Constraints and facts future work must preserve:
 
-- **Pre-1.0.** Current version `0.5.0.pre1` (`VERSION`). Interfaces may still move.
+- **Pre-1.0.** Current version `0.5.0.pre2` (`VERSION`). Interfaces may still move.
 - **MIT licensed**, `Copyright (c) 2026 elcuervo`.
 - **Platforms:** macOS (Apple Silicon) and Linux (amd64, arm64).
 - **RESP2 by default**; RESP3 is opt-in via `HELLO 3`. `INFO` stays a bulk string
