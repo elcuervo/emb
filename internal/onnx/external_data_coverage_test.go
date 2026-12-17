@@ -69,11 +69,17 @@ func TestExternalDataLocationsReturnsNilOnMalformedGraph(t *testing.T) {
 	graph = append(graph, attrGraph...)
 	attrSparse := pbBytesField(nil, 1, pbBytesField(nil, 5, pbBytesField(nil, 22, pbBytesField(nil, 1, externalTensorBytes(1, "attr-sparse.data")))))
 	graph = append(graph, attrSparse...)
+	// Unknown protobuf groups inside a sparse Constant attribute must be
+	// skipped without dropping the attribute's external initializer location.
+	group := append(pbTag(nil, 30, 3), pbTag(nil, 30, 4)...)
+	groupedSparse := pbBytesField(nil, 1, pbBytesField(nil, 5, pbBytesField(nil, 22,
+		append(group, pbBytesField(nil, 1, externalTensorBytes(1, "grouped-sparse.data"))...))))
+	graph = append(graph, groupedSparse...)
 	// Ignore non-external data_location.
 	graph = append(graph, pbBytesField(nil, 5, externalTensorBytes(0, "inline.data"))...)
 	got := externalDataLocations(externalModelBytes(graph))
 	slices.Sort(got)
-	want := []string{"attr-graph.data", "attr-sparse.data", "graph.data", "node.data", "sparse.data"}
+	want := []string{"attr-graph.data", "attr-sparse.data", "graph.data", "grouped-sparse.data", "node.data", "sparse.data"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("locations = %v, want %v", got, want)
 	}
@@ -106,6 +112,42 @@ func TestWalkProtobufBranches(t *testing.T) {
 		{"wire5 true", validWire5, always, true},
 		{"wire5 reject", validWire5, never, false},
 		{"wire3 invalid", []byte{0x0b}, always, false},
+		{"wire3 matched group", append(pbTag(nil, 30, 3), pbTag(nil, 30, 4)...), always, true},
+		{"wire3 nested group", append(append(pbTag(nil, 30, 3), append(pbTag(nil, 31, 3), pbTag(nil, 31, 4)...)...), pbTag(nil, 30, 4)...), always, true},
+		{"wire3 mismatched end", append(pbTag(nil, 30, 3), pbTag(nil, 31, 4)...), always, false},
+		{"wire3 malformed group body", append(pbTag(nil, 30, 3), 0x08), always, false},
+		{"wire4 unmatched", pbTag(nil, 30, 4), always, false},
+		{"wire3 group then field", append(append(pbTag(nil, 30, 3), pbTag(nil, 30, 4)...), pbVarintField(nil, 1, 5)...), always, true},
+		{
+			"wire3 group all wire types",
+			append(
+				append(
+					append(
+						append(
+							append(
+								pbTag(nil, 30, 3),
+								pbVarintField(nil, 1, 5)...,
+							),
+							append(pbTag(nil, 2, 1), make([]byte, 8)...)...,
+						),
+						pbBytesField(nil, 3, []byte("x"))...,
+					),
+					append(pbTag(nil, 4, 5), make([]byte, 4)...)...,
+				),
+				pbTag(nil, 30, 4)...,
+			),
+			always,
+			true,
+		},
+		{"wire3 bad tag", append(pbTag(nil, 30, 3), 0x80), always, false},
+		{"wire3 truncated varint field", append(pbTag(nil, 30, 3), 0x08), always, false},
+		{"wire3 truncated fixed64 field", append(pbTag(nil, 30, 3), 0x09), always, false},
+		{"wire3 truncated fixed32 field", append(pbTag(nil, 30, 3), 0x15), always, false},
+		{"wire3 bad length varint", append(pbTag(nil, 30, 3), 0x12, 0x80), always, false},
+		{"wire3 length past group", append(pbTag(nil, 30, 3), 0x12, 0x05, 0x01), always, false},
+		{"wire3 nested bad group", append(pbTag(nil, 30, 3), append(pbTag(nil, 31, 3), 0x08)...), always, false},
+		{"wire3 invalid nested wire", append(pbTag(nil, 30, 3), pbTag(nil, 31, 6)...), always, false},
+		{"wire3 unterminated", pbTag(nil, 30, 3), always, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -113,6 +155,13 @@ func TestWalkProtobufBranches(t *testing.T) {
 				t.Fatalf("pbWalk = %v, want %v", got, tc.want)
 			}
 		})
+	}
+	// A malformed group inside a nested group must fail the walk without
+	// invoking the callback for group contents.
+	called := false
+	malformedGroup := append(append(pbTag(nil, 30, 3), pbTag(nil, 31, 3)...), pbTag(nil, 30, 4)...)
+	if pbWalk(malformedGroup, func(int, int, uint64, []byte) bool { called = true; return true }) || called {
+		t.Fatal("mismatched group did not fail cleanly")
 	}
 	if _, _, ok := pbReadVarint(nil); ok {
 		t.Fatal("empty varint parsed")
@@ -186,6 +235,10 @@ func TestWalkGraphNodeAttributeSparseBranches(t *testing.T) {
 	}
 	if !walkSparseTensorProto(pbBytesField(nil, 2, externalTensorBytes(1, "sparse.data")), &locs) {
 		t.Fatal("valid sparse tensor rejected")
+	}
+	group := append(pbTag(nil, 30, 3), pbTag(nil, 30, 4)...)
+	if !walkSparseTensorProto(append(group, pbBytesField(nil, 1, externalTensorBytes(1, "grouped.data"))...), &locs) {
+		t.Fatal("sparse tensor with unknown group rejected")
 	}
 
 	if walkTensorProto([]byte{0x08}, &locs) {

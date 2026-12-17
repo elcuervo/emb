@@ -187,11 +187,7 @@ func (e *ModelEntry) CPUSettings() (enabled bool, budget, share, threads int, sp
 		if !e.cpuPolicy || e.cpuGate == nil {
 			return false, 0, 0, threads, e.cfg.AllowsSpinning()
 		}
-		spinning = e.cfg.AllowsSpinning()
-		if e.cfg.AllowSpinning == nil {
-			spinning = false
-		}
-		return true, e.cpuBudget, e.cpuThreads, threads, spinning
+		return true, e.cpuBudget, e.cpuThreads, threads, e.cfg.AllowsSpinning()
 	}
 	if !e.cpuPolicy {
 		threads = e.cfg.IntraOpThreads

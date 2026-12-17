@@ -241,11 +241,67 @@ func pbWalk(data []byte, fn func(field, wire int, u uint64, b []byte) bool) bool
 				return false
 			}
 			i += 4
+		case 3:
+			consumed, ok := skipProtoGroup(data[i:], field)
+			if !ok {
+				return false
+			}
+			i += consumed
 		default:
 			return false
 		}
 	}
 	return true
+}
+
+func skipProtoGroup(data []byte, groupField int) (int, bool) {
+	i := 0
+	for i < len(data) {
+		tag, n, ok := pbReadVarint(data[i:])
+		if !ok || tag == 0 {
+			return 0, false
+		}
+		i += n
+		field, wire := int(tag>>3), int(tag&7)
+		switch wire {
+		case 0:
+			_, m, ok := pbReadVarint(data[i:])
+			if !ok {
+				return 0, false
+			}
+			i += m
+		case 1:
+			if len(data)-i < 8 {
+				return 0, false
+			}
+			i += 8
+		case 2:
+			length, m, ok := pbReadVarint(data[i:])
+			if !ok || length > uint64(len(data)-i-m) {
+				return 0, false
+			}
+			i += m + int(length)
+		case 3:
+			consumed, ok := skipProtoGroup(data[i:], field)
+			if !ok {
+				return 0, false
+			}
+			i += consumed
+		case 4:
+			if field != groupField {
+				return 0, false
+			}
+			return i, true
+		case 5:
+			if len(data)-i < 4 {
+				return 0, false
+			}
+			i += 4
+		default:
+			return 0, false
+		}
+	}
+	return 0, false
 }
 
 func pbReadVarint(data []byte) (uint64, int, bool) {

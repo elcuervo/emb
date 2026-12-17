@@ -42,8 +42,8 @@ func TestCUDASessionsRemainInCPUAdmissionGate(t *testing.T) {
 	if err := entry.ensurePool(); err != nil {
 		t.Fatalf("ensurePool: %v", err)
 	}
-	if enabled, budget, share, threads, spinning := entry.CPUSettings(); !enabled || budget != 2 || share != 2 || threads <= 0 || spinning {
-		t.Fatalf("CUDA CPUSettings = enabled=%v budget=%d share=%d threads=%d spinning=%v, want gate enabled without spinning", enabled, budget, share, threads, spinning)
+	if enabled, budget, share, threads, spinning := entry.CPUSettings(); !enabled || budget != 2 || share != 2 || threads <= 0 || !spinning {
+		t.Fatalf("CUDA CPUSettings = enabled=%v budget=%d share=%d threads=%d spinning=%v, want gate enabled with default spinning", enabled, budget, share, threads, spinning)
 	}
 	scripts, err := entry.ScriptResources()
 	if err != nil {
