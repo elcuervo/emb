@@ -84,10 +84,10 @@ sizing VRAM (each session loads its own GPU weights/context). `cuda_device_id`
 selects one GPU per model; for multi-GPU replicas run one process/container per
 GPU (restricting visible devices with `--gpus '"device=N"'` or
 `NVIDIA_VISIBLE_DEVICES`), or configure separate model entries with distinct
-`cuda_device_id`s. CUDA-selected models are outside the process CPU admission
-budget, including CPU nodes the CUDA provider falls back to; use
-`execution_provider: cpu` or a separate process when strict CPU containment is
-required. Batch determinism uses `batch_determinism_tolerance` (default
+`cuda_device_id`s. CUDA-selected models remain inside the process CPU admission
+budget: each run is charged one permit for CPU nodes the CUDA provider falls
+back to, while CPU calibration and policy sizing are skipped. Batch determinism
+uses `batch_determinism_tolerance` (default
 `1e-4` on CUDA, `0` on CPU) and a failed probe still degrades to the unbatched
 path. Boot logs report
 `execution_provider=<resolved> configured=<configured> device=<id> reason=...`;
@@ -146,8 +146,15 @@ Use `deploy/aws/eks-gpu.yaml` as a starting point. The Deployment requests
 startup probe gives synchronous model preload time to finish before liveness
 restarts the container). The model PVC uses `ReadWriteMany` with a read-only
 mount, the mode EFS CSI dynamic provisioning supports. The Service is a
-`LoadBalancer` annotated as an NLB on TCP 6379. Install the NVIDIA device plugin
-on the GPU node group and use an amd64 node pool.
+`LoadBalancer` annotated as an internal NLB on TCP 6379 (both the modern
+`aws-load-balancer-scheme: internal` and legacy `aws-load-balancer-internal:
+"true"` annotations are set so either controller keeps it private); verify the
+created load balancer scheme and security groups before admitting traffic.
+Install the NVIDIA device plugin on the GPU node group and use an amd64 node
+pool. Publish each model generation (graph, external sidecars, preprocessing
+metadata) as an immutable directory and keep the previous generation until
+replicas drain; do not overwrite live graph files in place, and discard a
+snapshot or restart without cache restore if a generation changed underneath it.
 
 ## Health and readiness
 

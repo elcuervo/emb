@@ -3,6 +3,7 @@ package onnx
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -59,25 +60,22 @@ func TestExternalDataLocationsReturnsNilOnMalformedGraph(t *testing.T) {
 		t.Fatalf("malformed graph = %v, want nil", got)
 	}
 	// Valid graph with an external initializer near every container node.
-	node := pbBytesField(nil, 5, pbBytesField(nil, 5, externalTensorBytes(1, "node.data")))
+	node := pbBytesField(nil, 1, pbBytesField(nil, 5, pbBytesField(nil, 5, externalTensorBytes(1, "node.data"))))
 	sparse := pbBytesField(nil, 15, pbBytesField(nil, 1, externalTensorBytes(1, "sparse.data")))
 	graph := append(node, pbBytesField(nil, 5, externalTensorBytes(1, "graph.data"))...)
 	graph = append(graph, sparse...)
-	graph = append(graph, pbBytesField(nil, 6, externalTensorBytes(1, "attr-graph.data"))...)
-	// Attribute field 6 is graph; wrap in node attribute field 5.
-	attrNode := pbBytesField(nil, 5, pbBytesField(nil, 6, graph))
-	graph = append(graph, pbBytesField(nil, 1, attrNode)...)
+	innerGraph := pbBytesField(nil, 5, externalTensorBytes(1, "attr-graph.data"))
+	attrGraph := pbBytesField(nil, 1, pbBytesField(nil, 5, pbBytesField(nil, 6, innerGraph)))
+	graph = append(graph, attrGraph...)
+	attrSparse := pbBytesField(nil, 1, pbBytesField(nil, 5, pbBytesField(nil, 22, pbBytesField(nil, 1, externalTensorBytes(1, "attr-sparse.data")))))
+	graph = append(graph, attrSparse...)
 	// Ignore non-external data_location.
 	graph = append(graph, pbBytesField(nil, 5, externalTensorBytes(0, "inline.data"))...)
 	got := externalDataLocations(externalModelBytes(graph))
-	want := map[string]bool{"node.data": true, "sparse.data": true, "graph.data": true, "attr-graph.data": true}
-	if len(got) != len(want) {
+	slices.Sort(got)
+	want := []string{"attr-graph.data", "attr-sparse.data", "graph.data", "node.data", "sparse.data"}
+	if !slices.Equal(got, want) {
 		t.Fatalf("locations = %v, want %v", got, want)
-	}
-	for _, loc := range got {
-		if !want[loc] {
-			t.Fatalf("unexpected location %q in %v", loc, got)
-		}
 	}
 }
 
@@ -166,6 +164,9 @@ func TestWalkGraphNodeAttributeSparseBranches(t *testing.T) {
 	}
 	if walkAttributeProto(pbBytesField(nil, 6, []byte{0x08}), &locs, 0) {
 		t.Fatal("malformed attr graph accepted")
+	}
+	if walkAttributeProto(pbBytesField(nil, 22, []byte{0x08}), &locs, 0) {
+		t.Fatal("malformed attr sparse tensor accepted")
 	}
 	if !walkAttributeProto(append(pbBytesField(nil, 5, externalTensorBytes(1, "a.data")), pbBytesField(nil, 6, pbBytesField(nil, 5, externalTensorBytes(1, "b.data")))...), &locs, 0) {
 		t.Fatal("valid attr rejected")

@@ -205,8 +205,11 @@ func TestFingerprintIncludesResolvedImagePlanMetadata(t *testing.T) {
 	}
 	writePre(224)
 
-	origOut := imageGraphOutputInfo
-	t.Cleanup(func() { imageGraphOutputInfo = origOut })
+	origIn, origOut := imageGraphInputInfo, imageGraphOutputInfo
+	t.Cleanup(func() { imageGraphInputInfo, imageGraphOutputInfo = origIn, origOut })
+	imageGraphInputInfo = func(string) ([]onnx.InputInfo, error) {
+		return []onnx.InputInfo{{Name: "pixel_values", Rank: 4, Dimensions: []int64{-1, 3, 8, 8}}}, nil
+	}
 	imageGraphOutputInfo = func(string) (map[string]onnx.OutputInfo, error) {
 		return map[string]onnx.OutputInfo{"out": {Name: "out", Rank: 2, Dim: 4}}, nil
 	}
@@ -322,8 +325,11 @@ func TestFingerprintIncludesImageGraphExternalInitializers(t *testing.T) {
 	if err := os.WriteFile(sidecar, []byte("weights-1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	origOut := imageGraphOutputInfo
-	t.Cleanup(func() { imageGraphOutputInfo = origOut })
+	origIn, origOut := imageGraphInputInfo, imageGraphOutputInfo
+	t.Cleanup(func() { imageGraphInputInfo, imageGraphOutputInfo = origIn, origOut })
+	imageGraphInputInfo = func(string) ([]onnx.InputInfo, error) {
+		return []onnx.InputInfo{{Name: "pixel_values", Rank: 4, Dimensions: []int64{-1, 3, 8, 8}}}, nil
+	}
 	imageGraphOutputInfo = func(string) (map[string]onnx.OutputInfo, error) {
 		return map[string]onnx.OutputInfo{"out": {Name: "out", Rank: 2, Dim: 4}}, nil
 	}

@@ -132,6 +132,10 @@ func walkAttributeProto(data []byte, locs *[]string, depth int) bool {
 			if !walkGraphProto(b, locs, depth+1) {
 				ok = false
 			}
+		case 22, 23: // AttributeProto.sparse_tensor / .sparse_tensors
+			if !walkSparseTensorProto(b, locs) {
+				ok = false
+			}
 		}
 		return ok
 	}) {

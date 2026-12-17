@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -162,6 +163,45 @@ func TestSplitSigLIP2ImageGraphAndMetadata(t *testing.T) {
 	}
 }
 
+func TestSplitImageGraphInputNameValidation(t *testing.T) {
+	stubFakeTokenizer(t)
+	onnxPath, tokPath := tempModelFiles(t)
+	vision := filepath.Join(filepath.Dir(onnxPath), "vision.onnx")
+	if err := os.WriteFile(vision, []byte("vision"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origIn, origOut := imageGraphInputInfo, imageGraphOutputInfo
+	t.Cleanup(func() { imageGraphInputInfo, imageGraphOutputInfo = origIn, origOut })
+	var inputErr error
+	imageGraphInputInfo = func(string) ([]onnx.InputInfo, error) {
+		if inputErr != nil {
+			return nil, inputErr
+		}
+		return []onnx.InputInfo{{Name: "pixel_values", Rank: 4, Dimensions: []int64{-1, 3, 8, 8}}}, nil
+	}
+	imageGraphOutputInfo = func(string) (map[string]onnx.OutputInfo, error) {
+		return map[string]onnx.OutputInfo{"out": {Name: "out", Rank: 2, Dim: 4}}, nil
+	}
+	cfg := config.ModelConfig{
+		ONNX: onnxPath, Tokenizer: tokPath, Dim: 4, MaxLength: 16,
+		OutputTensor: "out", Pooling: "mean", ExecutionProvider: "cpu",
+		Image: &config.ImageConfig{
+			ONNX: vision, Input: "wrong_input", Size: 8,
+			Outputs: []config.ImageOutputConfig{{Name: "embedding", Tensor: "out"}},
+		},
+	}
+	if _, err := LoadModel(cfg, "badinput"); err == nil ||
+		!strings.Contains(err.Error(), "image.input") || !strings.Contains(err.Error(), "wrong_input") ||
+		!strings.Contains(err.Error(), "pixel_values") {
+		t.Fatalf("mismatched input err = %v, want wrong_input/pixel_values named", err)
+	}
+	inputErr = errors.New("boom")
+	cfg.Image.Input = "pixel_values"
+	if _, err := LoadModel(cfg, "inputerr"); err == nil || !strings.Contains(err.Error(), "reading input info") {
+		t.Fatalf("input info error = %v, want read failure", err)
+	}
+}
+
 func TestSplitImageGraphFallsBackToTopLevelMetadata(t *testing.T) {
 	stubFakeTokenizer(t)
 	root := t.TempDir()
@@ -187,8 +227,11 @@ func TestSplitImageGraphFallsBackToTopLevelMetadata(t *testing.T) {
 		[]byte(`{"patch_size":16,"num_register_tokens":4}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	origOut := imageGraphOutputInfo
-	t.Cleanup(func() { imageGraphOutputInfo = origOut })
+	origIn, origOut := imageGraphInputInfo, imageGraphOutputInfo
+	t.Cleanup(func() { imageGraphInputInfo, imageGraphOutputInfo = origIn, origOut })
+	imageGraphInputInfo = func(string) ([]onnx.InputInfo, error) {
+		return []onnx.InputInfo{{Name: "pixel_values", Rank: 4, Dimensions: []int64{-1, 3, 224, 224}}}, nil
+	}
 	imageGraphOutputInfo = func(path string) (map[string]onnx.OutputInfo, error) {
 		if path != visionPath {
 			t.Fatalf("image graph metadata read from %q, want %q", path, visionPath)
@@ -252,8 +295,11 @@ func TestSplitImageGraphDimensionMismatchRejected(t *testing.T) {
 	if err := os.WriteFile(visionPath, []byte("vision"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	origOut := imageGraphOutputInfo
-	t.Cleanup(func() { imageGraphOutputInfo = origOut })
+	origIn, origOut := imageGraphInputInfo, imageGraphOutputInfo
+	t.Cleanup(func() { imageGraphInputInfo, imageGraphOutputInfo = origIn, origOut })
+	imageGraphInputInfo = func(string) ([]onnx.InputInfo, error) {
+		return []onnx.InputInfo{{Name: "pixel_values", Rank: 4, Dimensions: []int64{-1, 3, 8, 8}}}, nil
+	}
 	imageGraphOutputInfo = func(string) (map[string]onnx.OutputInfo, error) {
 		return map[string]onnx.OutputInfo{"out": {Name: "out", Rank: 2, Dim: 12}}, nil
 	}

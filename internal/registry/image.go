@@ -515,6 +515,7 @@ func (e *ModelEntry) buildImageResources(numSessions int) (*ImageResources, erro
 	isCUDA := resolvedProvider.Resolved.Provider == onnx.ProviderCUDA
 	providerCfg := resolvedProvider.Resolved
 	cpuPolicy := e.cpuPolicy && !isCUDA
+	admitCPU := e.cpuPolicy && e.cpuGate != nil
 	graphPath := imageGraphPath(cfg)
 	resolved := e.resolveImage()
 	if resolved.err != nil {
@@ -575,8 +576,12 @@ func (e *ModelEntry) buildImageResources(numSessions int) (*ImageResources, erro
 			}
 			return nil, fmt.Errorf("creating image session %d for %q (image graph %q): %w", i, e.Name, graphPath, err)
 		}
-		if cpuPolicy && e.cpuGate != nil {
-			sess = &budgetedNamedSession{NamedSession: sess, gate: e.cpuGate, width: intraThreads}
+		if admitCPU {
+			width := intraThreads
+			if isCUDA {
+				width = 1
+			}
+			sess = &budgetedNamedSession{NamedSession: sess, gate: e.cpuGate, width: width}
 		}
 		sessions = append(sessions, sess)
 	}
@@ -822,6 +827,24 @@ func resolveImageResources(cfg config.ModelConfig, name string) (imageproc.Plan,
 	outInfo, err := imageGraphOutputInfo(graphPath)
 	if err != nil {
 		return imageproc.Plan{}, nil, src, fmt.Errorf("model %q: reading output info for image graph %q: %w", name, graphPath, err)
+	}
+	if cfg.Image.ONNX != "" {
+		inputInfos, err := imageGraphInputInfo(graphPath)
+		if err != nil {
+			return imageproc.Plan{}, nil, src, fmt.Errorf("model %q: reading input info for image graph %q: %w", name, graphPath, err)
+		}
+		inputNames := make([]string, len(inputInfos))
+		hasInput := false
+		for i, in := range inputInfos {
+			inputNames[i] = in.Name
+			if in.Name == plan.Input {
+				hasInput = true
+			}
+		}
+		if !hasInput {
+			return imageproc.Plan{}, nil, src, fmt.Errorf("model %q: image.input %q not found in image graph %q inputs (%s)",
+				name, plan.Input, graphPath, strings.Join(inputNames, ", "))
+		}
 	}
 	outputs, err := resolveImageOutputs(cfg, name, plan.Size, preset, presetSet, outInfo, loadImageModelMetadata(cfg, graphPath))
 	if err != nil {

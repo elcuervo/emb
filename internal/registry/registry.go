@@ -184,7 +184,14 @@ func (e *ModelEntry) CPUSettings() (enabled bool, budget, share, threads int, sp
 		if threads <= 0 {
 			threads = defaultIntraOpThreads()
 		}
-		return false, 0, 0, threads, e.cfg.AllowsSpinning()
+		if !e.cpuPolicy || e.cpuGate == nil {
+			return false, 0, 0, threads, e.cfg.AllowsSpinning()
+		}
+		spinning = e.cfg.AllowsSpinning()
+		if e.cfg.AllowSpinning == nil {
+			spinning = false
+		}
+		return true, e.cpuBudget, e.cpuThreads, threads, spinning
 	}
 	if !e.cpuPolicy {
 		threads = e.cfg.IntraOpThreads
@@ -792,6 +799,7 @@ func (e *ModelEntry) ensurePool() error {
 	isCUDA := resolvedProvider.Resolved.Provider == onnx.ProviderCUDA
 	providerCfg := resolvedProvider.Resolved
 	cpuPolicy := e.cpuPolicy && !isCUDA
+	admitCPU := e.cpuPolicy && e.cpuGate != nil
 	tok, err := e.sharedTokenizer()
 	if err != nil {
 		return fmt.Errorf("loading tokenizer for %q: %w", e.Name, err)
@@ -1004,8 +1012,12 @@ func (e *ModelEntry) ensurePool() error {
 		if err != nil {
 			return nil, err
 		}
-		if cpuPolicy && e.cpuGate != nil {
-			return &budgetedSession{Session: sess, gate: e.cpuGate, width: intraThreads}, nil
+		if admitCPU {
+			width := intraThreads
+			if isCUDA {
+				width = 1
+			}
+			return &budgetedSession{Session: sess, gate: e.cpuGate, width: width}, nil
 		}
 		return sess, nil
 	}
@@ -1078,6 +1090,7 @@ func (e *ModelEntry) openScriptResources() (*ScriptResources, error) {
 	isCUDA := resolvedProvider.Resolved.Provider == onnx.ProviderCUDA
 	providerCfg := resolvedProvider.Resolved
 	cpuPolicy := e.cpuPolicy && !isCUDA
+	admitCPU := e.cpuPolicy && e.cpuGate != nil
 
 	// The tokenizer is shared with the embedding pool, so a model that serves
 	// both EMB and scripts loads exactly one.
@@ -1176,13 +1189,16 @@ func (e *ModelEntry) openScriptResources() (*ScriptResources, error) {
 			}
 			return nil, fmt.Errorf("creating scripted session %d for %q: %w", i, e.Name, err)
 		}
-		if cpuPolicy && e.cpuGate != nil {
+		if admitCPU {
 			// The pool leases one session to at most ScriptCallers() concurrent
 			// callers, so dividing the width charges the session's threads once
 			// in total while they share its pool. Charging the full width per
 			// caller would let the first run take the whole budget and serialise
 			// the callers that script_callers_per_session exists to run together.
-			charge := max(1, (intraThreads+cfg.ScriptCallers()-1)/cfg.ScriptCallers())
+			charge := 1
+			if !isCUDA {
+				charge = max(1, (intraThreads+cfg.ScriptCallers()-1)/cfg.ScriptCallers())
+			}
 			sess = &budgetedNamedSession{NamedSession: sess, gate: e.cpuGate, width: charge}
 		}
 		sessions = append(sessions, sess)

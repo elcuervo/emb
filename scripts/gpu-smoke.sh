@@ -64,34 +64,36 @@ if [ "$ready" != "true" ]; then
   exit 1
 fi
 
-# A unique input avoids a restored-cache hit: EMB must execute an uncached
-# inference, and -e fails the script on a RESP error. EMB.INFO then proves the
-# resolved provider is CUDA rather than a silent CPU fallback.
+# Flush restored cache entries for this disposable smoke container, then send
+# a unique input: EMB must execute an uncached inference, and -e fails the
+# script on a RESP error. EMB.INFO then proves the resolved provider is CUDA
+# rather than a silent CPU fallback.
+redis-cli -e -p 16379 EMB.CACHE.FLUSH "$MODEL_NAME" >/dev/null
 nonce="gpu-smoke-$(date +%s 2>/dev/null || echo 0)-$$"
 reply=$(redis-cli -e --raw -p 16379 EMB "$MODEL_NAME" VALUES "gpu smoke $nonce")
-if [ -z "$reply" ] || ! printf '%s\n' "$reply" | grep -qx 'FLOAT'; then
+if [ -z "$reply" ] || ! grep -qx 'FLOAT' <<< "$reply"; then
   echo "error: EMB did not return a FLOAT VALUES envelope" >&2
   exit 1
 fi
 info=$(redis-cli -e --raw -p 16379 EMB.INFO "$MODEL_NAME")
 echo "$info"
 
-resolved=$(printf '%s\n' "$info" | awk 'c&&c--{print; exit} $0=="execution_provider_resolved"{c=1}')
+resolved=$(awk 'c&&c--{print; exit} $0=="execution_provider_resolved"{c=1}' <<< "$info")
 if [ "$resolved" != "$EXPECT_PROVIDER" ]; then
   echo "error: execution_provider_resolved=${resolved:-<missing>}, want $EXPECT_PROVIDER" >&2
   exit 1
 fi
-dim=$(printf '%s\n' "$info" | awk 'c&&c--{print; exit} $0=="dim"{c=1}')
+dim=$(awk 'c&&c--{print; exit} $0=="dim"{c=1}' <<< "$info")
 if ! [[ "${dim:-}" =~ ^[1-9][0-9]*$ ]]; then
   echo "error: EMB.INFO dim=${dim:-<missing>} is not a positive integer" >&2
   exit 1
 fi
-values=$(printf '%s\n' "$reply" | awk 'f && /^[-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$/{n++} $0=="values"{f=1} END{print n+0}')
+values=$(awk 'f && /^[-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$/{n++} $0=="values"{f=1} END{print n+0}' <<< "$reply")
 if [ "$values" -ne "$dim" ]; then
   echo "error: EMB returned $values value(s), want model dim $dim" >&2
   exit 1
 fi
-if ! printf '%s\n' "$info" | grep -q '^batch_determinism_tolerance$'; then
+if ! grep -q '^batch_determinism_tolerance$' <<< "$info"; then
   echo "error: EMB.INFO is missing batch_determinism_tolerance" >&2
   exit 1
 fi

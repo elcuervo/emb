@@ -233,10 +233,10 @@ image session counts default to one session per model; CPU calibration, CPU
 policy multiplication, and CPU spinning heuristics are skipped, while explicit
 worker counts remain authoritative. Size explicit worker counts against VRAM:
 each session loads its own copy of the model's GPU weights/context. CUDA
-sessions are outside the process CPU admission gate: CPU nodes the CUDA
-provider falls back to execute without drawing `cpu_budget` permits. If strict
-CPU containment across models matters, pin CPU work to `execution_provider:
-cpu` or isolate GPU models in a separate process.
+sessions remain inside the process CPU admission gate: each run is charged one
+`cpu_budget` permit for CPU nodes the CUDA provider falls back to, while
+CPU-derived calibration, policy multiplication, and spinning heuristics stay
+skipped for GPU sizing.
 
 Including `execution_provider`, `cuda_device_id`,
 `batch_determinism_tolerance`, or `image.onnx` (and the graph's external
