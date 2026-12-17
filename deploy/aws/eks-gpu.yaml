@@ -35,6 +35,7 @@ data:
             - {name: embedding, tensor: pooler_output}
         execution_provider: auto
         preload: true
+        image_preload: true
         workers: 1
 ---
 apiVersion: apps/v1
@@ -108,7 +109,10 @@ kind: Service
 metadata:
   name: emb-gpu-nlb
   annotations:
+    # Private NLB; restrict its security group and configure RESP auth/TLS
+    # (see docs/aws-gpu-deployment.md) before exposing it to clients.
     service.beta.kubernetes.io/aws-load-balancer-type: nlb
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
     service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
 spec:
   type: LoadBalancer

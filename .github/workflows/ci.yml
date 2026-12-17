@@ -545,7 +545,7 @@ jobs:
       - name: Smoke the image entrypoint and libraries
         run: |
           docker run --rm emb-cuda:ci -version
-          docker run --rm --entrypoint sh emb-cuda:ci -c 'for lib in /usr/lib/libonnxruntime*.so*; do ldd "$lib" | grep -q "not found" && exit 1; done'
+          docker run --rm --entrypoint sh emb-cuda:ci -c 'for lib in /usr/lib/libonnxruntime*.so*; do missing=$(ldd "$lib" | grep "not found" | grep -v "libcuda.so" || true); if [ -n "$missing" ]; then echo "missing dependency for $lib: $missing" >&2; exit 1; fi; done'
 
       - name: Version drift fails the CUDA build
         run: |

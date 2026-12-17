@@ -36,7 +36,7 @@ func EmbeddingsEqual(a, b []byte, tolerance float64) bool {
 	if bytes.Equal(a, b) {
 		return true
 	}
-	if tolerance <= 0 || len(a) != len(b) || len(a)%4 != 0 {
+	if !(tolerance > 0) || len(a) != len(b) || len(a)%4 != 0 {
 		return false
 	}
 	for i := 0; i < len(a); i += 4 {

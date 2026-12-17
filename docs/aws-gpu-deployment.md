@@ -39,6 +39,11 @@ amd64. The CUDA image is amd64-only.
   ECS GPU-optimized AMI or an AMI carrying the NVIDIA container runtime.
 - Model files and a `config.yaml` on a volume the container can read (`/models`
   and `/etc/emb/config.yaml` below).
+- Network/auth: RESP has no authentication unless `password` is set. The EKS
+  example creates an internal NLB (`aws-load-balancer-scheme: internal`); keep
+  the NLB/instance security groups restricted to trusted clients and mount
+  `password` (and TLS `tls_cert`/`tls_key` for untrusted networks) from a
+  Kubernetes `Secret` or AWS Secrets Manager rather than a ConfigMap.
 
 ## Configuration
 
@@ -61,6 +66,7 @@ models:
     execution_provider: auto   # or cuda
     cuda_device_id: 0
     preload: true
+    image_preload: true
     batching:
       timeout: 1
     image:
@@ -120,6 +126,9 @@ Network Load Balancer (NLB) listener; the ECS service registers tasks in that
 target group. The NLB health check is TCP, and the container health check runs
 the RESP `PING` above. For a ready check that reflects model readiness, watch
 the server's readiness (`EMB.READY` / `EMB.MODELS`) rather than only the port.
+The example uses `networkMode: host`; restrict the instance/security group to
+the NLB only and enable `password`/TLS in the mounted config (or move to
+`awsvpc` with restricted ingress) before exposing the service.
 
 ## EKS (GPU node group)
 

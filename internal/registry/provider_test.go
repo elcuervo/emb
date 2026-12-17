@@ -168,6 +168,10 @@ func TestCUDAPoolDefaultsToOneSessionAndHonorsWorkers(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LoadModel: %v", err)
 			}
+			entry.cpuPolicy = true
+			entry.cpuThreads = 2
+			entry.cpuBudget = 2
+			entry.calibrate = true
 			reg := New()
 			reg.Add("gpu", entry)
 			t.Cleanup(func() { _ = reg.Close() })
@@ -185,6 +189,9 @@ func TestCUDAPoolDefaultsToOneSessionAndHonorsWorkers(t *testing.T) {
 			}
 			if layout, ok := entry.Layout(); !ok || layout.Source != "gpu" || layout.Workers != tc.want {
 				t.Fatalf("layout = %+v ok=%v, want gpu/%d", layout, ok, tc.want)
+			}
+			if enabled, budget, share, threads, spinning := entry.CPUSettings(); enabled || budget != 0 || share != 0 || threads <= 0 || !spinning {
+				t.Fatalf("CUDA CPUSettings = enabled=%v budget=%d share=%d threads=%d spinning=%v, want CPU policy disabled", enabled, budget, share, threads, spinning)
 			}
 		})
 	}

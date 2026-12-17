@@ -608,8 +608,8 @@ func validateModelProvider(name string, m ModelConfig) error {
 	default:
 		return fmt.Errorf("model %q: execution_provider must be auto|cpu|cuda, got %q", name, m.ExecutionProvider)
 	}
-	if m.CUDADeviceID < 0 {
-		return fmt.Errorf("model %q: cuda_device_id must be non-negative, got %d", name, m.CUDADeviceID)
+	if m.CUDADeviceID < 0 || m.CUDADeviceID > math.MaxInt32 {
+		return fmt.Errorf("model %q: cuda_device_id must be between 0 and %d, got %d", name, math.MaxInt32, m.CUDADeviceID)
 	}
 	if m.BatchDeterminismTolerance != nil {
 		t := *m.BatchDeterminismTolerance
@@ -1168,7 +1168,11 @@ func ParseFlags(args []string) (*FlagConfig, error) {
 		return nil
 	})
 	fs.Func("model-cuda-device-id", "", func(s string) error {
-		withModel(func(m *ModelConfig) { m.CUDADeviceID, _ = strconv.Atoi(s) })
+		v, err := strconv.Atoi(s)
+		if err != nil {
+			return fmt.Errorf("parsing -model-cuda-device-id: %w", err)
+		}
+		withModel(func(m *ModelConfig) { m.CUDADeviceID = v })
 		return nil
 	})
 	fs.Func("model-batch-determinism-tolerance", "", func(s string) error {

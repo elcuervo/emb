@@ -483,7 +483,7 @@ env = redis.call(<span class="t-str">"EMB"</span>, <span class="t-str">"minilm"<
         <dt>pad_output</dt>
         <dd>Default <code>false</code>. Pads sequences to <code>max_length</code> with trailing zeros, for legacy implementations that do not pass an attention mask.</dd>
         <dt>workers</dt>
-        <dd>Auto-tuned. Number of worker goroutines.</dd>
+        <dd>Auto-tuned; on CUDA defaults to one session when unset. Number of worker goroutines for the unbatched path.</dd>
         <dt>intra_op_threads</dt>
         <dd>Defaults to <code>cores−2</code> under <code>cpu_budget: off</code>; with the default <code>cpu_budget: auto</code> the process budget and calibration choose it. Set it explicitly to override; an explicit value is never replaced.</dd>
         <dt>inter_op_threads</dt>
@@ -495,7 +495,7 @@ env = redis.call(<span class="t-str">"EMB"</span>, <span class="t-str">"minilm"<
         <dt>batch_determinism_tolerance</dt>
         <dd>Per-element absolute tolerance for comparing embeddings across batch compositions on non-CPU providers: default <code>1e-4</code> on CUDA, always <code>0</code> (byte-exact) on CPU; explicit <code>0</code> restores byte-exactness.</dd>
         <dt>script_workers</dt>
-        <dd>Default <code>1</code> under <code>cpu_budget: auto</code>; legacy auto-tuning under <code>off</code>. Named-tensor sessions for scripted models.</dd>
+        <dd>Default <code>1</code> on CUDA and under <code>cpu_budget: auto</code>; legacy auto-tuning under <code>off</code>. Named-tensor sessions for scripted models.</dd>
         <dt>script_preload</dt>
         <dd>Default <code>false</code>. Warm the scripted session and tokenizer at load time instead of on the first <code>EMB.EVAL</code>.</dd>
         <dt>image / image_preload</dt>

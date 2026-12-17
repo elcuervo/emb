@@ -142,9 +142,9 @@ redis-cli EMB.INFO siglip2
 ```
 
 Both text and image replies must be vectors of the configured dimension (768
-bytes × 4 per float for the default reply format), and `EMB.INFO` reports
-`execution_provider_resolved` (`cuda` on a GPU host with `auto`, or `pending`
-until a lazy model loads).
+floats × 4 bytes per float32, 3072 bytes for the default `BLOB` reply), and
+`EMB.INFO` reports `execution_provider_resolved` (`cuda` when `auto` resolves
+CUDA, `cpu` on fallback, or `pending` until a lazy model loads).
 
 ## Layer one: a call, end to end
 

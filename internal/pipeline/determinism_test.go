@@ -170,6 +170,7 @@ func TestEmbeddingsEqual(t *testing.T) {
 		{"differing infinities", floatsToBytes(inf), floatsToBytes(negInf), 1, false},
 		{"infinity vs finite", floatsToBytes(inf), floatsToBytes(1), 1, false},
 		{"mixed finite and non-finite", floatsToBytes(1, nanA), floatsToBytes(1, 1), 1, false},
+		{"NaN tolerance", floatsToBytes(1), floatsToBytes(2), math.NaN(), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

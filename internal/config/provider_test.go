@@ -64,6 +64,7 @@ func TestExecutionProviderConfigValidation(t *testing.T) {
 		{"negative device", "cuda_device_id: -1", "cuda_device_id"},
 		{"negative tolerance", "batch_determinism_tolerance: -0.1", "batch_determinism_tolerance"},
 		{"nan tolerance", "batch_determinism_tolerance: .nan", "batch_determinism_tolerance"},
+		{"oversized device", "cuda_device_id: 2147483648", "cuda_device_id"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -112,6 +113,9 @@ func TestCLIExecutionProviderDefaultsAndInvalid(t *testing.T) {
 	}
 	if _, err := ParseFlags([]string{"-model", "m", "-model-onnx", "./m.onnx", "-model-cuda-device-id", "-1"}); err == nil || !strings.Contains(err.Error(), "cuda_device_id") {
 		t.Fatalf("negative device err = %v", err)
+	}
+	if _, err := ParseFlags([]string{"-model", "m", "-model-onnx", "./m.onnx", "-model-cuda-device-id", "abc"}); err == nil || !strings.Contains(err.Error(), "model-cuda-device-id") {
+		t.Fatalf("malformed device err = %v", err)
 	}
 	if _, err := ParseFlags([]string{"-model", "m", "-model-onnx", "./m.onnx", "-model-batch-determinism-tolerance", "-0.1"}); err == nil || !strings.Contains(err.Error(), "batch_determinism_tolerance") {
 		t.Fatalf("negative tolerance err = %v", err)

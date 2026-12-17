@@ -179,6 +179,13 @@ func (e *ModelEntry) Embeddable() bool {
 }
 
 func (e *ModelEntry) CPUSettings() (enabled bool, budget, share, threads int, spinning bool) {
+	if e.cudaResolved() {
+		threads = e.cfg.IntraOpThreads
+		if threads <= 0 {
+			threads = defaultIntraOpThreads()
+		}
+		return false, 0, 0, threads, e.cfg.AllowsSpinning()
+	}
 	if !e.cpuPolicy {
 		threads = e.cfg.IntraOpThreads
 		if threads <= 0 {
@@ -352,10 +359,26 @@ func (e *ModelEntry) Fingerprint() (string, error) {
 		// batching, tokenizer workers, ORT threads, and execution mode do not
 		// alter the intended embedding output. The execution provider and
 		// determinism tolerance do: output bits can differ across providers.
-		_, _ = fmt.Fprintf(h, "\x00output=%s\x00dim=%d\x00max_length=%d\x00pooling=%s\x00normalize=%t\x00pad_output=%t\x00quantization=%s\x00execution_provider=%s\x00cuda_device_id=%d\x00batch_determinism_tolerance=%g",
+		// Resolve auto from the probe without mutating ProviderStatus, so the
+		// fingerprint is stable whether it is computed before or after load.
+		configuredProvider := e.cfg.EffectiveExecutionProvider()
+		effectiveProvider := configuredProvider
+		if st := e.providerState.Load(); st != nil && st.err == nil {
+			effectiveProvider = string(st.resolution.Resolved.Provider)
+		} else if configuredProvider == string(onnx.ProviderAuto) {
+			if res, err := onnx.ResolveProvider(configuredProvider, e.cfg.CUDADeviceID, onnx.CUDAProviderAvailable); err == nil {
+				effectiveProvider = string(res.Resolved.Provider)
+			}
+		}
+		effectiveTolerance := config.EffectiveBatchDeterminismTolerance(effectiveProvider, e.cfg.BatchDeterminismTolerance)
+		configuredTolerance := "unset"
+		if e.cfg.BatchDeterminismTolerance != nil {
+			configuredTolerance = fmt.Sprintf("%g", *e.cfg.BatchDeterminismTolerance)
+		}
+		_, _ = fmt.Fprintf(h, "\x00output=%s\x00dim=%d\x00max_length=%d\x00pooling=%s\x00normalize=%t\x00pad_output=%t\x00quantization=%s\x00execution_provider=%s\x00effective_execution_provider=%s\x00cuda_device_id=%d\x00batch_determinism_tolerance=%g\x00batch_determinism_tolerance_configured=%s",
 			e.cfg.OutputTensor, e.Dim, e.cfg.MaxLength, e.cfg.Pooling,
 			e.cfg.Normalize, e.cfg.PadOutput, e.Quantization,
-			e.cfg.EffectiveExecutionProvider(), e.cfg.CUDADeviceID, e.BatchDeterminismTolerance())
+			configuredProvider, effectiveProvider, e.cfg.CUDADeviceID, effectiveTolerance, configuredTolerance)
 		// Image entries ride the same snapshot, so the resolved preprocessing and
 		// output layout belong here too: they decide the bytes an image entry
 		// holds, and a same-graph edit of image.* (or of preprocessor_config.json
@@ -371,12 +394,16 @@ func (e *ModelEntry) Fingerprint() (string, error) {
 					o.Name, o.Tensor, o.Select, o.Start, o.Rows, o.Dim, o.Grid)
 			}
 		}
-		if res := e.ImageRes; res != nil {
+		if res := e.imageResPtr.Load(); res != nil {
 			writeImagePlan(res.Plan, res.Outputs, res.Normalize)
 		} else if e.cfg.Image != nil {
 			if resolved := e.resolveImage(); resolved.err == nil {
 				writeImagePlan(resolved.plan, resolved.outputs, e.cfg.Normalize)
 			}
+		} else if res := e.ImageRes; res != nil {
+			// Test-injected ImageRes for a model without an image block. The
+			// production image path only writes ImageRes when cfg.Image != nil.
+			writeImagePlan(res.Plan, res.Outputs, res.Normalize)
 		}
 		e.fingerprint = hex.EncodeToString(h.Sum(nil))
 	})
@@ -678,6 +705,11 @@ func (e *ModelEntry) resolveProvider() (onnx.ProviderResolution, error) {
 // ProviderStatus reports the configured provider, resolved provider ("cpu",
 // "cuda", or "pending" when the model has not resolved yet), resolution
 // reason, and CUDA device id. It never triggers resolution.
+func (e *ModelEntry) cudaResolved() bool {
+	st := e.providerState.Load()
+	return st != nil && st.err == nil && st.resolution.Resolved.Provider == onnx.ProviderCUDA
+}
+
 func (e *ModelEntry) ProviderStatus() (configured, resolved, reason string, deviceID int) {
 	configured = e.cfg.EffectiveExecutionProvider()
 	deviceID = e.cfg.CUDADeviceID

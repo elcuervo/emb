@@ -44,7 +44,7 @@ cleanup() { docker rm -f "$container" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 docker run -d --name "$container" --gpus all \
-  -p 16379:6379 \
+  -p 127.0.0.1:16379:6379 \
   -v "$MODEL_DIR:/models:ro" \
   -v "$CONFIG:/etc/emb/config.yaml:ro" \
   "$IMAGE" >/dev/null

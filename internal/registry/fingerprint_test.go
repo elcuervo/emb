@@ -237,6 +237,47 @@ func TestFingerprintIncludesResolvedImagePlanMetadata(t *testing.T) {
 	}
 }
 
+func TestFingerprintAutoProviderIsStableAndDoesNotResolveStatus(t *testing.T) {
+	dir := t.TempDir()
+	model := filepath.Join(dir, "model.onnx")
+	tok := filepath.Join(dir, "tokenizer.json")
+	for path, data := range map[string]string{model: "model", tok: "tokenizer"} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.ModelConfig{ONNX: model, Tokenizer: tok, OutputTensor: "out", Dim: 4, MaxLength: 128, Pooling: "mean", Normalize: true, ExecutionProvider: "auto"}
+	origCUDA := onnx.CUDAProviderAvailable
+	t.Cleanup(func() { onnx.CUDAProviderAvailable = origCUDA })
+
+	fp := func(t *testing.T, available bool) (string, *ModelEntry) {
+		t.Helper()
+		onnx.CUDAProviderAvailable = func(int) error {
+			if available {
+				return nil
+			}
+			return fmt.Errorf("no cuda")
+		}
+		e := &ModelEntry{cfg: cfg, Dim: cfg.Dim, Quantization: "fp32"}
+		got, err := e.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got, e
+	}
+	cpuFP, cpuEntry := fp(t, false)
+	if _, resolved, _, _ := cpuEntry.ProviderStatus(); resolved != "pending" {
+		t.Fatalf("fingerprint mutated provider status to %q, want pending", resolved)
+	}
+	cudaFP, _ := fp(t, true)
+	if cpuFP == cudaFP {
+		t.Fatal("auto-resolved CPU and CUDA fingerprints must differ")
+	}
+	if again, _ := fp(t, false); again != cpuFP {
+		t.Fatal("auto CPU fingerprint is not stable across calls")
+	}
+}
+
 func TestFingerprintIsCached(t *testing.T) {
 	dir := t.TempDir()
 	model := filepath.Join(dir, "model.onnx")

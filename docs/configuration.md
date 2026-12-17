@@ -269,7 +269,7 @@ dimension check, cache keys, and output handling stay unchanged. A missing or
 unreadable `image.onnx` fails model load naming the model and path. Check
 pairing with `EMB <model> ...` and `EMB.IMG <model> ...` producing vectors of
 the configured `dim`. A full walkthrough is in
-[Image models](image-models.md#split-textvision-siglip2-exports).
+[Image models](image-models.md#fused-and-split-siglip2-exports).
 
 ### Script entries
 
