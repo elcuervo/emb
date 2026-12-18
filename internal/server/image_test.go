@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -18,6 +19,7 @@ import (
 	"github.com/elcuervo/emb/internal/config"
 	"github.com/elcuervo/emb/internal/imageproc"
 	"github.com/elcuervo/emb/internal/onnx"
+	"github.com/elcuervo/emb/internal/permit"
 	"github.com/elcuervo/emb/internal/registry"
 )
 
@@ -146,6 +148,86 @@ func testImagePlan(size int) imageproc.Plan {
 	}
 }
 
+func TestImageDecodeBudgetCapacity(t *testing.T) {
+	if got := imageDecodeBudgetCapacity(2, 64<<20); got != 16<<20 {
+		t.Fatalf("memory-limited capacity = %d, want %d", got, 16<<20)
+	}
+	if got := imageDecodeBudgetCapacity(2, 0); got != imageDecodeBudgetPerCPU {
+		t.Fatalf("fallback capacity = %d, want %d", got, imageDecodeBudgetPerCPU)
+	}
+}
+
+func TestImageDecodeWeightBounds(t *testing.T) {
+	maxInt := int(^uint(0) >> 1)
+	for _, tc := range []struct {
+		pixels   int64
+		capacity int
+		want     int
+	}{
+		{pixels: 0, capacity: 32, want: 1},
+		{pixels: int64(maxInt/8) + 1, capacity: 32, want: 32},
+		{pixels: 5, capacity: 32, want: 33},
+		{pixels: 5, capacity: maxInt, want: 40},
+	} {
+		if got := imageDecodeWeight(tc.pixels, tc.capacity); got != tc.want {
+			t.Errorf("imageDecodeWeight(%d, %d) = %d, want %d", tc.pixels, tc.capacity, got, tc.want)
+		}
+	}
+}
+
+func TestImageDecodeBudgetIsSharedAndBounded(t *testing.T) {
+	srv := &Server{decodeBudget: permit.NewBudget(32)}
+	srv.decodeBudget.SetQueueBound(1)
+	img := solidImagePNG(t, color.NRGBA{R: 1, A: 255})
+
+	hold, err := srv.decodeBudget.AcquireContext(t.Context(), 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := srv.preprocessImage(context.Background(), testImagePlan(4), []byte(img), 4)
+		first <- err
+	}()
+	waitFor(t, func() bool { return srv.decodeBudget.Pressure().Waiters == 1 })
+
+	_, err = srv.preprocessImage(context.Background(), testImagePlan(4), []byte(img), 4)
+	if !errors.Is(err, permit.ErrBusy) {
+		t.Fatalf("second image admission = %v, want bounded-queue refusal", err)
+	}
+	if active, _ := srv.decodeBudget.Stats(); active != 32 {
+		t.Fatalf("active decode weight = %d, want held budget 32", active)
+	}
+	hold()
+	if err := <-first; err != nil {
+		t.Fatalf("queued image preprocessing: %v", err)
+	}
+
+	hold, err = srv.decodeBudget.AcquireContext(t.Context(), 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	canceled := make(chan error, 1)
+	go func() {
+		_, err := srv.preprocessImage(ctx, testImagePlan(4), []byte(img), 4)
+		canceled <- err
+	}()
+	waitFor(t, func() bool { return srv.decodeBudget.Pressure().Waiters == 1 })
+	cancel()
+	if err := <-canceled; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled image admission = %v, want context.Canceled", err)
+	}
+	hold()
+
+	if _, err := srv.preprocessImage(t.Context(), testImagePlan(4), []byte("bad image"), 4); err == nil {
+		t.Fatal("malformed image preprocessing succeeded")
+	}
+	if active, _ := srv.decodeBudget.Stats(); active != 0 {
+		t.Fatalf("decode weight after canceled/error paths = %d, want 0", active)
+	}
+}
+
 // serveImage starts a server with image models imgA/imgB and a text-only model
 // "textonly", returning the address and the fake sessions by model name.
 func serveImage(t *testing.T, cacheConfig string, opts ...Option) (string, *Server, map[string]*fakeImageSession) {
@@ -217,7 +299,7 @@ func imageValueOf(t *testing.T, tok respToken, name string) string {
 	return ""
 }
 
-func solidImagePNG(t *testing.T, c color.Color) string {
+func solidImagePNG(t testing.TB, c color.Color) string {
 	t.Helper()
 	img := image.NewNRGBA(image.Rect(0, 0, 4, 4))
 	for y := 0; y < 4; y++ {
@@ -230,6 +312,34 @@ func solidImagePNG(t *testing.T, c color.Color) string {
 		t.Fatal(err)
 	}
 	return buf.String()
+}
+
+var imageTensorBenchSink []float32
+
+func BenchmarkImageDecodeAdmission(b *testing.B) {
+	data := []byte(solidImagePNG(b, color.NRGBA{R: 1, A: 255}))
+	plan := testImagePlan(4)
+	b.Run("preprocess-only", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			tensor, err := plan.Tensor(data)
+			if err != nil {
+				b.Fatal(err)
+			}
+			imageTensorBenchSink = tensor
+		}
+	})
+	b.Run("shared-budget", func(b *testing.B) {
+		srv := &Server{decodeBudget: permit.NewBudget(256)}
+		b.ReportAllocs()
+		for b.Loop() {
+			tensor, err := srv.preprocessImage(context.Background(), plan, data, 16)
+			if err != nil {
+				b.Fatal(err)
+			}
+			imageTensorBenchSink = tensor
+		}
+	})
 }
 
 // gifWithBinaryComment returns a valid GIF whose bytes contain NUL, 0xFF, CR

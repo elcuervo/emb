@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/elcuervo/emb/internal/resp"
 	"io"
 	"net"
 	"net/http"
@@ -371,7 +372,7 @@ func TestExecReportsStartingThenSucceeds(t *testing.T) {
 	}
 }
 
-func TestExecReconnectsAfterLoss(t *testing.T) {
+func TestExecDoesNotReplayAfterLostConnection(t *testing.T) {
 	f := startFakeEmb(t)
 	b := newTestBridge(t, f.addr(), presets{}, testLimits())
 
@@ -379,8 +380,8 @@ func TestExecReconnectsAfterLoss(t *testing.T) {
 		t.Fatalf("first PING = %+v", env)
 	}
 	f.killConns()
-	if env, _ := mustExec(t, b, []string{"PING"}, 2); env.Text != "PONG" {
-		t.Fatalf("PING after the connection dropped = %+v, want a reconnected PONG", env)
+	if env, _ := mustExec(t, b, []string{"PING"}, 2); env.Code != codeUnavailable {
+		t.Fatalf("PING after the connection dropped = %+v, want unavailable rather than a replay", env)
 	}
 }
 
@@ -801,9 +802,27 @@ func TestGlobalRateBoundRefusesIndependently(t *testing.T) {
 	if err := b.lim.rate("a", time.Now()); err != nil {
 		t.Fatalf("first request refused: %v", err)
 	}
-	err := b.lim.rate("b", time.Now())
-	if err == nil || !strings.Contains(err.Error(), "global rate") {
-		t.Fatalf("second client err = %v, want the global rate limit", err)
+	for i := range 1000 {
+		if err := b.lim.rate("refused-"+strconv.Itoa(i), time.Now()); err == nil || !strings.Contains(err.Error(), "global rate") {
+			t.Fatalf("new client %d err = %v, want global refusal", i, err)
+		}
+	}
+	if len(b.lim.clients) != 1 {
+		t.Fatalf("global refusals grew client map to %d entries, want 1", len(b.lim.clients))
+	}
+}
+
+func TestGlobalRateRefusesExistingClient(t *testing.T) {
+	l := testLimits()
+	l.GlobalRate = 0
+	l.GlobalBurst = 1
+	b := newTestBridge(t, "127.0.0.1:1", presets{}, l)
+	now := time.Now()
+	if err := b.lim.rate("client", now); err != nil {
+		t.Fatalf("first request refused: %v", err)
+	}
+	if err := b.lim.rate("client", now); err == nil || !strings.Contains(err.Error(), "global rate") {
+		t.Fatalf("second request error = %v, want global-rate refusal", err)
 	}
 }
 
@@ -971,6 +990,44 @@ func TestErrorMappingDistinguishesFourConditions(t *testing.T) {
 			t.Fatalf("got %+v (status %d), want timeout/504", env, status)
 		}
 	})
+}
+
+func TestDefaultCommandConcurrencyRejectsFollowerPromptly(t *testing.T) {
+	b := newTestBridge(t, "127.0.0.1:1", presets{}, testLimits())
+	if b.limits.MaxConcurrent != 1 {
+		t.Fatalf("default max concurrency = %d, want 1", b.limits.MaxConcurrent)
+	}
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	real := roundTripFor
+	roundTripFor = func(_ *Bridge, _ []string, _ int) (resp.Reply, time.Duration, error) {
+		select {
+		case started <- struct{}{}:
+			<-release
+		default:
+		}
+		return resp.Reply{Type: '+', Str: "PONG"}, 0, nil
+	}
+	t.Cleanup(func() { roundTripFor = real })
+
+	first := make(chan Envelope, 1)
+	go func() {
+		env, _ := b.Execute([]string{"PING"}, 2, "first")
+		first <- env
+	}()
+	<-started
+	follower, status := b.Execute([]string{"PING"}, 2, "follower")
+	if follower.Code != codeCapacity || status != http.StatusTooManyRequests {
+		t.Fatalf("concurrent follower = %+v/%d, want immediate capacity refusal", follower, status)
+	}
+	close(release)
+	if env := <-first; env.Kind != kindStatus {
+		t.Fatalf("first command = %+v, want successful reply", env)
+	}
+	next, status := b.Execute([]string{"PING"}, 2, "next")
+	if status != http.StatusOK || next.Kind != kindStatus {
+		t.Fatalf("command after slot release = %+v/%d, want success", next, status)
+	}
 }
 
 // --- 3.8 CORS --------------------------------------------------------------

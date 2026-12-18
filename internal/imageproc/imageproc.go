@@ -165,6 +165,10 @@ func (p Plan) Tensor(data []byte) ([]float32, error) {
 	if err != nil {
 		return nil, err
 	}
+	w, h := p.targetSize(img.Bounds().Dx(), img.Bounds().Dy())
+	if w <= 0 || h <= 0 || p.MaxPixels > 0 && int64(w) > p.MaxPixels/int64(h) {
+		return nil, fmt.Errorf("%w: resized image %dx%d exceeds cap of %d pixels", ErrTooLarge, w, h, p.MaxPixels)
+	}
 	return p.TensorFromImage(img), nil
 }
 

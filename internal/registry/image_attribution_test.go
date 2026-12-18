@@ -130,6 +130,88 @@ func TestImageEmbedDispatchWaitAttribution(t *testing.T) {
 	}
 }
 
+type cancelAfterLeaseContext struct{ done chan struct{} }
+
+func (c cancelAfterLeaseContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c cancelAfterLeaseContext) Done() <-chan struct{}       { return c.done }
+func (c cancelAfterLeaseContext) Err() error {
+	select {
+	case <-c.done:
+	default:
+		close(c.done)
+	}
+	return context.Canceled
+}
+func (cancelAfterLeaseContext) Value(any) any { return nil }
+
+func TestImageSessionLeaseRechecksContextAfterAcquiringSession(t *testing.T) {
+	sess := &fakeNamedSession{}
+	res := &ImageResources{Sessions: []onnx.NamedSession{sess}, idle: make(chan onnx.NamedSession, 1)}
+	res.idle <- sess
+
+	ctx := cancelAfterLeaseContext{done: make(chan struct{})}
+	if _, err := res.RunNamed(ctx, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("run after context expiry = %v, want context.Canceled", err)
+	}
+	if sess.calls != 0 {
+		t.Fatalf("runs before cancellation = %d, want 0", sess.calls)
+	}
+	got := <-res.idle
+	if got != sess {
+		t.Fatalf("returned session = %v, want leased session", got)
+	}
+	res.idle <- got
+	if _, err := res.RunNamed(context.Background(), nil); err != nil || sess.calls != 1 {
+		t.Fatalf("run after returning session = %v, calls=%d; want success, 1", err, sess.calls)
+	}
+}
+
+func TestImageSessionLeaseHonorsCancellationAndReusesSession(t *testing.T) {
+	gated := &attributionGatedSession{
+		started: make(chan struct{}, 2),
+		release: make(chan struct{}),
+		outputs: attributionOutputs(),
+	}
+	res := &ImageResources{Sessions: []onnx.NamedSession{gated}, idle: make(chan onnx.NamedSession, 1)}
+	res.idle <- gated
+
+	first := make(chan error, 1)
+	go func() {
+		_, err := res.RunNamed(context.Background(), nil)
+		first <- err
+	}()
+	<-gated.started
+
+	ctx, cancel := context.WithCancel(context.Background())
+	second := make(chan error, 1)
+	launched := make(chan struct{})
+	go func() {
+		close(launched)
+		_, err := res.RunNamed(ctx, nil)
+		second <- err
+	}()
+	<-launched
+	runtime.Gosched()
+	cancel()
+	if err := <-second; !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiting image run = %v, want context.Canceled", err)
+	}
+	if _, _, _, _, _, busy := res.DispatchCounters(); busy != 1 {
+		t.Fatalf("busy sessions after canceled lease = %d, want the first run only", busy)
+	}
+
+	close(gated.release)
+	if err := <-first; err != nil {
+		t.Fatalf("first image run: %v", err)
+	}
+	if _, err := res.RunNamed(context.Background(), nil); err != nil {
+		t.Fatalf("run after releasing session: %v", err)
+	}
+	if _, _, _, _, runs, busy := res.DispatchCounters(); runs != 2 || busy != 0 {
+		t.Fatalf("runs/busy after session reuse = %d/%d, want 2/0", runs, busy)
+	}
+}
+
 // TestImageEmbedAdmissionWaitExcludedFromRun checks that the CPU-gate wait is
 // surfaced as its own phase and subtracted from the run, not folded into it.
 func TestImageEmbedAdmissionWaitExcludedFromRun(t *testing.T) {

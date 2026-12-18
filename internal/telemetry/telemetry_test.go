@@ -750,6 +750,143 @@ func TestExporterThrottlesFailureLogs(t *testing.T) {
 	}
 }
 
+func TestExporterRetainsUndeliveredDeltaUntilSuccess(t *testing.T) {
+	sender := &fakeSender{}
+	snapshots := []Snapshot{
+		withLatency(fixedSnapshot(), "minilm", latencySeries(map[int]int64{1: 1}), 1000),
+		withLatency(fixedSnapshot(), "minilm", latencySeries(map[int]int64{1: 3}), 3000),
+		withLatency(fixedSnapshot(), "minilm", latencySeries(map[int]int64{1: 6}), 6000),
+	}
+	snapshots[0].CacheHits = 7
+	snapshots[1].CacheHits = 9
+	snapshots[2].CacheHits = 12
+	i := 0
+	e := New(testConfig("http://x"), func() Snapshot {
+		cur := snapshots[i]
+		i++
+		return cur
+	}, WithSender(sender))
+	now := time.Unix(100, 0)
+	e.now = func() time.Time {
+		at := now
+		now = now.Add(time.Second)
+		return at
+	}
+
+	e.tick(context.Background())
+	sender.mu.Lock()
+	first := append([]byte(nil), sender.payloads[0]...)
+	sender.err = errors.New("temporary failure")
+	sender.mu.Unlock()
+	for _, rm := range decode(t, first).ResourceMetrics {
+		for _, metric := range rm.ScopeMetrics[0].Metrics {
+			if metric.Sum != nil || metric.Histogram != nil {
+				t.Fatalf("first successful export emitted an unmeasured delta: %s", metric.Name)
+			}
+		}
+	}
+
+	e.tick(context.Background())
+	sender.mu.Lock()
+	sender.err = nil
+	sender.mu.Unlock()
+	e.tick(context.Background())
+	sender.mu.Lock()
+	payloads := append([][]byte(nil), sender.payloads...)
+	sender.mu.Unlock()
+	if len(payloads) != 2 {
+		t.Fatalf("successful payloads = %d, want first and recovered exports", len(payloads))
+	}
+	recovered := decode(t, payloads[1])
+	if got := *findMetric(t, recovered, "emb.cache.hits").Sum.DataPoints[0].AsInt; got != "5" {
+		t.Fatalf("cache-hit delta after recovery = %s, want 5", got)
+	}
+	h := findMetric(t, recovered, histogramDefs[0].name)
+	if h.Histogram == nil || h.Histogram.DataPoints[0].Count != "5" ||
+		h.Histogram.DataPoints[0].Sum == nil || *h.Histogram.DataPoints[0].Sum != 0.005 {
+		t.Fatalf("histogram did not retain failed-interval observations: %+v", h.Histogram)
+	}
+}
+
+func TestExporterDropsCanceledWaitWhenAnotherExportOwnsSlot(t *testing.T) {
+	e := New(testConfig("http://x"), fixedSnapshotFunc, WithSender(&fakeSender{}))
+	e.exporting <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	e.export(ctx)
+	if len(e.exporting) != 1 {
+		t.Fatal("canceled export changed the in-flight slot")
+	}
+}
+
+type serializingSender struct {
+	mu           sync.Mutex
+	calls        int
+	active       int
+	maxActive    int
+	firstStarted chan struct{}
+	releaseFirst chan struct{}
+}
+
+func (s *serializingSender) Send(ctx context.Context, _ []byte, _ map[string]string) error {
+	s.mu.Lock()
+	s.calls++
+	s.active++
+	if s.active > s.maxActive {
+		s.maxActive = s.active
+	}
+	first := s.calls == 1
+	if first {
+		close(s.firstStarted)
+	}
+	s.mu.Unlock()
+	if first {
+		select {
+		case <-s.releaseFirst:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	s.mu.Lock()
+	s.active--
+	s.mu.Unlock()
+	return nil
+}
+
+func TestExporterShutdownSerializesFinalExport(t *testing.T) {
+	sender := &serializingSender{firstStarted: make(chan struct{}), releaseFirst: make(chan struct{})}
+	e := New(testConfig("http://x"), fixedSnapshotFunc, WithSender(sender))
+	tickDone := make(chan struct{})
+	go func() {
+		e.tick(context.Background())
+		close(tickDone)
+	}()
+	<-sender.firstStarted
+	shutdownDone := make(chan struct{})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	go func() {
+		e.Shutdown(ctx)
+		close(shutdownDone)
+	}()
+	close(sender.releaseFirst)
+	select {
+	case <-tickDone:
+	case <-ctx.Done():
+		t.Fatal("periodic export did not finish")
+	}
+	select {
+	case <-shutdownDone:
+	case <-ctx.Done():
+		t.Fatal("shutdown export did not finish")
+	}
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+	if sender.calls != 2 || sender.maxActive != 1 {
+		t.Fatalf("send calls=%d max concurrent=%d, want 2 serialized exports", sender.calls, sender.maxActive)
+	}
+}
+
 func fixedSnapshotFunc() Snapshot { return fixedSnapshot() }
 
 func TestExporterShutdownFlushesWithinDeadline(t *testing.T) {

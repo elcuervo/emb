@@ -1,10 +1,12 @@
 package script
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/elcuervo/emb/internal/imageproc"
 	"github.com/elcuervo/emb/internal/onnx"
@@ -39,7 +41,7 @@ func TestImagePreprocessHostFeedsRun(t *testing.T) {
 		},
 		Image: &ImageHost{
 			Plan: func() (imageproc.Plan, error) { return plan, nil },
-			Preprocess: func(data []byte) ([]float32, error) {
+			Preprocess: func(_ context.Context, data []byte) ([]float32, error) {
 				if string(data) != "fake-image-bytes" {
 					t.Fatalf("preprocess received %q", data)
 				}
@@ -76,9 +78,26 @@ return out.image_embeds.data[1]
 	}
 }
 
+func TestImagePreprocessUsesEvaluationDeadline(t *testing.T) {
+	plan := testImagePlan(1)
+	waited := false
+	hosts := Hosts{Image: &ImageHost{
+		Plan: func() (imageproc.Plan, error) { return plan, nil },
+		Preprocess: func(ctx context.Context, _ []byte) ([]float32, error) {
+			<-ctx.Done()
+			waited = true
+			return nil, ctx.Err()
+		},
+	}}
+	_, err := EvalWithHosts(`return emb.image.preprocess("x")`, nil, nil, hosts, EvalOptions{Deadline: 100 * time.Millisecond})
+	if !errors.Is(err, ErrDeadlineExceeded) || !waited {
+		t.Fatalf("preprocess result = %v, deadline observed=%v; want deadline error", err, waited)
+	}
+}
+
 func TestImageInfoHost(t *testing.T) {
 	plan := testImagePlan(4)
-	hosts := Hosts{Image: &ImageHost{Plan: func() (imageproc.Plan, error) { return plan, nil }, Preprocess: func([]byte) ([]float32, error) { return nil, nil }}}
+	hosts := Hosts{Image: &ImageHost{Plan: func() (imageproc.Plan, error) { return plan, nil }, Preprocess: func(context.Context, []byte) ([]float32, error) { return nil, nil }}}
 	v, err := EvalWithHosts(`local i = emb.image.info(); return i.input .. ":" .. i.size .. ":" .. i.crop .. ":" .. i.resample`, nil, nil, hosts, EvalOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +117,7 @@ func TestImageHostAbsentWithoutImageBlock(t *testing.T) {
 func TestImagePreprocessRespectsCaps(t *testing.T) {
 	plan := testImagePlan(2)
 	plan.MaxBytes = 3
-	hosts := Hosts{Image: &ImageHost{Plan: func() (imageproc.Plan, error) { return plan, nil }, Preprocess: plan.Tensor}}
+	hosts := Hosts{Image: &ImageHost{Plan: func() (imageproc.Plan, error) { return plan, nil }, Preprocess: func(_ context.Context, data []byte) ([]float32, error) { return plan.Tensor(data) }}}
 	_, err := EvalWithHosts(`return emb.image.preprocess("way too long to be an image")`, nil, nil, hosts, EvalOptions{})
 	if err == nil || !strings.Contains(err.Error(), "limit") {
 		t.Fatalf("expected byte-cap error, got %v", err)
@@ -183,7 +202,7 @@ func scriptImageHost(t *testing.T) *ImageHost {
 	t.Helper()
 	return &ImageHost{
 		Plan:       func() (imageproc.Plan, error) { return testImagePlan(2), nil },
-		Preprocess: func([]byte) ([]float32, error) { return nil, nil },
+		Preprocess: func(context.Context, []byte) ([]float32, error) { return nil, nil },
 		Outputs: func() ([]ImageOutputInfo, error) {
 			return []ImageOutputInfo{
 				{Name: "embedding", Tensor: "pooler_output", Select: "none", Rows: 1, Dim: 2},

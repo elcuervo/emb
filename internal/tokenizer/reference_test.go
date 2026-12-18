@@ -16,6 +16,26 @@ func refTokenizer(t *testing.T) *RefTokenizer {
 	return tok
 }
 
+func TestEncodePadOutputUsesLegacyAllOneMask(t *testing.T) {
+	tok, err := NewTokenizer("../../testdata/laya/tokenizer/tokenizer.json", true)
+	if err != nil {
+		t.Fatalf("loading test tokenizer: %v", err)
+	}
+	defer tok.Close()
+	ids, mask, err := tok.Encode("hello", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 16 || len(mask) != 16 {
+		t.Fatalf("padded lengths = %d/%d, want 16/16", len(ids), len(mask))
+	}
+	for i, v := range mask {
+		if v != 1 {
+			t.Fatalf("legacy attention mask[%d] = %d, want 1", i, v)
+		}
+	}
+}
+
 // assertWordIDs checks every subword maps to a word index in range, word
 // indices never go backwards, and the given (start, end) sub-ranges map to the
 // expected word indices.

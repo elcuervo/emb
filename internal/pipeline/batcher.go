@@ -167,24 +167,14 @@ func (b *Batcher) run() {
 		if timer == nil {
 			return
 		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
+		timer.Stop()
 		timerC = nil
 	}
 	armTimer := func(d time.Duration) {
 		if timer == nil {
 			timer = time.NewTimer(d)
 		} else {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
+			timer.Stop()
 			timer.Reset(d)
 		}
 		timerC = timer.C
@@ -282,6 +272,15 @@ func (b *Batcher) run() {
 		batch = append(batch, it)
 		budget += it.tokens
 	}
+	// A request is indivisible; hand it to the next run instead of exceeding a
+	// non-empty batch's token budget.
+	appendReady := func(it batchItem) {
+		if b.maxBatchTokens > 0 && len(batch) > 0 &&
+			(budget >= b.maxBatchTokens || it.tokens > b.maxBatchTokens-budget) {
+			flush()
+		}
+		appendItem(it)
+	}
 
 	// With dedicated tokenizer producers, the run loop must never pull raw
 	// requests itself: encoding inline here would serialize tokenization into
@@ -303,7 +302,7 @@ func (b *Batcher) run() {
 				req.Result <- Response{Err: err}
 				return true
 			}
-			appendItem(batchItem{req: req, encs: encs, tokens: toks})
+			appendReady(batchItem{req: req, encs: encs, tokens: toks})
 			return true
 		case tr := <-b.workChan:
 			if tr.err != nil {
@@ -311,7 +310,7 @@ func (b *Batcher) run() {
 				tr.req.Result <- Response{Err: tr.err}
 				return true
 			}
-			appendItem(batchItem{req: tr.req, encs: tr.encs, tokens: tr.tokens})
+			appendReady(batchItem{req: tr.req, encs: tr.encs, tokens: tr.tokens})
 			return true
 		default:
 			return false
@@ -319,7 +318,7 @@ func (b *Batcher) run() {
 	}
 
 	enqueue := func(it batchItem) {
-		appendItem(it)
+		appendReady(it)
 		for len(batch) < b.maxBatch &&
 			(b.maxBatchTokens <= 0 || budget < b.maxBatchTokens) &&
 			tryAppendOne() {

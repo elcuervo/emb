@@ -1,6 +1,7 @@
 package script
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -94,7 +95,7 @@ func TestHostSurfaceIsComplete(t *testing.T) {
 		EncodePair:         func(string, string, int) ([]int64, []int64, [][2]int, int, error) { return nil, nil, nil, 0, nil },
 		EncodePretokenized: func([]string, int) ([]int64, []int64, error) { return nil, nil, nil },
 		Image: &ImageHost{
-			Preprocess: func([]byte) ([]float32, error) { return nil, nil },
+			Preprocess: func(context.Context, []byte) ([]float32, error) { return nil, nil },
 			Embed:      func([][]byte, []string) ([]map[string][]byte, error) { return nil, nil },
 		},
 	}

@@ -18,24 +18,37 @@ import (
 // fakeUpstream is a scripted wire client: every operation can be made to fail
 // so the bridge's connection-failure branches run without a real socket.
 type fakeUpstream struct {
-	ensureErr error
-	helloErr  error
-	writeErr  error
-	flushErr  error
-	readErr   error
-	reply     resp.Reply
-	closed    bool
+	ensureErr   error
+	ensureErrs  []error
+	ensureCalls int
+	helloErr    error
+	writeErr    error
+	flushErr    error
+	readErr     error
+	reply       resp.Reply
+	writes      int
+	reads       int
+	closed      bool
 }
 
-func (f *fakeUpstream) EnsureConn() (bool, error) { return f.ensureErr == nil, f.ensureErr }
-func (f *fakeUpstream) SetTimeout(time.Duration)  {}
-func (f *fakeUpstream) SetDeadline(time.Time) error {
-	return nil
+func (f *fakeUpstream) EnsureConn() (bool, error) {
+	f.ensureCalls++
+	if f.ensureCalls <= len(f.ensureErrs) {
+		err := f.ensureErrs[f.ensureCalls-1]
+		return err == nil, err
+	}
+	return f.ensureErr == nil, f.ensureErr
 }
-func (f *fakeUpstream) Hello(int) error           { return f.helloErr }
-func (f *fakeUpstream) WriteArgv(...string) error { return f.writeErr }
-func (f *fakeUpstream) Flush() error              { return f.flushErr }
+func (f *fakeUpstream) SetTimeout(time.Duration)    {}
+func (f *fakeUpstream) SetDeadline(time.Time) error { return nil }
+func (f *fakeUpstream) Hello(int) error             { return f.helloErr }
+func (f *fakeUpstream) WriteArgv(...string) error {
+	f.writes++
+	return f.writeErr
+}
+func (f *fakeUpstream) Flush() error { return f.flushErr }
 func (f *fakeUpstream) ReadReply() (resp.Reply, error) {
+	f.reads++
 	return f.reply, f.readErr
 }
 func (f *fakeUpstream) Close() error { f.closed = true; return nil }
@@ -146,6 +159,69 @@ func TestHandleExecRejectsBadRequests(t *testing.T) {
 	})
 }
 
+func TestExecChargesRateBeforeDecodeExactlyOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+	}{
+		{"malformed JSON", "{", http.StatusBadRequest},
+		{"invalid binary shape", `{"args":["PING"],"proto":2,"bin":[0]}`, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limits := testLimits()
+			limits.PerClientRate, limits.PerClientBurst = 0, 1
+			b := newTestBridge(t, "127.0.0.1:1", presets{}, limits)
+			req := httptest.NewRequest(http.MethodPost, "/api/exec", strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			b.handleExec(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("response = %d %q, want %d", rec.Code, rec.Body.String(), tc.want)
+			}
+			client := b.clientKey(req)
+			if got := b.lim.clients[client].tokens; got != 0 {
+				t.Fatalf("malformed request left %v client tokens, want 0", got)
+			}
+			if tc.name == "invalid binary shape" && !strings.Contains(rec.Body.String(), `"code":"refused"`) {
+				t.Fatalf("binary refusal envelope = %q", rec.Body.String())
+			}
+		})
+	}
+
+	t.Run("valid command charges once", func(t *testing.T) {
+		f := startFakeEmb(t)
+		limits := testLimits()
+		limits.PerClientRate, limits.PerClientBurst = 0, 1
+		b := newTestBridge(t, f.addr(), presets{}, limits)
+		req := httptest.NewRequest(http.MethodPost, "/api/exec", strings.NewReader(`{"args":["PING"],"proto":2}`))
+		rec := httptest.NewRecorder()
+		b.handleExec(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("valid command = %d %q", rec.Code, rec.Body.String())
+		}
+		client := b.clientKey(req)
+		if got := b.lim.clients[client].tokens; got != 0 {
+			t.Fatalf("valid command left %v client tokens, want exactly one charge", got)
+		}
+	})
+
+	t.Run("global refusal preserves CORS envelope without allocating key", func(t *testing.T) {
+		limits := testLimits()
+		limits.GlobalRate, limits.GlobalBurst = 0, 0
+		b := newTestBridge(t, "127.0.0.1:1", presets{}, limits, "https://emb.is")
+		req := httptest.NewRequest(http.MethodPost, "/api/exec", strings.NewReader("{"))
+		req.Header.Set("Origin", "https://emb.is")
+		rec := httptest.NewRecorder()
+		b.handleExec(rec, req)
+		if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), `"code":"capacity"`) {
+			t.Fatalf("global refusal = %d %q", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Access-Control-Allow-Origin") != "https://emb.is" || len(b.lim.clients) != 0 {
+			t.Fatalf("global refusal headers/map = %q/%d", rec.Header().Get("Access-Control-Allow-Origin"), len(b.lim.clients))
+		}
+	})
+}
+
 func TestIsBinaryCallShortArgv(t *testing.T) {
 	b := newTestBridge(t, "127.0.0.1:1", presets{}, testLimits())
 	for _, args := range [][]string{{"PING"}, {"EMB.EVSHA", "m", "sha"}} {
@@ -211,7 +287,7 @@ func TestSendFailureBranches(t *testing.T) {
 			if !errors.As(err, &be) || be.code != tc.code {
 				t.Fatalf("send error = %v, want code %q", err, tc.code)
 			}
-			if tc.fake.closed == false && tc.name != "flush" && tc.name != "read timeout" && tc.name != "read lost" {
+			if !tc.fake.closed {
 				t.Fatalf("%s failure did not close the connection", tc.name)
 			}
 		})
@@ -253,6 +329,35 @@ func TestSendFailureBranches(t *testing.T) {
 		}
 		if !b.ready.Load() || !b.everOK.Load() {
 			t.Fatal("a successful send did not mark the upstream ready")
+		}
+	})
+}
+
+func TestRoundTripRetriesOnlyBeforeCommandSend(t *testing.T) {
+	t.Run("idle connection failure retries", func(t *testing.T) {
+		f := &fakeUpstream{
+			ensureErrs: []error{errors.New("stale idle connection"), nil},
+			reply:      resp.Reply{Type: '+', Str: "PONG"},
+		}
+		b := bridgeWithFake(t, f)
+		b.everOK.Store(true)
+		if _, _, err := b.roundTrip([]string{"PING"}, 2); err != nil {
+			t.Fatalf("roundTrip = %v", err)
+		}
+		if f.ensureCalls != 2 || f.writes != 1 {
+			t.Fatalf("pre-send retry calls: ensure=%d writes=%d, want 2/1", f.ensureCalls, f.writes)
+		}
+	})
+
+	t.Run("executed command with lost reply is not replayed", func(t *testing.T) {
+		f := &fakeUpstream{readErr: errors.New("reply lost")}
+		b := bridgeWithFake(t, f)
+		b.everOK.Store(true)
+		if _, _, err := b.roundTrip([]string{"PING"}, 2); err == nil {
+			t.Fatal("lost reply returned success")
+		}
+		if f.writes != 1 || f.reads != 1 || !f.closed {
+			t.Fatalf("ambiguous command calls: writes=%d reads=%d closed=%v, want 1/1/true", f.writes, f.reads, f.closed)
 		}
 	})
 }
@@ -378,21 +483,24 @@ func TestNewRollingFloorsTheSliceCount(t *testing.T) {
 	}
 }
 
-func TestRateSweepsIdleClients(t *testing.T) {
+func TestRateSweepsIdleClientsAtBoundedCadence(t *testing.T) {
 	l := newLimiter(testLimits())
 	now := time.Unix(1000, 0)
-	for i := 0; i <= clientSweepThreshold; i++ {
-		l.clients[string(rune('a'+i%26))+strings.Repeat("x", i)] = &bucket{
-			rate: 1, burst: 1, last: now.Add(-clientIdle - time.Second),
-		}
-	}
+	l.lastClientSweep = now
+	l.clients["idle"] = &bucket{rate: 1, burst: 1, last: now.Add(-clientIdle - time.Second)}
 	l.clients["busy"] = &bucket{rate: 1, burst: 1, last: now}
 
-	if err := l.rate("fresh", now); err != nil {
+	if err := l.rate("fresh", now.Add(time.Second)); err != nil {
+		t.Fatalf("rate before sweep: %v", err)
+	}
+	if _, ok := l.clients["idle"]; !ok {
+		t.Fatal("idle entry was swept before the bounded cadence")
+	}
+	if err := l.rate("next", now.Add(clientSweepInterval)); err != nil {
 		t.Fatalf("rate after sweep: %v", err)
 	}
-	if len(l.clients) != 2 {
-		t.Fatalf("after the sweep %d clients remain, want the busy and fresh ones only", len(l.clients))
+	if _, ok := l.clients["idle"]; ok {
+		t.Fatal("idle entry survived a due sweep")
 	}
 	if _, ok := l.clients["busy"]; !ok {
 		t.Fatal("the sweep dropped a recently active client")

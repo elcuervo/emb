@@ -16,6 +16,7 @@ import (
 	lua "github.com/yuin/gopher-lua"
 
 	"github.com/elcuervo/emb/internal/bounded"
+	"github.com/elcuervo/emb/internal/imageproc"
 	"github.com/elcuervo/emb/internal/onnx"
 	"github.com/elcuervo/emb/internal/registry"
 	"github.com/elcuervo/emb/internal/script"
@@ -441,7 +442,7 @@ func (s *Server) evalScripted(ctx context.Context, model, src, sha string, confi
 		}
 		hosts.Image = &script.ImageHost{
 			Plan: entry.ImagePlan,
-			Preprocess: func(data []byte) ([]float32, error) {
+			Preprocess: func(ctx context.Context, data []byte) ([]float32, error) {
 				// Image declarations are validated at load, so ImagePlan cannot
 				// fail for a registered entry.
 				plan, _ := entry.ImagePlan()
@@ -449,7 +450,14 @@ func (s *Server) evalScripted(ctx context.Context, model, src, sha string, confi
 				// caps so scripts cannot bypass them, exactly like EMB.IMG.
 				plan.MaxBytes = s.maxImageBytes.Load()
 				plan.MaxPixels = s.maxImagePixels.Load()
-				return plan.Tensor(data)
+				cfg, _, err := imageproc.DecodeConfig(data, plan.MaxPixels)
+				var pixels int64
+				if err == nil {
+					pixels = int64(cfg.Width) * int64(cfg.Height)
+				}
+				tensor, err := s.preprocessImage(ctx, plan, data, pixels)
+				noteAdmission(err)
+				return tensor, err
 			},
 			Outputs: func() ([]script.ImageOutputInfo, error) {
 				outs, _ := entry.ImageOutputs()

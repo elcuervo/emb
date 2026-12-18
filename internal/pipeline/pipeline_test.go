@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"testing"
 )
@@ -46,6 +47,35 @@ func TestPadEncodings(t *testing.T) {
 	}
 	if mask[10] != 1 || mask[11] != 1 || mask[12] != 1 || mask[13] != 1 || mask[14] != 1 {
 		t.Fatalf("bad mask for encoding 2")
+	}
+}
+
+func TestPadEncodingsPreservesExplicitMask(t *testing.T) {
+	_, mask, seqLen := PadEncodings([]Encoding{
+		{InputIDs: []int64{10, 20, 30}, AttentionMask: []int64{1, 0, 1}},
+		{InputIDs: []int64{40, 50, 60, 70}, AttentionMask: []int64{1, 1, 1, 1}},
+	})
+	if seqLen != 4 {
+		t.Fatalf("seqLen = %d, want 4", seqLen)
+	}
+	want := []int64{1, 0, 1, 0, 1, 1, 1, 1}
+	for i, got := range mask {
+		if got != want[i] {
+			t.Fatalf("mask = %v, want %v", mask, want)
+		}
+	}
+}
+
+func TestPadEncodingsSynthesizesMaskWhenAbsent(t *testing.T) {
+	ids, mask, _ := PadEncodings([]Encoding{
+		{InputIDs: []int64{10, 20}},
+		{InputIDs: []int64{30}},
+	})
+	if want := []int64{10, 20, 30, 0}; !slices.Equal(ids, want) {
+		t.Fatalf("padded IDs = %v, want %v", ids, want)
+	}
+	if want := []int64{1, 1, 1, 0}; !slices.Equal(mask, want) {
+		t.Fatalf("synthesized mask = %v, want %v", mask, want)
 	}
 }
 

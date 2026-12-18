@@ -215,7 +215,7 @@ func (r *ImageResources) Session() onnx.NamedSession {
 
 // RunNamed runs an inference on the first session that is free. A
 // test-injected pool without an idle channel (idle == nil) falls back to
-// round-robin. ctx bounds the wait at the CPU gate.
+// round-robin; ctx bounds both the session lease and CPU admission waits.
 func (r *ImageResources) RunNamed(ctx context.Context, inputs []onnx.NamedTensor) (map[string]onnx.NamedTensor, error) {
 	out, _, err := r.runTimed(ctx, inputs)
 	return out, err
@@ -232,9 +232,21 @@ func (r *ImageResources) runTimed(ctx context.Context, inputs []onnx.NamedTensor
 		sess = r.Session()
 	} else {
 		waitStart := time.Now()
-		sess = <-r.idle
+		select {
+		case sess = <-r.idle:
+		case <-ctx.Done():
+			timing.DispatchWait = time.Since(waitStart)
+			r.dispatchWaitUs.Add(timing.DispatchWait.Microseconds())
+			return nil, timing, ctx.Err()
+		}
 		timing.DispatchWait = time.Since(waitStart)
 		r.dispatchWaitUs.Add(timing.DispatchWait.Microseconds())
+	}
+	if err := ctx.Err(); err != nil {
+		if r.idle != nil {
+			r.idle <- sess
+		}
+		return nil, timing, err
 	}
 	r.busy.Add(1)
 	runStart := time.Now()

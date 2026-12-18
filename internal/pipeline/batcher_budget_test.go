@@ -122,6 +122,51 @@ func TestBatcherFushesOnTokenBudget(t *testing.T) {
 	}
 }
 
+func TestBatcherCarriesTokenOverflowIntoNextRun(t *testing.T) {
+	sess := &gatedSession{
+		recordingSession: recordingSession{dim: 2},
+		runStarted:       make(chan struct{}, 4),
+		runRelease:       make(chan struct{}, 4),
+	}
+	b := NewBatcher(sess, fakeTok{}, 2, 16, false, "mean", 1000, 10, 5, 0)
+	out := make(chan Response, 3)
+
+	go embedAsync(b, []string{"a"}, out)
+	waitOn(t, sess.runStarted)
+	go embedAsync(b, []string{"abcd"}, out)
+	go embedAsync(b, []string{"wxyz"}, out)
+	waitQueued(t, b, 2)
+	sess.runRelease <- struct{}{}
+	if r := <-out; r.Err != nil || len(r.Embeddings) != 1 {
+		t.Fatalf("first response = %+v", r)
+	}
+	waitOn(t, sess.runStarted)
+	sess.runRelease <- struct{}{}
+	if r := <-out; r.Err != nil || len(r.Embeddings) != 1 {
+		t.Fatalf("overflow-flushed response = %+v", r)
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		_ = b.Close()
+		close(closed)
+	}()
+	waitOn(t, sess.runStarted)
+	sess.runRelease <- struct{}{}
+	<-closed
+	if r := <-out; r.Err != nil || len(r.Embeddings) != 1 {
+		t.Fatalf("carried response = %+v", r)
+	}
+	if len(sess.calls) != 3 {
+		t.Fatalf("runs = %v, want initial request plus separate four-token requests", sess.calls)
+	}
+	for _, call := range sess.calls {
+		if call.batchSize != 1 {
+			t.Fatalf("overflow crossed token budget in run %+v", call)
+		}
+	}
+}
+
 func TestBatcherHonorsMaxBatchBeforeIdleDrain(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -495,6 +540,18 @@ func TestBatcherWindowFlushesAtMaxBatch(t *testing.T) {
 	for range 2 {
 		if resp := <-out; resp.Err != nil {
 			t.Fatalf("embed failed: %v", resp.Err)
+		}
+	}
+}
+
+func BenchmarkBatcherTokenBudgetBoundary(b *testing.B) {
+	session := &recordingSession{dim: 2}
+	batcher := NewBatcher(session, fakeTok{}, 2, 16, false, "mean", 0, 16, 5, 0)
+	b.Cleanup(func() { _ = batcher.Close() })
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := batcher.Embed([]string{"abcd", "efgh"}); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

@@ -109,8 +109,9 @@ type Bridge struct {
 // bridgeError is a legible failure the bridge itself produces, carrying the
 // code that distinguishes it from a command's own error reply.
 type bridgeError struct {
-	code string
-	text string
+	code      string
+	text      string
+	retryable bool
 }
 
 func (e *bridgeError) Error() string { return e.text }
@@ -316,6 +317,11 @@ func (b *Bridge) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, errorEnvelope(codeRefused, "commands are sent with POST"))
 		return
 	}
+	client := b.clientKey(r)
+	if err := b.lim.rate(client, b.now()); err != nil {
+		writeJSON(w, statusFor(codeCapacity), capacityEnvelope(err))
+		return
+	}
 	var req execRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, errorEnvelope(codeRefused, "malformed request: "+err.Error()))
@@ -326,7 +332,7 @@ func (b *Bridge) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, errorEnvelope(codeRefused, err.Error()))
 		return
 	}
-	env, status := b.execute(args, req.Proto, b.clientKey(r), bin)
+	env, status := b.executeCharged(args, req.Proto, client, bin, true)
 	writeJSON(w, status, env)
 }
 
@@ -393,8 +399,11 @@ func (b *Bridge) Execute(args []string, proto int, client string) (Envelope, int
 	return b.execute(args, proto, client, nil)
 }
 
-// execute is Execute with the decoded-binary index set the HTTP path supplies.
 func (b *Bridge) execute(args []string, proto int, client string, bin map[int]bool) (Envelope, int) {
+	return b.executeCharged(args, proto, client, bin, false)
+}
+
+func (b *Bridge) executeCharged(args []string, proto int, client string, bin map[int]bool, rateCharged bool) (Envelope, int) {
 	work, err := b.lim.chargeShape(args, bin)
 	if err != nil {
 		return capacityEnvelope(err), statusFor(codeCapacity)
@@ -405,10 +414,11 @@ func (b *Bridge) execute(args []string, proto int, client string, bin map[int]bo
 	if proto != 3 {
 		proto = 2
 	}
-	// Charging the work happens before the work does, so the ceiling bounds
-	// total CPU rather than merely reporting it afterwards.
-	if err := b.lim.rate(client, b.now()); err != nil {
-		return capacityEnvelope(err), statusFor(codeCapacity)
+	// Charging work before execution bounds total CPU rather than reporting it afterwards.
+	if !rateCharged {
+		if err := b.lim.rate(client, b.now()); err != nil {
+			return capacityEnvelope(err), statusFor(codeCapacity)
+		}
 	}
 	if err := b.lim.charge(work, b.now()); err != nil {
 		return capacityEnvelope(err), statusFor(codeCapacity)
@@ -448,7 +458,7 @@ func (b *Bridge) roundTrip(args []string, proto int) (resp.Reply, time.Duration,
 		return rep, elapsed, nil
 	}
 	var be *bridgeError
-	if errors.As(err, &be) && be.code == codeUnavailable {
+	if errors.As(err, &be) && be.retryable {
 		if rep, elapsed, retryErr := b.send(args, proto, b.limits.Timeout); retryErr == nil {
 			return rep, elapsed, nil
 		}
@@ -463,32 +473,34 @@ func (b *Bridge) roundTrip(args []string, proto int) (resp.Reply, time.Duration,
 func (b *Bridge) send(args []string, proto int, timeout time.Duration) (resp.Reply, time.Duration, error) {
 	if _, err := b.client.EnsureConn(); err != nil {
 		if b.everOK.Load() {
-			return resp.Reply{}, 0, &bridgeError{codeUnavailable, "the sandbox server is unavailable; the machine is being replaced"}
+			return resp.Reply{}, 0, &bridgeError{code: codeUnavailable, text: "the sandbox server is unavailable; the machine is being replaced", retryable: true}
 		}
-		return resp.Reply{}, 0, &bridgeError{codeStarting, "the sandbox is starting; retry in a moment"}
+		return resp.Reply{}, 0, &bridgeError{code: codeStarting, text: "the sandbox is starting; retry in a moment"}
 	}
 	b.client.SetTimeout(timeout)
 	_ = b.client.SetDeadline(b.now().Add(timeout))
 	if err := b.client.Hello(proto); err != nil {
 		_ = b.client.Close()
-		return resp.Reply{}, 0, &bridgeError{codeUnavailable, "could not negotiate the protocol version: " + err.Error()}
+		return resp.Reply{}, 0, &bridgeError{code: codeUnavailable, text: "could not negotiate the protocol version: " + err.Error(), retryable: true}
 	}
 	_ = b.client.SetDeadline(b.now().Add(timeout))
 	started := b.now()
 	if err := b.client.WriteArgv(args...); err != nil {
 		_ = b.client.Close()
-		return resp.Reply{}, 0, &bridgeError{codeUnavailable, "lost the connection to the sandbox server"}
+		return resp.Reply{}, 0, &bridgeError{code: codeUnavailable, text: "lost the connection to the sandbox server"}
 	}
 	if err := b.client.Flush(); err != nil {
-		return resp.Reply{}, 0, &bridgeError{codeUnavailable, "lost the connection to the sandbox server"}
+		_ = b.client.Close()
+		return resp.Reply{}, 0, &bridgeError{code: codeUnavailable, text: "lost the connection to the sandbox server"}
 	}
 	rep, err := b.client.ReadReply()
 	if err != nil {
+		_ = b.client.Close()
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {
-			return resp.Reply{}, 0, &bridgeError{codeTimeout, "the sandbox server did not answer before the deadline"}
+			return resp.Reply{}, 0, &bridgeError{code: codeTimeout, text: "the sandbox server did not answer before the deadline"}
 		}
-		return resp.Reply{}, 0, &bridgeError{codeUnavailable, "lost the connection to the sandbox server"}
+		return resp.Reply{}, 0, &bridgeError{code: codeUnavailable, text: "lost the connection to the sandbox server"}
 	}
 	b.ready.Store(true)
 	b.everOK.Store(true)

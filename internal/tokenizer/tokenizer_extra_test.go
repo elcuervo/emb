@@ -30,12 +30,10 @@ func TestEncodePadsAndRejectsImpossibleBudget(t *testing.T) {
 	if len(ids) != 8 || len(mask) != 8 {
 		t.Fatalf("padded lengths = %d/%d, want 8/8", len(ids), len(mask))
 	}
-	ones := 0
-	for _, m := range mask {
-		ones += int(m)
-	}
-	if ones < 3 || ones == 8 {
-		t.Fatalf("mask = %v, want real tokens followed by padding", mask)
+	for i, m := range mask {
+		if m != 1 {
+			t.Fatalf("legacy attention mask[%d] = %d, want 1", i, m)
+		}
 	}
 	// Two special tokens cannot fit a one-token budget; padding to maxLength
 	// would index past the buffer, so the request is rejected.

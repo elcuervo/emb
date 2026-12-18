@@ -101,6 +101,54 @@ func TestCacheSnapshotValueIsImmutableView(t *testing.T) {
 	}
 }
 
+func TestCacheSnapshotKeepsConcurrentMutationDirty(t *testing.T) {
+	c := NewCache(1 << 20)
+	firstShard := (*c.shards.Load())[0]
+	key := ""
+	for i := range 10_000 {
+		candidate := fmt.Sprintf("snapshot:%d", i)
+		if c.shardFor(candidate) == firstShard {
+			key = candidate
+			break
+		}
+	}
+	if key == "" {
+		t.Fatal("could not find a key in the first cache shard")
+	}
+	c.Set(key, []byte{1})
+
+	captured := make(chan struct{})
+	release := make(chan struct{})
+	c.snapshotAfterFirstShard = func() {
+		close(captured)
+		<-release
+	}
+	result := make(chan CacheSnapshot, 1)
+	go func() { result <- c.Snapshot() }()
+	select {
+	case <-captured:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first shard capture")
+	}
+	c.Set(key, []byte{2})
+	close(release)
+	snapshot := <-result
+
+	coord := &snapshotCoordinator{cache: c}
+	coord.savedOnce.Store(true)
+	coord.lastGen.Store(snapshot.Generation)
+	if !coord.dirty() {
+		t.Fatal("write after shard capture was marked clean")
+	}
+
+	c.snapshotAfterFirstShard = nil
+	clean := c.Snapshot()
+	coord.lastGen.Store(clean.Generation)
+	if coord.dirty() {
+		t.Fatal("unchanged cache remained dirty after a current snapshot")
+	}
+}
+
 func TestCacheLifecycleConcurrent(t *testing.T) {
 	c := NewCache(32 << 10)
 	var wg sync.WaitGroup

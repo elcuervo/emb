@@ -204,11 +204,19 @@ func TestShutdownSavesOnlyDirtyCache(t *testing.T) {
 			File: path, Load: false, SaveOnShutdown: true,
 		}))
 		s.cache.Set("test:dirty", make([]byte, 16))
+		started := make(chan struct{})
 		cancelled := make(chan struct{})
 		s.snapshot.write = func(ctx context.Context, _ string, _ CacheSnapshot, _ map[string]registry.ModelFingerprint, _ int64) (snapshotWriteResult, error) {
+			close(started)
 			<-ctx.Done()
 			close(cancelled)
 			return snapshotWriteResult{}, ctx.Err()
+		}
+		s.snapshot.periodicTick()
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("snapshot writer did not start")
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()

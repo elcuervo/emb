@@ -57,15 +57,16 @@ type cacheShards []*cacheShard
 type Cache struct {
 	// shards is swapped atomically when a restored staging cache is published;
 	// readers keep using the snapshot they loaded, which stays valid.
-	shards     atomic.Pointer[cacheShards]
-	maxBytes   atomic.Int64
-	curBytes   atomic.Int64
-	clock      atomic.Uint64
-	generation atomic.Uint64
-	hits       atomic.Int64
-	misses     atomic.Int64
-	evictions  atomic.Int64
-	byModel    sync.Map // model -> *cacheModelStats
+	shards                  atomic.Pointer[cacheShards]
+	maxBytes                atomic.Int64
+	curBytes                atomic.Int64
+	clock                   atomic.Uint64
+	generation              atomic.Uint64
+	snapshotAfterFirstShard func()
+	hits                    atomic.Int64
+	misses                  atomic.Int64
+	evictions               atomic.Int64
+	byModel                 sync.Map // model -> *cacheModelStats
 
 	flushMu           sync.Mutex
 	flushes           uint64
@@ -495,7 +496,8 @@ func (c *Cache) Snapshot() CacheSnapshot {
 		seq   uint64
 	}
 	var all []sequenced
-	for _, sh := range *shards {
+	generation := c.generation.Load()
+	for i, sh := range *shards {
 		sh.mu.Lock()
 		for elem := sh.ll.Front(); elem != nil; elem = elem.Next() {
 			entry := elem.Value.(*cacheEntry)
@@ -505,6 +507,9 @@ func (c *Cache) Snapshot() CacheSnapshot {
 			})
 		}
 		sh.mu.Unlock()
+		if i == 0 && c.snapshotAfterFirstShard != nil {
+			c.snapshotAfterFirstShard()
+		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].seq > all[j].seq })
 	entries := make([]CacheSnapshotEntry, len(all))
@@ -513,7 +518,7 @@ func (c *Cache) Snapshot() CacheSnapshot {
 	}
 	snapshot := CacheSnapshot{
 		Entries:    entries,
-		Generation: c.generation.Load(),
+		Generation: generation,
 		CurBytes:   c.curBytes.Load(),
 	}
 	snapshot.CaptureDuration = time.Since(start)

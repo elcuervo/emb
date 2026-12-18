@@ -71,6 +71,27 @@ changelog is [gems/emb/CHANGELOG.md](gems/emb/CHANGELOG.md).
   architecture comparison with TEI, Infinity, and vLLM (CPU multi-arch parity;
   CUDA amd64 parity; arm64 CUDA gap pending an aarch64 ONNX Runtime GPU build).
 
+### Fixed
+
+- Bound center-crop resize intermediates by `max_image_pixels`; over-cap images
+  now fail only their result slot. Concurrent native and scripted image
+  preprocessing share a bounded, CPU/memory-derived decode budget, and
+  multi-output cache lookups hash each image only once.
+- Preserve explicit attention-mask zeros through batch padding, while keeping
+  `pad_output: true`'s legacy all-one mask. Flush a token batch before an
+  indivisible request would exceed `max_batch_tokens`.
+- Cache snapshots retain dirty mutations that race a shard capture; shutdown
+  waits for an overlapping save and writes a final snapshot only when needed.
+- Cached model graphs repair missing configured tokenizers and graph-recorded
+  external weights individually; transfer failures fail model loading without
+  replacing the existing graph.
+- OTLP exports advance counter and histogram baselines only after successful
+  sends, retaining measurements across reported failures; a failure after endpoint
+  acceptance can cause overlapping delivery, so exactly-once delivery is not guaranteed.
+- Sandbox HTTP admission charges before body decoding, refuses immediately at
+  capacity, serializes commands with one default slot, and never replays
+  ambiguous writes or lost replies.
+
 ## [0.5.0.pre1] - 2026-11-30
 
 ### Added

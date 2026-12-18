@@ -173,12 +173,13 @@ func (c *snapshotCoordinator) Save(ctx context.Context) error {
 	if file == "" {
 		return errors.New("cache persistence is disabled (cache_file is empty)")
 	}
+	c.currentMu.Lock()
 	if !c.saving.CompareAndSwap(false, true) {
+		c.currentMu.Unlock()
 		c.addSkipped()
 		return errSnapshotInProgress
 	}
 	done := make(chan struct{})
-	c.currentMu.Lock()
 	c.currentDone = done
 	c.currentMu.Unlock()
 	c.statusMu.Lock()
@@ -248,25 +249,47 @@ func (c *snapshotCoordinator) Shutdown(ctx context.Context, save bool) {
 	c.mu.RLock()
 	enabled := c.file != "" && save
 	c.mu.RUnlock()
-	if enabled && c.dirty() && !c.saving.Load() {
-		_ = c.Save(ctx)
-	}
-	c.currentMu.Lock()
-	done := c.currentDone
-	c.currentMu.Unlock()
-	if done != nil {
-		select {
-		case <-done:
-		case <-ctx.Done():
-			c.stopContext()
-		}
-	}
-	c.stopContext()
+
 	c.stopOnce.Do(func() { close(c.stop) })
 	select {
 	case <-c.done:
 	case <-ctx.Done():
+		c.stopContext()
+		return
 	}
+	waitForSave := func() bool {
+		c.currentMu.Lock()
+		done := c.currentDone
+		saving := c.saving.Load()
+		c.currentMu.Unlock()
+		if !saving {
+			return true
+		}
+		select {
+		case <-done:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	if !waitForSave() {
+		c.stopContext()
+		return
+	}
+	for enabled && c.dirty() {
+		failures := c.Status().Failures
+		err := c.Save(ctx)
+		if err != nil && !errors.Is(err, errSnapshotInProgress) {
+			break
+		}
+		if !waitForSave() {
+			break
+		}
+		if c.Status().Failures != failures {
+			break
+		}
+	}
+	c.stopContext()
 }
 
 func (c *snapshotCoordinator) Close() {
