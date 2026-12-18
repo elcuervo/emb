@@ -29,7 +29,7 @@ When the bridge uses one serialized upstream connection, its default in-flight c
 - **THEN** one rate- and shape-admitted command SHALL be forwarded as before
 
 ### Requirement: Ambiguously sent commands are never replayed automatically
-The bridge SHALL retry a command after a connection failure only if it can establish that the command was not sent to `emb`. After a write, flush, or reply-read failure for which execution is uncertain, the bridge SHALL return an unavailable response without repeating that command. A later visitor request MAY reconnect normally.
+The bridge SHALL retry a command after a connection failure only if it can establish that the command was not sent to `emb`. After a write, flush, or non-timeout reply-read transport failure for which execution is uncertain, the bridge SHALL return an unavailable response without repeating that command. A reply deadline SHALL remain a timeout response. A later visitor request MAY reconnect normally.
 
 #### Scenario: Idle connection dies before command send
 - **WHEN** the bridge detects an idle connection failure before writing the command

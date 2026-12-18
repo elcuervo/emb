@@ -30,14 +30,14 @@ The finding numbers in parentheses match `proposal.md`; complete each group with
 
 ## 5. OTLP delta recovery
 
-- [x] 5.1 (10) Commit exporter `prev`/`prevAt` only after a successful send, including histogram baselines and final shutdown export serialization; verify a fake sender's success/failure/recovery sequence reports all measured changes exactly once, first successful export omits invented sums, and shutdown stays bounded.
-- [x] 5.2 Update the telemetry section of `docs/operations.md` and `CHANGELOG.md` to distinguish discarded failed payloads from retained undelivered measurements; verify the recovery example against the fake-sender test.
+- [x] 5.1 (10) Commit exporter `prev`/`prevAt` only after a successful send, including histogram baselines and final shutdown export serialization; verify a fake sender's success/failure/recovery sequence includes measurements since the prior successful baseline, first successful export omits invented sums, and shutdown stays bounded. A transport failure after endpoint acceptance may cause overlapping delivery; no exactly-once guarantee.
+- [x] 5.2 Update the telemetry section of `docs/operations.md` and `CHANGELOG.md` to distinguish discarded failed payloads from retained undelivered measurements and explain ambiguous delivery; verify recovery semantics against the fake-sender test.
 
 ## 6. Public sandbox admission and reconnection
 
 - [x] 6.1 (5) Rate-limit `/api/exec` before body decoding without double-charging `Bridge.Execute` or valid HTTP commands; verify malformed JSON, invalid binary shapes, global refusal, and valid commands spend the right rate/work tokens and preserve CORS/refusal envelopes.
 - [x] 6.2 (11) Set default command concurrency to one while one upstream connection is serialized, preserving configurable limits and nonblocking status probes; verify a gated slow command yields a prompt capacity response to its concurrent follower and the next command succeeds once the slot is free.
-- [x] 6.3 (12) Retry only failures known to occur before command send; close the connection and return unavailable on ambiguous `WriteArgv`, `Flush`, or reply-read errors; verify a fake upstream that executes once then drops its reply is called only once, and a provably pre-send idle failure still reconnects.
+- [x] 6.3 (12) Retry only failures known to occur before command send; close the connection and return unavailable on ambiguous `WriteArgv`, `Flush`, or non-timeout reply-read transport errors; preserve timeout/504 for a reply deadline. Verify a fake upstream that executes once then drops its reply is called only once, a reply timeout maps to 504, and a provably pre-send idle failure still reconnects.
 - [x] 6.4 (13) Reject new client keys at exhausted global capacity and sweep idle buckets at a bounded cadence, preserving existing-client rate behavior; verify many distinct refused keys do not grow the map, rate precedence for existing clients, and idle entries expire without a full scan for each request.
 - [x] 6.5 Update sandbox documentation, operator/deployment guidance, and `CHANGELOG.md` for immediate 429s, early malformed-input charging, and unavailable rather than replayed ambiguous commands; verify examples with the local bridge HTTP tests. Note that production `website/repl` changes require a separately approved manual `just sandbox-deploy`.
 

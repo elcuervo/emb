@@ -19,6 +19,35 @@ type fakeCoordinatorTimer struct {
 func (t *fakeCoordinatorTimer) Chan() <-chan time.Time { return t.ch }
 func (t *fakeCoordinatorTimer) Stop() bool             { return true }
 
+type shutdownHookContext struct {
+	context.Context
+	done  chan struct{}
+	calls atomic.Int32
+	hook  func(int32)
+}
+
+func (c *shutdownHookContext) Done() <-chan struct{} {
+	call := c.calls.Add(1)
+	if c.hook != nil {
+		c.hook(call)
+	}
+	return c.done
+}
+
+func (c *shutdownHookContext) Err() error {
+	select {
+	case <-c.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+func stopSnapshotScheduler(c *snapshotCoordinator) {
+	c.stopOnce.Do(func() { close(c.stop) })
+	<-c.done
+}
+
 func TestSnapshotCoordinatorSingleFlightDirtyAndAvailability(t *testing.T) {
 	cache := NewCache(1 << 20)
 	cache.Set("test:before", make([]byte, 16))
@@ -202,6 +231,83 @@ func TestSnapshotShutdownSkipsCleanOverlappingSave(t *testing.T) {
 	if got := writes.Load(); got != 1 {
 		t.Fatalf("shutdown writes = %d, want only the overlapping save", got)
 	}
+}
+
+func TestSnapshotConfigureCoalescesWake(t *testing.T) {
+	c := &snapshotCoordinator{wake: make(chan struct{}, 1)}
+	c.wake <- struct{}{}
+	c.Configure("snapshot", time.Minute, true, 123)
+	if len(c.wake) != 1 || !c.Status().Enabled {
+		t.Fatal("configure did not coalesce a full wake channel")
+	}
+}
+
+func TestSnapshotShutdownHandlesSaveDeadlinesAndDisabledConfig(t *testing.T) {
+	t.Run("deadline waiting for periodic save", func(t *testing.T) {
+		cache := NewCache(1024)
+		cache.Set("dirty", []byte{1})
+		c := newSnapshotCoordinator(cache, registry.New(), PersistenceConfig{File: "snapshot"})
+		started, release := make(chan struct{}), make(chan struct{})
+		c.write = func(context.Context, string, CacheSnapshot, map[string]registry.ModelFingerprint, int64) (snapshotWriteResult, error) {
+			close(started)
+			<-release
+			return snapshotWriteResult{}, nil
+		}
+		c.periodicTick()
+		<-started
+		stopSnapshotScheduler(c)
+		ctx := &shutdownHookContext{Context: context.Background(), done: make(chan struct{})}
+		ctx.hook = func(call int32) {
+			if call == 2 {
+				close(ctx.done)
+			}
+		}
+		c.Shutdown(ctx, true)
+		close(release)
+		<-c.currentDone
+	})
+
+	t.Run("deadline waiting for final save", func(t *testing.T) {
+		cache := NewCache(1024)
+		cache.Set("dirty", []byte{1})
+		c := newSnapshotCoordinator(cache, registry.New(), PersistenceConfig{File: "snapshot"})
+		started, release := make(chan struct{}), make(chan struct{})
+		c.write = func(context.Context, string, CacheSnapshot, map[string]registry.ModelFingerprint, int64) (snapshotWriteResult, error) {
+			close(started)
+			<-release
+			return snapshotWriteResult{}, nil
+		}
+		stopSnapshotScheduler(c)
+		ctx := &shutdownHookContext{Context: context.Background(), done: make(chan struct{})}
+		ctx.hook = func(call int32) {
+			if call == 2 {
+				close(ctx.done)
+			}
+		}
+		c.Shutdown(ctx, true)
+		<-started
+		close(release)
+		<-c.currentDone
+	})
+
+	t.Run("configuration disabled during shutdown", func(t *testing.T) {
+		cache := NewCache(1024)
+		cache.Set("dirty", []byte{1})
+		c := newSnapshotCoordinator(cache, registry.New(), PersistenceConfig{File: "snapshot"})
+		stopSnapshotScheduler(c)
+		ctx := &shutdownHookContext{Context: context.Background(), done: make(chan struct{})}
+		ctx.hook = func(call int32) {
+			if call == 1 {
+				c.mu.Lock()
+				c.file = ""
+				c.mu.Unlock()
+			}
+		}
+		c.Shutdown(ctx, true)
+		if c.Status().Failures != 0 || c.Status().Successes != 0 {
+			t.Fatalf("disabled save status = %+v", c.Status())
+		}
+	})
 }
 
 func TestSnapshotCoordinatorDisabledIsDormant(t *testing.T) {

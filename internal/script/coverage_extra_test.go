@@ -1,6 +1,7 @@
 package script
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -367,8 +368,8 @@ func TestCoverImageHostErrors(t *testing.T) {
 		want  string
 	}{
 		{"preprocess unavailable", `return emb.image.preprocess("x")`, Hosts{Image: &ImageHost{Plan: okPlan}}, "preprocess is unavailable"},
-		{"preprocess plan error", `return emb.image.preprocess("x")`, Hosts{Image: &ImageHost{Plan: badPlan, Preprocess: func([]byte) ([]float32, error) { return nil, nil }}}, "emb.image.preprocess: planboom"},
-		{"preprocess error", `return emb.image.preprocess("x")`, Hosts{Image: &ImageHost{Plan: okPlan, Preprocess: func([]byte) ([]float32, error) { return nil, boom }}}, "emb.image.preprocess: boom"},
+		{"preprocess plan error", `return emb.image.preprocess("x")`, Hosts{Image: &ImageHost{Plan: badPlan, Preprocess: func(context.Context, []byte) ([]float32, error) { return nil, nil }}}, "emb.image.preprocess: planboom"},
+		{"preprocess error", `return emb.image.preprocess("x")`, Hosts{Image: &ImageHost{Plan: okPlan, Preprocess: func(context.Context, []byte) ([]float32, error) { return nil, boom }}}, "emb.image.preprocess: boom"},
 		{"info plan error", `return emb.image.info()`, Hosts{Image: &ImageHost{Plan: badPlan}}, "emb.image.info: planboom"},
 		{"info outputs error", `return emb.image.info()`, Hosts{Image: &ImageHost{Plan: okPlan, Outputs: func() ([]ImageOutputInfo, error) { return nil, boom }}}, "emb.image.info: boom"},
 	} {
@@ -378,7 +379,7 @@ func TestCoverImageHostErrors(t *testing.T) {
 	}
 
 	// The preprocessed tensor is charged against the request budget.
-	big := Hosts{Image: &ImageHost{Plan: okPlan, Preprocess: func([]byte) ([]float32, error) {
+	big := Hosts{Image: &ImageHost{Plan: okPlan, Preprocess: func(context.Context, []byte) ([]float32, error) {
 		return []float32{1, 2}, nil
 	}}}
 	covEvalErr(t, `return emb.image.preprocess("x")`, big, EvalOptions{MaxTensorElements: 1}, "request exceeds")

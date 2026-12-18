@@ -184,9 +184,11 @@ The public `/api/exec` bridge consumes a per-client/global rate token before it
 reads or decodes the request body, so malformed submissions are charged and
 capacity refusals return immediately as HTTP 429. The default command slot is
 one because the upstream RESP connection is serialized; `/api/status` remains a
-nonblocking probe. A command whose write, flush, or reply read fails is reported
-unavailable rather than replayed, because the server may already have executed
-it. Bridge changes are deployed manually with `just sandbox-deploy`; static-site
+nonblocking probe. A command whose write, flush, or non-timeout reply-read
+transport error leaves execution uncertain is reported unavailable rather than
+replayed, because the server may already have executed it. A reply deadline
+remains a timeout (HTTP 504). Bridge changes are deployed manually with
+`just sandbox-deploy`; static-site
 CI does not update `website/repl`.
 `just website-presets-live-check` runs the preset half alone.
 
@@ -338,8 +340,10 @@ settings and the standard `OTEL_*` variables. Counters are sent with delta
 temporality, which is what Datadog's OTLP metrics intake expects.
 
 If a payload fails, it is discarded but the cumulative-counter and histogram
-baselines are not advanced. The next successful export includes the
-undelivered interval once. The final shutdown export serializes behind any
+baselines are not advanced. The next successful export includes measurements
+since the last successful baseline. If the endpoint accepted a payload before
+the failure became visible to the exporter, recovery can overlap that payload;
+delivery is not exactly once. The final shutdown export serializes behind any
 in-flight export and is bounded by the shutdown context.
 
 **Datadog.** Two deployment shapes work:

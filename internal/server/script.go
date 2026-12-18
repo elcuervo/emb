@@ -442,7 +442,7 @@ func (s *Server) evalScripted(ctx context.Context, model, src, sha string, confi
 		}
 		hosts.Image = &script.ImageHost{
 			Plan: entry.ImagePlan,
-			Preprocess: func(data []byte) ([]float32, error) {
+			Preprocess: func(ctx context.Context, data []byte) ([]float32, error) {
 				// Image declarations are validated at load, so ImagePlan cannot
 				// fail for a registered entry.
 				plan, _ := entry.ImagePlan()

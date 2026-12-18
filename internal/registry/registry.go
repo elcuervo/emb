@@ -1232,48 +1232,129 @@ func (e *ModelEntry) openScriptResources() (*ScriptResources, error) {
 // var so tests can serve downloads from a local server.
 var newHubClient = hfhub.New
 
+var mkdirCachedArtifactParent = os.MkdirAll
+var makeCachedArtifactTempDir = os.MkdirTemp
+var publishCachedArtifact = os.Rename
+
 func repairCachedArtifact(client *hfhub.Client, repo, remote, local string) error {
 	if _, err := os.Stat(local); err == nil {
 		return nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("checking %s: %w", local, err)
 	}
-	downloaded, err := client.Download(repo, remote, filepath.Dir(local))
+	if err := mkdirCachedArtifactParent(filepath.Dir(local), 0o755); err != nil {
+		return fmt.Errorf("creating artifact directory for %s: %w", local, err)
+	}
+	tmpDir, err := makeCachedArtifactTempDir(filepath.Dir(local), ".emb-repair-*")
+	if err != nil {
+		return fmt.Errorf("creating repair directory beside %s: %w", local, err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	downloaded, err := client.Download(repo, remote, tmpDir)
 	if err != nil {
 		return err
 	}
-	if downloaded != local {
-		if err := os.Rename(downloaded, local); err != nil {
-			return fmt.Errorf("moving downloaded artifact to %s: %w", local, err)
-		}
+	if err := publishCachedArtifact(downloaded, local); err != nil {
+		return fmt.Errorf("moving downloaded artifact to %s: %w", local, err)
 	}
 	return nil
 }
 
-func repairCachedModel(cfg *config.ModelConfig, dir string, client *hfhub.Client) error {
-	if cfg.Tokenizer != "" {
-		repo := cfg.TokenizerRepo
-		if repo == "" {
-			repo = cfg.ModelRepo
+func repairCachedTokenizer(cfg *config.ModelConfig, dir string, client *hfhub.Client) error {
+	local := cfg.Tokenizer
+	if local == "" && cfg.Image == nil {
+		local = filepath.Join(dir, "tokenizer.json")
+	}
+	if local == "" {
+		return nil
+	}
+	repo := cfg.TokenizerRepo
+	if repo == "" {
+		repo = cfg.ModelRepo
+	}
+	if repo == "" {
+		return nil
+	}
+	candidates := []string{"tokenizer.json"}
+	if cfg.OnnxFile == "" && cfg.TokenizerRepo == "" && cfg.ModelSubfolder != "" {
+		prefix := strings.Trim(cfg.ModelSubfolder, "/") + "/"
+		candidates = []string{prefix + "tokenizer.json", prefix + "tokenizer/tokenizer.json"}
+	}
+	for _, remote := range candidates {
+		err := repairCachedArtifact(client, repo, remote, local)
+		if err == nil {
+			return nil
 		}
-		if err := repairCachedArtifact(client, repo, "tokenizer.json", cfg.Tokenizer); err != nil {
+		if !errors.Is(err, hfhub.ErrNotFound) {
 			return fmt.Errorf("repairing cached tokenizer: %w", err)
 		}
+	}
+	return fmt.Errorf("repairing cached tokenizer: %w", hfhub.ErrNotFound)
+}
+
+func cachedRemoteGraph(cfg *config.ModelConfig, client *hfhub.Client) (string, error) {
+	if cfg.OnnxFile != "" {
+		return filepath.ToSlash(cfg.OnnxFile), nil
+	}
+	files, err := client.ListFiles(cfg.ModelRepo)
+	if err != nil {
+		return "", err
+	}
+	prefix := strings.Trim(cfg.ModelSubfolder, "/")
+	if prefix != "" {
+		prefix += "/"
+	}
+	rel := make([]hfhub.FileInfo, 0, len(files))
+	for _, file := range files {
+		path := file.Path
+		if prefix != "" {
+			var ok bool
+			path, ok = strings.CutPrefix(path, prefix)
+			if !ok {
+				continue
+			}
+		}
+		rel = append(rel, hfhub.FileInfo{Path: path, Size: file.Size})
+	}
+	var selected *hfhub.FileInfo
+	for _, name := range hfhub.QuantizedWeightNames {
+		if filepath.Base(name) == filepath.Base(cfg.ONNX) {
+			selected = client.FindQuantizedONNX(rel)
+			break
+		}
+	}
+	if selected == nil {
+		selected = client.FindONNX(rel)
+	}
+	if selected == nil {
+		return "", fmt.Errorf("no matching ONNX graph in model repository %q", cfg.ModelRepo)
+	}
+	return filepath.ToSlash(filepath.Join(prefix, selected.Path)), nil
+}
+
+func repairCachedModel(cfg *config.ModelConfig, dir string, client *hfhub.Client) error {
+	if err := repairCachedTokenizer(cfg, dir, client); err != nil {
+		return err
 	}
 	files, err := onnx.ExternalDataFiles(cfg.ONNX)
 	if err != nil {
 		return fmt.Errorf("reading cached ONNX graph %s: %w", cfg.ONNX, err)
 	}
-	graph := cfg.OnnxFile
-	if graph == "" {
-		graph = filepath.Base(cfg.ONNX)
-	}
+	graph := ""
 	for _, local := range files {
-		rel, err := filepath.Rel(dir, local)
-		if err != nil {
-			return fmt.Errorf("resolving external data %s: %w", local, err)
+		if _, err := os.Stat(local); err == nil {
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("checking %s: %w", local, err)
 		}
-		remote := filepath.ToSlash(filepath.Join(cfg.ModelSubfolder, filepath.Dir(graph), rel))
+		if graph == "" {
+			graph, err = cachedRemoteGraph(cfg, client)
+			if err != nil {
+				return fmt.Errorf("resolving cached ONNX graph: %w", err)
+			}
+		}
+		rel, _ := filepath.Rel(dir, local)
+		remote := filepath.ToSlash(filepath.Join(filepath.Dir(graph), rel))
 		if err := repairCachedArtifact(client, cfg.ModelRepo, remote, local); err != nil {
 			return fmt.Errorf("repairing cached external data %s: %w", local, err)
 		}

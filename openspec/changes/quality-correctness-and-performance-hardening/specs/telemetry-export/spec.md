@@ -30,6 +30,10 @@ The exporter SHALL NOT block or slow request handling, and SHALL NOT terminate o
 - **THEN** the server SHALL continue serving requests normally
 - **AND** later export attempts SHALL still occur
 
+#### Scenario: Response lost after endpoint acceptance
+- **WHEN** the endpoint accepts a payload but the sender does not receive a successful response
+- **THEN** the exporter SHALL retain the measurements, and a later export MAY overlap the accepted payload; delivery is not exactly once
+
 #### Scenario: Repeated failures are throttled
 - **WHEN** the endpoint fails across many consecutive intervals
 - **THEN** the failure SHALL NOT be logged once per interval
@@ -41,4 +45,4 @@ The exporter SHALL NOT block or slow request handling, and SHALL NOT terminate o
 #### Scenario: Failed histogram interval is recovered
 - **GIVEN** a successfully exported baseline histogram
 - **WHEN** requests complete during a failed export and a later export succeeds
-- **THEN** the later histogram SHALL include the observations since that baseline exactly once
+- **THEN** the later histogram SHALL include observations since that baseline, though a prior send accepted before its failure MAY cause overlap

@@ -148,6 +148,33 @@ func testImagePlan(size int) imageproc.Plan {
 	}
 }
 
+func TestImageDecodeBudgetCapacity(t *testing.T) {
+	if got := imageDecodeBudgetCapacity(2, 64<<20); got != 16<<20 {
+		t.Fatalf("memory-limited capacity = %d, want %d", got, 16<<20)
+	}
+	if got := imageDecodeBudgetCapacity(2, 0); got != imageDecodeBudgetPerCPU {
+		t.Fatalf("fallback capacity = %d, want %d", got, imageDecodeBudgetPerCPU)
+	}
+}
+
+func TestImageDecodeWeightBounds(t *testing.T) {
+	maxInt := int(^uint(0) >> 1)
+	for _, tc := range []struct {
+		pixels   int64
+		capacity int
+		want     int
+	}{
+		{pixels: 0, capacity: 32, want: 1},
+		{pixels: int64(maxInt/8) + 1, capacity: 32, want: 32},
+		{pixels: 5, capacity: 32, want: 33},
+		{pixels: 5, capacity: maxInt, want: 40},
+	} {
+		if got := imageDecodeWeight(tc.pixels, tc.capacity); got != tc.want {
+			t.Errorf("imageDecodeWeight(%d, %d) = %d, want %d", tc.pixels, tc.capacity, got, tc.want)
+		}
+	}
+}
+
 func TestImageDecodeBudgetIsSharedAndBounded(t *testing.T) {
 	srv := &Server{decodeBudget: permit.NewBudget(32)}
 	srv.decodeBudget.SetQueueBound(1)

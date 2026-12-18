@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"testing"
 )
@@ -62,6 +63,19 @@ func TestPadEncodingsPreservesExplicitMask(t *testing.T) {
 		if got != want[i] {
 			t.Fatalf("mask = %v, want %v", mask, want)
 		}
+	}
+}
+
+func TestPadEncodingsSynthesizesMaskWhenAbsent(t *testing.T) {
+	ids, mask, _ := PadEncodings([]Encoding{
+		{InputIDs: []int64{10, 20}},
+		{InputIDs: []int64{30}},
+	})
+	if want := []int64{10, 20, 30, 0}; !slices.Equal(ids, want) {
+		t.Fatalf("padded IDs = %v, want %v", ids, want)
+	}
+	if want := []int64{1, 1, 1, 0}; !slices.Equal(mask, want) {
+		t.Fatalf("synthesized mask = %v, want %v", mask, want)
 	}
 }
 

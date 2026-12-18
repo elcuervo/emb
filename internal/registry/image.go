@@ -242,6 +242,12 @@ func (r *ImageResources) runTimed(ctx context.Context, inputs []onnx.NamedTensor
 		timing.DispatchWait = time.Since(waitStart)
 		r.dispatchWaitUs.Add(timing.DispatchWait.Microseconds())
 	}
+	if err := ctx.Err(); err != nil {
+		if r.idle != nil {
+			r.idle <- sess
+		}
+		return nil, timing, err
+	}
 	r.busy.Add(1)
 	runStart := time.Now()
 	out, waited, err := runNamedAdmitted(ctx, sess, inputs)

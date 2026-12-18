@@ -1,6 +1,7 @@
 package script
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 	"os"
@@ -67,7 +68,7 @@ func TestExampleImageZeroShot(t *testing.T) {
 	textCall := 0
 	hosts := Hosts{
 		EncodePlain: rt.EncodeOffsets,
-		Image: &ImageHost{Plan: func() (imageproc.Plan, error) { return plan, nil }, Preprocess: func(data []byte) ([]float32, error) {
+		Image: &ImageHost{Plan: func() (imageproc.Plan, error) { return plan, nil }, Preprocess: func(_ context.Context, data []byte) ([]float32, error) {
 			if string(data) != "fake-image" {
 				t.Fatalf("preprocess got %q", data)
 			}

@@ -24,7 +24,7 @@ type maskCaptureSession struct{ mask []int64 }
 
 func (s *maskCaptureSession) Run(_, mask []int64, _, _, _ int) ([]float32, error) {
 	s.mask = append([]int64(nil), mask...)
-	return []float32{0, 10, 20}, nil
+	return []float32{0, 8, 20}, nil
 }
 func (*maskCaptureSession) Close() error { return nil }
 

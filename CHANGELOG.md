@@ -86,7 +86,8 @@ changelog is [gems/emb/CHANGELOG.md](gems/emb/CHANGELOG.md).
   external weights individually; transfer failures fail model loading without
   replacing the existing graph.
 - OTLP exports advance counter and histogram baselines only after successful
-  delivery, so failed payloads are retried as deltas on the next successful send.
+  sends, retaining measurements across reported failures; a failure after endpoint
+  acceptance can cause overlapping delivery, so exactly-once delivery is not guaranteed.
 - Sandbox HTTP admission charges before body decoding, refuses immediately at
   capacity, serializes commands with one default slot, and never replays
   ambiguous writes or lost replies.

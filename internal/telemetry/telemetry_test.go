@@ -808,6 +808,17 @@ func TestExporterRetainsUndeliveredDeltaUntilSuccess(t *testing.T) {
 	}
 }
 
+func TestExporterDropsCanceledWaitWhenAnotherExportOwnsSlot(t *testing.T) {
+	e := New(testConfig("http://x"), fixedSnapshotFunc, WithSender(&fakeSender{}))
+	e.exporting <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	e.export(ctx)
+	if len(e.exporting) != 1 {
+		t.Fatal("canceled export changed the in-flight slot")
+	}
+}
+
 type serializingSender struct {
 	mu           sync.Mutex
 	calls        int

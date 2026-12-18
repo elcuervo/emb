@@ -130,6 +130,42 @@ func TestImageEmbedDispatchWaitAttribution(t *testing.T) {
 	}
 }
 
+type cancelAfterLeaseContext struct{ done chan struct{} }
+
+func (c cancelAfterLeaseContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c cancelAfterLeaseContext) Done() <-chan struct{}       { return c.done }
+func (c cancelAfterLeaseContext) Err() error {
+	select {
+	case <-c.done:
+	default:
+		close(c.done)
+	}
+	return context.Canceled
+}
+func (cancelAfterLeaseContext) Value(any) any { return nil }
+
+func TestImageSessionLeaseRechecksContextAfterAcquiringSession(t *testing.T) {
+	sess := &fakeNamedSession{}
+	res := &ImageResources{Sessions: []onnx.NamedSession{sess}, idle: make(chan onnx.NamedSession, 1)}
+	res.idle <- sess
+
+	ctx := cancelAfterLeaseContext{done: make(chan struct{})}
+	if _, err := res.RunNamed(ctx, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("run after context expiry = %v, want context.Canceled", err)
+	}
+	if sess.calls != 0 {
+		t.Fatalf("runs before cancellation = %d, want 0", sess.calls)
+	}
+	got := <-res.idle
+	if got != sess {
+		t.Fatalf("returned session = %v, want leased session", got)
+	}
+	res.idle <- got
+	if _, err := res.RunNamed(context.Background(), nil); err != nil || sess.calls != 1 {
+		t.Fatalf("run after returning session = %v, calls=%d; want success, 1", err, sess.calls)
+	}
+}
+
 func TestImageSessionLeaseHonorsCancellationAndReusesSession(t *testing.T) {
 	gated := &attributionGatedSession{
 		started: make(chan struct{}, 2),

@@ -70,7 +70,7 @@ Under `limiter.mu`, test the global bucket before inserting a previously unseen 
 - [Legacy padding vectors might change when masks are propagated] → Generate the specified all-one legacy mask at the tokenizer boundary and run fixed-vector parity tests before release.
 - [Batch boundary refactor can drop or duplicate a tokenized request] → Gate both serial and async producer paths and assert exactly one reply and one run membership per request.
 - [Shutdown may perform one additional save and consume remaining grace time] → Recheck dirty only after the overlapping save; never exceed the existing context or weaken atomic replacement.
-- [Failed OTLP sends can produce a larger recovered interval] → Use cumulative snapshots rather than retaining payloads, check timestamp span, and serialize shutdown flush.
+- [Failed OTLP sends can produce a larger recovered interval or duplicate accepted data] → Retain measurement baselines until a successful response, serialize shutdown flush, and state that ambiguous transport failure cannot guarantee exactly-once delivery.
 - [Single-slot sandbox returns more 429 responses] → This is intentional and documented; it prevents hidden queues and keeps the live terminal responsive under overload.
 - [Remote model metadata or cached graph cannot be read] → Fail load with the underlying error rather than silently accept a partial model.
 

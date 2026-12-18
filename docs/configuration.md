@@ -163,7 +163,7 @@ the queue is finite even when `admission_timeout: 0`.
 | `weight` | `1` | Relative share used to split the process inference budget between configured models |
 | `onnx` | — | Path to ONNX model file |
 | `tokenizer` | `<model-dir>/tokenizer.json` | Path to HuggingFace tokenizer JSON |
-| `model_repo` | — | HuggingFace repo (downloads ONNX + required tokenizer and graph-recorded external weights; cached graphs repair missing sidecars without re-fetching the graph) |
+| `model_repo` | — | HuggingFace repo (downloads ONNX + required tokenizer and graph-recorded external weights; cached repairs use the repository's current `main` and do not verify the cached graph revision) |
 | `onnx_file` | `model.onnx` | File inside `model_repo` to fetch when the export has several graphs or a non-conventional name (e.g. `onnx/text_model_quantized.onnx`) |
 | `tokenizer_repo` | `model_repo` | Repository the tokenizer comes from when it differs from `model_repo` (an ONNX-only export ships none) |
 | `model_subfolder` | — | Folder inside `model_repo` for repositories that publish several checkpoints |

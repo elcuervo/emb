@@ -30,11 +30,16 @@ const imageCachePrefix = "img:"
 // the full CPU-derived concurrency and only larger ones are throttled.
 const imageDecodeBudgetPerCPU = 96 << 20
 
-func newImageDecodeBudget() *permit.Budget {
-	capacity := min(imageDecodeBudgetPerCPU*int64(registry.EffectiveNumCPU()), int64(registry.EffectiveMemoryLimit()/4))
+func imageDecodeBudgetCapacity(cpus int, memoryLimit uint64) int64 {
+	capacity := min(imageDecodeBudgetPerCPU*int64(cpus), int64(memoryLimit/4))
 	if capacity < 1 {
-		capacity = imageDecodeBudgetPerCPU
+		return imageDecodeBudgetPerCPU
 	}
+	return capacity
+}
+
+func newImageDecodeBudget() *permit.Budget {
+	capacity := imageDecodeBudgetCapacity(registry.EffectiveNumCPU(), registry.EffectiveMemoryLimit())
 	budget := permit.NewBudget(int(capacity))
 	budget.SetQueueBound(max(1, 2*registry.EffectiveNumCPU()))
 	return budget

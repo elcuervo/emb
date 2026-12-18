@@ -1,6 +1,7 @@
 package script
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -129,7 +130,7 @@ type ImageOutputInfo struct {
 // script replies remain deterministic and cacheable.
 type ImageHost struct {
 	Plan       func() (imageproc.Plan, error)
-	Preprocess func(data []byte) ([]float32, error)
+	Preprocess func(context.Context, []byte) ([]float32, error)
 	// Outputs reports the model's configured image products without opening a
 	// session, so emb.image.info can list them.
 	Outputs func() ([]ImageOutputInfo, error)
@@ -421,7 +422,7 @@ func imagePreprocessHost(ls *lua.LState, ih *ImageHost) int {
 		return 0
 	}
 	data := ls.CheckString(1)
-	tensor, err := ih.Preprocess([]byte(data))
+	tensor, err := ih.Preprocess(ls.Context(), []byte(data))
 	if err != nil {
 		ls.RaiseError("emb.image.preprocess: %v", err)
 		return 0

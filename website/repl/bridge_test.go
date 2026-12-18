@@ -812,6 +812,20 @@ func TestGlobalRateBoundRefusesIndependently(t *testing.T) {
 	}
 }
 
+func TestGlobalRateRefusesExistingClient(t *testing.T) {
+	l := testLimits()
+	l.GlobalRate = 0
+	l.GlobalBurst = 1
+	b := newTestBridge(t, "127.0.0.1:1", presets{}, l)
+	now := time.Now()
+	if err := b.lim.rate("client", now); err != nil {
+		t.Fatalf("first request refused: %v", err)
+	}
+	if err := b.lim.rate("client", now); err == nil || !strings.Contains(err.Error(), "global rate") {
+		t.Fatalf("second request error = %v, want global-rate refusal", err)
+	}
+}
+
 func TestWorkCeilingIsDistinctFromRate(t *testing.T) {
 	l := testLimits()
 	l.WorkCeiling = 2

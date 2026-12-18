@@ -167,24 +167,14 @@ func (b *Batcher) run() {
 		if timer == nil {
 			return
 		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
+		timer.Stop()
 		timerC = nil
 	}
 	armTimer := func(d time.Duration) {
 		if timer == nil {
 			timer = time.NewTimer(d)
 		} else {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
+			timer.Stop()
 			timer.Reset(d)
 		}
 		timerC = timer.C
