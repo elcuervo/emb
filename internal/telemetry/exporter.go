@@ -31,10 +31,11 @@ type Exporter struct {
 	now      func() time.Time
 	logf     func(format string, args ...any)
 
-	mu      sync.Mutex
-	prev    *Snapshot
-	prevAt  time.Time
-	failing bool
+	mu        sync.Mutex
+	exporting chan struct{}
+	prev      *Snapshot
+	prevAt    time.Time
+	failing   bool
 
 	started  atomic.Bool
 	inFlight atomic.Bool
@@ -60,13 +61,14 @@ func WithLogger(f func(format string, args ...any)) Option {
 // Start does nothing when the configuration is disabled or has no endpoint.
 func New(cfg Config, snapshot func() Snapshot, opts ...Option) *Exporter {
 	e := &Exporter{
-		cfg:      cfg,
-		resource: defaultResource(cfg),
-		snapshot: snapshot,
-		now:      time.Now,
-		logf:     log.Printf,
-		stop:     make(chan struct{}),
-		done:     make(chan struct{}),
+		cfg:       cfg,
+		resource:  defaultResource(cfg),
+		snapshot:  snapshot,
+		now:       time.Now,
+		logf:      log.Printf,
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+		exporting: make(chan struct{}, 1),
 	}
 	for _, o := range opts {
 		o(e)
@@ -117,14 +119,22 @@ func (e *Exporter) tick(ctx context.Context) {
 }
 
 func (e *Exporter) export(ctx context.Context) {
+	select {
+	case e.exporting <- struct{}{}:
+	case <-ctx.Done():
+		select {
+		case e.exporting <- struct{}{}:
+		default:
+			return
+		}
+	}
+	defer func() { <-e.exporting }()
 	now := e.now()
 	cur := e.snapshot()
 
 	e.mu.Lock()
 	prev := e.prev
 	prevAt := e.prevAt
-	e.prev = &cur
-	e.prevAt = now
 	e.mu.Unlock()
 
 	var startNano uint64
@@ -143,6 +153,10 @@ func (e *Exporter) export(ctx context.Context) {
 		e.report(err)
 		return
 	}
+	e.mu.Lock()
+	e.prev = &cur
+	e.prevAt = now
+	e.mu.Unlock()
 	e.recover()
 }
 

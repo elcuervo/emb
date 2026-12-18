@@ -1207,6 +1207,152 @@ func covHubClient(t *testing.T, weightStatus, tokenizerStatus int, paths *[]stri
 	}
 }
 
+func cachedArtifactHub(t *testing.T, artifacts map[string][]byte, failures map[string]int, requests *[]string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/test/model/resolve/main/")
+		*requests = append(*requests, name)
+		if status := failures[name]; status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		data, ok := artifacts[name]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	t.Cleanup(srv.Close)
+	orig := newHubClient
+	t.Cleanup(func() { newHubClient = orig })
+	newHubClient = func() *hfhub.Client { return &hfhub.Client{HTTPClient: srv.Client(), BaseURL: srv.URL} }
+}
+
+func TestDownloadModelRepairsCachedArtifacts(t *testing.T) {
+	t.Run("missing tokenizer and split weights", func(t *testing.T) {
+		dir := t.TempDir()
+		graph := filepath.Join(dir, "model.onnx")
+		if err := os.WriteFile(graph, externalGraphBytes("model.onnx.data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var requests []string
+		cachedArtifactHub(t, map[string][]byte{
+			"tokenizer.json":  []byte("{}"),
+			"model.onnx.data": []byte("split weights"),
+		}, nil, &requests)
+		cfg := &config.ModelConfig{ModelRepo: "test/model", ONNX: graph, Tokenizer: filepath.Join(dir, "tokenizer.json")}
+		if err := downloadModel(cfg, "cached"); err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range []string{cfg.Tokenizer, graph + ".data"} {
+			if _, err := os.Stat(file); err != nil {
+				t.Fatalf("repaired artifact %s: %v", file, err)
+			}
+		}
+		if len(requests) != 2 {
+			t.Fatalf("download requests = %v, want tokenizer and split weights only", requests)
+		}
+	})
+
+	t.Run("transfer failure preserves graph", func(t *testing.T) {
+		dir := t.TempDir()
+		graph := filepath.Join(dir, "model.onnx")
+		if err := os.WriteFile(graph, externalGraphBytes("model.onnx.data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var requests []string
+		cachedArtifactHub(t, nil, map[string]int{"model.onnx.data": http.StatusInternalServerError}, &requests)
+		cfg := &config.ModelConfig{ModelRepo: "test/model", ONNX: graph}
+		if err := downloadModel(cfg, "cached"); err == nil {
+			t.Fatal("missing split weights with failed transfer were accepted")
+		}
+		if _, err := os.Stat(graph); err != nil {
+			t.Fatalf("cached graph was removed: %v", err)
+		}
+		if len(requests) != 1 || requests[0] != "model.onnx.data" {
+			t.Fatalf("download requests = %v, want sidecar only", requests)
+		}
+	})
+
+	t.Run("image-only model repairs weights without tokenizer", func(t *testing.T) {
+		dir := t.TempDir()
+		graph := filepath.Join(dir, "model.onnx")
+		if err := os.WriteFile(graph, externalGraphBytes("model.onnx.data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var requests []string
+		cachedArtifactHub(t, map[string][]byte{"model.onnx.data": []byte("weights")}, nil, &requests)
+		cfg := &config.ModelConfig{ModelRepo: "test/model", ONNX: graph, Image: &config.ImageConfig{Size: 224}}
+		if err := downloadModel(cfg, "image"); err != nil {
+			t.Fatalf("image-only cached model: %v", err)
+		}
+		if len(requests) != 1 || requests[0] != "model.onnx.data" {
+			t.Fatalf("image-only downloads = %v, want sidecar only", requests)
+		}
+	})
+
+	t.Run("complete offline cache", func(t *testing.T) {
+		dir := t.TempDir()
+		graph := filepath.Join(dir, "model.onnx")
+		if err := os.WriteFile(graph, externalGraphBytes("model.onnx.data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(graph+".data", []byte("weights"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var requests []string
+		cachedArtifactHub(t, nil, map[string]int{"model.onnx.data": http.StatusInternalServerError}, &requests)
+		if err := downloadModel(&config.ModelConfig{ModelRepo: "test/model", ONNX: graph}, "offline"); err != nil {
+			t.Fatalf("complete offline cache: %v", err)
+		}
+		if len(requests) != 0 {
+			t.Fatalf("complete offline cache requested files: %v", requests)
+		}
+	})
+
+	t.Run("quantized graph sidecar", func(t *testing.T) {
+		dir := t.TempDir()
+		graph := filepath.Join(dir, "model.onnx")
+		quantized := filepath.Join(dir, "model_quantized.onnx")
+		for _, path := range []string{graph, quantized} {
+			if err := os.WriteFile(path, externalGraphBytes("model_quantized.onnx.data"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var requests []string
+		cachedArtifactHub(t, map[string][]byte{"model_quantized.onnx.data": []byte("weights")}, nil, &requests)
+		cfg := &config.ModelConfig{ModelRepo: "test/model", ONNX: graph, Quantize: "auto"}
+		if err := downloadModel(cfg, "quantized"); err != nil {
+			t.Fatal(err)
+		}
+		if len(requests) != 1 || requests[0] != "model_quantized.onnx.data" {
+			t.Fatalf("download requests = %v, want quantized graph sidecar", requests)
+		}
+	})
+
+	t.Run("non-absence stat error", func(t *testing.T) {
+		dir := t.TempDir()
+		graph := filepath.Join(dir, "model.onnx")
+		if err := os.WriteFile(graph, []byte("graph"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		parent := filepath.Join(dir, "not-a-directory")
+		if err := os.WriteFile(parent, []byte("file"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var requests []string
+		cachedArtifactHub(t, nil, nil, &requests)
+		cfg := &config.ModelConfig{ModelRepo: "test/model", ONNX: graph, Tokenizer: filepath.Join(parent, "tokenizer.json")}
+		if err := downloadModel(cfg, "bad-cache"); err == nil || !strings.Contains(err.Error(), "checking") {
+			t.Fatalf("downloadModel error = %v, want tokenizer stat failure", err)
+		}
+		if len(requests) != 0 {
+			t.Fatalf("stat error triggered downloads: %v", requests)
+		}
+	})
+}
+
 func TestDownloadModelAutoPaths(t *testing.T) {
 	t.Chdir(t.TempDir())
 	covHubClient(t, http.StatusOK, http.StatusNotFound, nil)

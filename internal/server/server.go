@@ -152,6 +152,8 @@ type Server struct {
 	// decoded pixel count (0 = unlimited).
 	maxImageBytes  atomic.Int64
 	maxImagePixels atomic.Int64
+	// decodeBudget is shared by native and scripted image preprocessing.
+	decodeBudget *permit.Budget
 	// maxCommandBytes bounds the buffered bytes of a single command (0 =
 	// unlimited).
 	maxCommandBytes atomic.Int64
@@ -417,6 +419,7 @@ func New(addr string, reg *registry.Registry, password string, cacheConfig strin
 		addr:                addr,
 		tlsConfig:           tlsConfig,
 		cache:               c,
+		decodeBudget:        newImageDecodeBudget(),
 		scripts:             newScriptCache(0),
 		compiler:            script.NewCompiler(),
 		cacheLoad:           true,

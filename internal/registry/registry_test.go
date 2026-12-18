@@ -273,21 +273,23 @@ func TestInt8NamedWeightsLoadAndLabel(t *testing.T) {
 	}
 }
 
-// TestDownloadModelEarlyReturnAcceptsInt8Name guards the boot path of an int8
-// mount served from a volume: the configured fp32 path does not exist, the
-// cached pre-quantized member is named model_int8.onnx, and the model must load
-// from disk instead of re-downloading.
-func TestDownloadModelEarlyReturnAcceptsInt8Name(t *testing.T) {
+// TestDownloadModelAcceptsCompleteCachedInt8 ensures a quantized graph and its
+// configured tokenizer remain usable offline.
+func TestDownloadModelAcceptsCompleteCachedInt8(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "model_int8.onnx"), []byte("q"), 0o600); err != nil {
-		t.Fatal(err)
+	for name, data := range map[string][]byte{
+		"model_int8.onnx": []byte("q"),
+		"tokenizer.json":  []byte("{}"),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cfg := &config.ModelConfig{
 		ModelRepo: "test/model",
 		ONNX:      filepath.Join(dir, "model.onnx"),
 		Tokenizer: filepath.Join(dir, "tokenizer.json"),
 	}
-	// No network is available here: an early return is the only way this passes.
 	if err := downloadModel(cfg, "int8cached"); err != nil {
 		t.Fatalf("downloadModel: %v", err)
 	}

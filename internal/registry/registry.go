@@ -1232,15 +1232,78 @@ func (e *ModelEntry) openScriptResources() (*ScriptResources, error) {
 // var so tests can serve downloads from a local server.
 var newHubClient = hfhub.New
 
+func repairCachedArtifact(client *hfhub.Client, repo, remote, local string) error {
+	if _, err := os.Stat(local); err == nil {
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("checking %s: %w", local, err)
+	}
+	downloaded, err := client.Download(repo, remote, filepath.Dir(local))
+	if err != nil {
+		return err
+	}
+	if downloaded != local {
+		if err := os.Rename(downloaded, local); err != nil {
+			return fmt.Errorf("moving downloaded artifact to %s: %w", local, err)
+		}
+	}
+	return nil
+}
+
+func repairCachedModel(cfg *config.ModelConfig, dir string, client *hfhub.Client) error {
+	if cfg.Tokenizer != "" {
+		repo := cfg.TokenizerRepo
+		if repo == "" {
+			repo = cfg.ModelRepo
+		}
+		if err := repairCachedArtifact(client, repo, "tokenizer.json", cfg.Tokenizer); err != nil {
+			return fmt.Errorf("repairing cached tokenizer: %w", err)
+		}
+	}
+	files, err := onnx.ExternalDataFiles(cfg.ONNX)
+	if err != nil {
+		return fmt.Errorf("reading cached ONNX graph %s: %w", cfg.ONNX, err)
+	}
+	graph := cfg.OnnxFile
+	if graph == "" {
+		graph = filepath.Base(cfg.ONNX)
+	}
+	for _, local := range files {
+		rel, err := filepath.Rel(dir, local)
+		if err != nil {
+			return fmt.Errorf("resolving external data %s: %w", local, err)
+		}
+		remote := filepath.ToSlash(filepath.Join(cfg.ModelSubfolder, filepath.Dir(graph), rel))
+		if err := repairCachedArtifact(client, cfg.ModelRepo, remote, local); err != nil {
+			return fmt.Errorf("repairing cached external data %s: %w", local, err)
+		}
+	}
+	return nil
+}
+
 func downloadModel(cfg *config.ModelConfig, name string) error {
 	dir := filepath.Dir(cfg.ONNX)
 	if cfg.ONNX == "" {
 		dir = filepath.Join("models", name)
 		cfg.ONNX = filepath.Join(dir, "model.onnx")
-		cfg.Tokenizer = filepath.Join(dir, "tokenizer.json")
+		if cfg.Image == nil {
+			cfg.Tokenizer = filepath.Join(dir, "tokenizer.json")
+		}
 	}
 	if _, err := os.Stat(cfg.ONNX); err == nil {
-		return nil
+		cached := *cfg
+		if cfg.Quantize != "off" {
+			for _, q := range hfhub.QuantizedWeightNames {
+				cand := filepath.Join(dir, filepath.FromSlash(q))
+				if _, err := os.Stat(cand); err == nil {
+					cached.ONNX = cand
+					break
+				} else if !errors.Is(err, fs.ErrNotExist) {
+					return fmt.Errorf("checking %s: %w", cand, err)
+				}
+			}
+		}
+		return repairCachedModel(&cached, dir, newHubClient())
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("checking %s: %w", cfg.ONNX, err)
 	}
@@ -1251,7 +1314,9 @@ func downloadModel(cfg *config.ModelConfig, name string) error {
 		for _, q := range hfhub.QuantizedWeightNames {
 			cand := filepath.Join(dir, filepath.FromSlash(q))
 			if _, err := os.Stat(cand); err == nil {
-				return nil
+				cached := *cfg
+				cached.ONNX = cand
+				return repairCachedModel(&cached, dir, newHubClient())
 			} else if !errors.Is(err, fs.ErrNotExist) {
 				return fmt.Errorf("checking %s: %w", cand, err)
 			}

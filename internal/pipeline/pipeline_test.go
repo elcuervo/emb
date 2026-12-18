@@ -49,6 +49,22 @@ func TestPadEncodings(t *testing.T) {
 	}
 }
 
+func TestPadEncodingsPreservesExplicitMask(t *testing.T) {
+	_, mask, seqLen := PadEncodings([]Encoding{
+		{InputIDs: []int64{10, 20, 30}, AttentionMask: []int64{1, 0, 1}},
+		{InputIDs: []int64{40, 50, 60, 70}, AttentionMask: []int64{1, 1, 1, 1}},
+	})
+	if seqLen != 4 {
+		t.Fatalf("seqLen = %d, want 4", seqLen)
+	}
+	want := []int64{1, 0, 1, 0, 1, 1, 1, 1}
+	for i, got := range mask {
+		if got != want[i] {
+			t.Fatalf("mask = %v, want %v", mask, want)
+		}
+	}
+}
+
 func TestPadEncodingsEmpty(t *testing.T) {
 	ids, mask, seqLen := PadEncodings(nil)
 	if seqLen != 0 {

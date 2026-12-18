@@ -148,8 +148,13 @@ models:
 | `max_images` | `4096` | Images per `EMB.IMG`/`EMB.IMGMULTI`; overflow reply slots are null; `0` is unlimited |
 | `max_command_bytes` | `64MB` | Buffered bytes per command; refused before decode; `0` is unlimited |
 | `max_image_bytes` | `32MB` | Per-image byte cap; `0` is unlimited |
-| `max_image_pixels` | `33554432` | Decoded pixels per image, checked from the header before decoding; `0` is unlimited |
+| `max_image_pixels` | `33554432` | Decoded source pixels checked from the header and every resized intermediate; an over-cap image fails only its result slot; `0` disables the pixel caps |
 | `telemetry` | disabled unless an endpoint is set | OTLP/HTTP metrics block (see [Telemetry](#telemetry-opentelemetry)) |
+
+Image decoding also uses a process-wide weighted budget derived from effective
+CPU and memory limits. Native commands and scripted preprocessing share it;
+single-image oversize work runs alone. Waiters respect the request context, and
+the queue is finite even when `admission_timeout: 0`.
 
 ## Model options
 
@@ -158,7 +163,7 @@ models:
 | `weight` | `1` | Relative share used to split the process inference budget between configured models |
 | `onnx` | — | Path to ONNX model file |
 | `tokenizer` | `<model-dir>/tokenizer.json` | Path to HuggingFace tokenizer JSON |
-| `model_repo` | — | HuggingFace repo (auto-downloads ONNX + tokenizer) |
+| `model_repo` | — | HuggingFace repo (downloads ONNX + required tokenizer and graph-recorded external weights; cached graphs repair missing sidecars without re-fetching the graph) |
 | `onnx_file` | `model.onnx` | File inside `model_repo` to fetch when the export has several graphs or a non-conventional name (e.g. `onnx/text_model_quantized.onnx`) |
 | `tokenizer_repo` | `model_repo` | Repository the tokenizer comes from when it differs from `model_repo` (an ONNX-only export ships none) |
 | `model_subfolder` | — | Folder inside `model_repo` for repositories that publish several checkpoints |
@@ -169,7 +174,7 @@ models:
 | `quantize` | `auto` | Weight precision. `auto` prefers a pre-quantized artifact beside `onnx` when the directory has one and falls back to fp32 otherwise; `on` requires one (load fails without it); `off` keeps fp32. Accepted names, in priority order: `onnx/model_quantized.onnx`, `model_quantized.onnx`, `onnx/quantized/model.onnx`, `model_int8.onnx`, `onnx/model_int8.onnx` — the same names a `model_repo` download resolves. Boot names the resolved file, so a fallback to fp32 is visible rather than silent, and `EMB.INFO` reports `quantization` and `model_bytes` |
 | `output_tensor` | auto-detected | ONNX output tensor name |
 | `preload` | `false` | Decide the model's layout at startup instead of on first use. A lazy (default) model answers the first requests after a cold start with `ERR not ready: model "x" is initializing` while it lays out in the background; `preload: true` moves that work to boot, where readiness waits for it |
-| `pad_output` | `false` | Pad sequences to `max_length` with trailing zeros (compatibility with legacy implementations that don't pass attention mask) |
+| `pad_output` | `false` | Pad sequences to `max_length`; legacy `true` mode supplies an all-one attention mask, including padded positions, while ordinary batches preserve the tokenizer's explicit mask |
 | `workers` | `1` on CUDA; calibrated when unset with `cpu_budget: auto`; legacy auto-tuning with `off` | Embedding sessions for the unbatched path; explicit values remain honored. On CUDA unset defaults to one session to avoid multiplying GPU contexts |
 | `script_workers` | `1` on CUDA, `1` with `cpu_budget: auto`; legacy auto-tuning with `off` | Named-tensor sessions for scripted models (`EMB.EVAL`/`EMB.EVSHA`); explicit values remain honored |
 | `script_callers_per_session` | `4` | Concurrent evaluations allowed per scripted session (the analyzed sweet spot). ORT sessions are safe for concurrent `Run`, so a lone scripted model is not serialized behind one session. `0`/absent = 4; set `1` to serialize |
@@ -361,6 +366,13 @@ its weights inline gains no extra transfer. A sidecar that exists but fails to t
 fails the download and removes the just-downloaded graph, so no half-published export sits
 in the cache — a cache left by an earlier version can be repaired by deleting the graph
 (the load error names the missing `_data` file), and the next boot re-fetches the pair.
+
+When a cached graph exists, startup checks its configured tokenizer and every
+external-data file recorded in the graph. Missing files are downloaded
+individually through atomic temporary files; transfer or non-absence filesystem
+errors fail model loading without replacing the cached graph. Image-only models
+with no tokenizer configured remain valid, and complete caches make no network
+requests.
 
 ## Thread budget
 
@@ -662,6 +674,12 @@ immediately rather than waiting it out.
 | `max_batch_tokens` | `16384` | Real tokens per window; `0` counts requests only |
 | `tokenize_workers` | `min(4, cores)` with batching on | Tokenizer goroutines |
 
+`max_batch_tokens` is a hard bound for combined requests: if adding the next
+whole request would cross the limit, the current batch runs first and the
+request carries into the next run without being split. A single request larger
+than the limit runs alone; `0` disables the token bound and leaves only
+`max_batch` in force.
+
 `EMB.MULTI` processes pairs with bounded concurrency (≤ the machine's `GOMAXPROCS`),
 so request storms can't spawn unbounded goroutines that starve inference.
 
@@ -788,6 +806,12 @@ that work. Only one save runs at a time; clean timer ticks are coalesced and
 `EMB.SAVE` reports an overlap error. Files are written through an owner-only
 `0600` temporary file and atomically renamed, preserving the prior snapshot
 until the replacement is complete.
+
+The generation is recorded before shard capture. A write racing after its shard
+has been copied leaves the live cache dirty, so a later periodic or shutdown
+save captures it; captures are not transactional across all shards. Shutdown
+waits for an overlapping save, rechecks that generation, and writes a final
+snapshot only when still dirty and time remains in the shutdown context.
 
 Snapshot files contain original input text and embedding bytes. Protect or
 encrypt their storage as the source data requires. They are a disposable

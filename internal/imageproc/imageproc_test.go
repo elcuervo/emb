@@ -289,6 +289,24 @@ func TestTensorCenterCropProducesSize(t *testing.T) {
 	}
 }
 
+func TestTensorRejectsOversizedCenterCropIntermediate(t *testing.T) {
+	plan := basePlan(224)
+	plan.Crop = CropCenter
+	plan.MaxPixels = 100_000
+
+	extreme := solidPNG(t, 1, 100_000, color.NRGBA{R: 1, A: 255})
+	if _, err := plan.Tensor(extreme); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("extreme-aspect tensor error = %v, want ErrTooLarge", err)
+	}
+
+	plan.Size = 20
+	plan.MaxPixels = 10_000
+	valid := solidPNG(t, 100, 50, color.NRGBA{G: 1, A: 255})
+	if tensor, err := plan.Tensor(valid); err != nil || len(tensor) != 3*20*20 {
+		t.Fatalf("valid sibling tensor len=%d err=%v, want %d values", len(tensor), err, 3*20*20)
+	}
+}
+
 func TestByteCap(t *testing.T) {
 	data := solidPNG(t, 4, 4, color.NRGBA{R: 1, A: 255})
 	plan := basePlan(2)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,6 +109,98 @@ func TestSnapshotCoordinatorSingleFlightDirtyAndAvailability(t *testing.T) {
 	c.periodicTick()
 	if c.Status().Skipped != skipped+1 {
 		t.Fatal("clean automatic tick was not coalesced")
+	}
+}
+
+func TestSnapshotShutdownSavesMutationAfterOverlappingCapture(t *testing.T) {
+	cache := NewCache(1 << 20)
+	cache.Set("test:before", []byte{1})
+	reg := registry.New()
+	reg.Add("test", &registry.ModelEntry{Name: "test", Dim: 1})
+	c := newSnapshotCoordinator(cache, reg, PersistenceConfig{File: filepath.Join(t.TempDir(), "cache.embcache")})
+	firstStarted := make(chan CacheSnapshot, 1)
+	secondStarted := make(chan CacheSnapshot, 1)
+	releaseFirst := make(chan struct{})
+	var writes atomic.Int64
+	c.write = func(_ context.Context, _ string, snapshot CacheSnapshot, _ map[string]registry.ModelFingerprint, _ int64) (snapshotWriteResult, error) {
+		if writes.Add(1) == 1 {
+			firstStarted <- snapshot
+			<-releaseFirst
+		} else {
+			secondStarted <- snapshot
+		}
+		return snapshotWriteResult{Entries: len(snapshot.Entries)}, nil
+	}
+
+	c.periodicTick()
+	if snapshot := <-firstStarted; len(snapshot.Entries) != 1 {
+		t.Fatalf("first capture entries = %d, want 1", len(snapshot.Entries))
+	}
+	cache.Set("test:during", []byte{2})
+	shutdownDone := make(chan struct{})
+	go func() {
+		c.Shutdown(context.Background(), true)
+		close(shutdownDone)
+	}()
+	select {
+	case <-c.done:
+	case <-time.After(time.Second):
+		t.Fatal("snapshot scheduler did not stop")
+	}
+	close(releaseFirst)
+	select {
+	case snapshot := <-secondStarted:
+		if len(snapshot.Entries) != 2 {
+			t.Fatalf("final capture entries = %d, want 2 after the overlapping mutation", len(snapshot.Entries))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not save the mutation missed by the overlapping capture")
+	}
+	select {
+	case <-shutdownDone:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not finish after the final snapshot")
+	}
+	if writes.Load() != 2 {
+		t.Fatalf("snapshot writes = %d, want overlapping capture plus one final save", writes.Load())
+	}
+}
+
+func TestSnapshotShutdownSkipsCleanOverlappingSave(t *testing.T) {
+	cache := NewCache(1 << 20)
+	cache.Set("test:before", []byte{1})
+	reg := registry.New()
+	reg.Add("test", &registry.ModelEntry{Name: "test", Dim: 1})
+	c := newSnapshotCoordinator(cache, reg, PersistenceConfig{File: filepath.Join(t.TempDir(), "cache.embcache")})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var writes atomic.Int64
+	c.write = func(_ context.Context, _ string, snapshot CacheSnapshot, _ map[string]registry.ModelFingerprint, _ int64) (snapshotWriteResult, error) {
+		writes.Add(1)
+		close(started)
+		<-release
+		return snapshotWriteResult{Entries: len(snapshot.Entries)}, nil
+	}
+	c.periodicTick()
+	<-started
+	shutdownDone := make(chan struct{})
+	go func() {
+		c.Shutdown(context.Background(), true)
+		close(shutdownDone)
+	}()
+	select {
+	case <-c.done:
+	case <-time.After(time.Second):
+		t.Fatal("snapshot scheduler did not stop")
+	}
+	close(release)
+	select {
+	case <-shutdownDone:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not wait for the overlapping clean save")
+	}
+	if got := writes.Load(); got != 1 {
+		t.Fatalf("shutdown writes = %d, want only the overlapping save", got)
 	}
 }
 

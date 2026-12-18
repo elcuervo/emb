@@ -76,6 +76,16 @@ Preprocessing itself is unchanged from the rest of the image path: decode →
 resize (square squash unless `crop: center`) → rescale → per-channel normalize,
 producing `[1, 3, size, size]` float32 RGB.
 
+`max_image_pixels` caps both decoded source dimensions and any resized
+intermediate. With `crop: center`, an extreme aspect ratio can require an
+intermediate larger than the cap even when the source itself fits; that image
+fails its own result slot with an image-size-limit error, while valid sibling
+images continue. Concurrent native and scripted preprocessing share a
+CPU/memory-derived weighted decode budget, sized from header dimensions before
+pixel allocation; a single image larger than the budget runs alone. Waiting is
+request-context-bound and the decode waiter queue is finite, including when
+`admission_timeout: 0`.
+
 ## Split SigLIP2 exports
 
 `EMB.IMG` supplies only the image tensor and requires the image graph to run
@@ -177,6 +187,12 @@ model's config declares. `website/repl/bridge.go` then decodes argument 5 from
 base64 back to bytes (refusing above `max_image_bytes: 262144`), and sends them
 to emb as a binary-safe RESP bulk. Base64 exists for the JSON hop only; emb never
 sees it.
+
+The public bridge charges HTTP rate before parsing JSON or base64, so malformed
+requests still consume a request token and valid commands are charged once.
+Its one-command slot returns 429 instead of queueing behind the serialized
+upstream connection; an ambiguous write/flush/reply failure closes that
+connection and returns unavailable without replaying the command.
 
 **3. The server decodes, preprocesses, and hashes.** `internal/server/image.go`
 takes SHA-256 of the bytes first and consults `img:<model>:<sha256>:<output>` for

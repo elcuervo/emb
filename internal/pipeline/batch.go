@@ -21,8 +21,12 @@ func PadEncodings(encs []Encoding) (inputIDs []int64, attnMask []int64, seqLen i
 		offset := i * maxLen
 		origLen := len(enc.InputIDs)
 		copy(inputIDs[offset:], enc.InputIDs)
-		for j := range origLen {
-			attnMask[offset+j] = 1
+		if len(enc.AttentionMask) == 0 {
+			for j := range origLen {
+				attnMask[offset+j] = 1
+			}
+		} else {
+			copy(attnMask[offset:offset+origLen], enc.AttentionMask)
 		}
 	}
 

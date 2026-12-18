@@ -14,6 +14,7 @@ import (
 	"github.com/tidwall/redcon"
 
 	"github.com/elcuervo/emb/internal/imageproc"
+	"github.com/elcuervo/emb/internal/permit"
 	"github.com/elcuervo/emb/internal/registry"
 )
 
@@ -28,6 +29,40 @@ const imageCachePrefix = "img:"
 // 96 MiB is the measured footprint of a 12 MP image, so images that size keep
 // the full CPU-derived concurrency and only larger ones are throttled.
 const imageDecodeBudgetPerCPU = 96 << 20
+
+func newImageDecodeBudget() *permit.Budget {
+	capacity := min(imageDecodeBudgetPerCPU*int64(registry.EffectiveNumCPU()), int64(registry.EffectiveMemoryLimit()/4))
+	if capacity < 1 {
+		capacity = imageDecodeBudgetPerCPU
+	}
+	budget := permit.NewBudget(int(capacity))
+	budget.SetQueueBound(max(1, 2*registry.EffectiveNumCPU()))
+	return budget
+}
+
+func imageDecodeWeight(pixels int64, capacity int) int {
+	if pixels <= 0 {
+		return 1
+	}
+	maxInt := int(^uint(0) >> 1)
+	if pixels > int64(maxInt/8) {
+		return capacity
+	}
+	weight := int(pixels * 8)
+	if weight > capacity && capacity < maxInt {
+		return capacity + 1
+	}
+	return weight
+}
+
+func (s *Server) preprocessImage(ctx context.Context, plan imageproc.Plan, data []byte, pixels int64) ([]float32, error) {
+	release, err := s.decodeBudget.AcquireContext(ctx, imageDecodeWeight(pixels, s.decodeBudget.Capacity()))
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return plan.Tensor(data)
+}
 
 // imageWorkers sizes decode concurrency from the largest declared image in a
 // chunk: budget/(largestPixels*8) images fit in the memory budget. The result
@@ -61,9 +96,13 @@ const (
 	maxImageBatchElements = 16 << 20 // float32 elements (~64 MiB per tensor set)
 )
 
-func imageCacheKey(model string, data []byte, output string) string {
+func imageCacheKeyPrefix(model string, data []byte) string {
 	sum := sha256.Sum256(data)
-	return imageCachePrefix + model + ":" + hex.EncodeToString(sum[:]) + ":" + output
+	return imageCachePrefix + model + ":" + hex.EncodeToString(sum[:]) + ":"
+}
+
+func imageCacheKey(model string, data []byte, output string) string {
+	return imageCacheKeyPrefix(model, data) + output
 }
 
 // isURLArg reports whether an image argument looks like a URL (or a data: URI)
@@ -366,14 +405,21 @@ func (s *Server) embedImages(ctx context.Context, modelName string, res *registr
 		return results, requestAttribution{attributed: true}, errs
 	}
 
+	var keyPrefixes []string
+	if s.cache != nil {
+		keyPrefixes = make([]string, len(images))
+		for i, data := range images {
+			keyPrefixes[i] = imageCacheKeyPrefix(modelName, data)
+		}
+	}
 	cached := 0
 	misses := make([]int, 0, len(images))
-	for i, data := range images {
+	for i := range images {
 		values := make(map[string][]byte, len(outputs))
 		complete := true
 		for _, o := range outputs {
 			if s.cache != nil {
-				if emb, ok := s.cache.Get(imageCacheKey(modelName, data, o.Name)); ok {
+				if emb, ok := s.cache.Get(keyPrefixes[i] + o.Name); ok {
 					values[o.Name] = emb
 					continue
 				}
@@ -441,13 +487,15 @@ func (s *Server) embedImages(ctx context.Context, modelName string, res *registr
 		// header-only pass (no pixel allocation) supplies the declared size; a
 		// header error is left to plan.Tensor, which fails only that slot.
 		var largestPixels int64
-		for _, slot := range chunk {
+		pixels := make([]int64, len(chunk))
+		for j, slot := range chunk {
 			cfg, _, err := imageproc.DecodeConfig(images[slot], plan.MaxPixels)
 			if err != nil {
 				continue
 			}
-			if px := int64(cfg.Width) * int64(cfg.Height); px > largestPixels {
-				largestPixels = px
+			pixels[j] = int64(cfg.Width) * int64(cfg.Height)
+			if pixels[j] > largestPixels {
+				largestPixels = pixels[j]
 			}
 		}
 		budget := min(imageDecodeBudgetPerCPU*int64(registry.EffectiveNumCPU()), int64(registry.EffectiveMemoryLimit()/4))
@@ -462,7 +510,7 @@ func (s *Server) embedImages(ctx context.Context, modelName string, res *registr
 				defer wg.Done()
 				defer func() { <-sem }()
 				t0 := time.Now()
-				t, err := plan.Tensor(images[slot])
+				t, err := s.preprocessImage(ctx, plan, images[slot], pixels[j])
 				preprocessNs.Add(int64(time.Since(t0)))
 				out[j] = preprocessed{slot: slot, tensor: t, err: err}
 			}(j, slot)
@@ -509,7 +557,7 @@ func (s *Server) embedImages(ctx context.Context, modelName string, res *registr
 			for _, o := range need {
 				blob := computed[k][o.Name]
 				if s.cache != nil {
-					s.cache.Set(imageCacheKey(modelName, images[slot], o.Name), blob)
+					s.cache.Set(keyPrefixes[slot]+o.Name, blob)
 				}
 			}
 			if results[slot] == nil {

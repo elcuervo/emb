@@ -70,8 +70,8 @@ func (t *RefTokenizer) Encode(text string, maxLength int) ([]int64, []int64, err
 		}
 		inputIDs := make([]int64, maxLength)
 		attnMask := make([]int64, maxLength)
-		for i, id := range real {
-			inputIDs[i] = id
+		copy(inputIDs, real)
+		for i := range attnMask {
 			attnMask[i] = 1
 		}
 		return inputIDs, attnMask, nil

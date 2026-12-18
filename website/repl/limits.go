@@ -37,19 +37,15 @@ func DefaultLimits() Limits {
 		PerClientBurst: 10,
 		GlobalRate:     40,
 		GlobalBurst:    80,
-		MaxConcurrent:  4,
+		MaxConcurrent:  1,
 		MaxArgs:        64,
 		MaxTextBytes:   2 << 10,
 		MaxTexts:       8,
-		// Images are far larger than texts and far more expensive to decode, so
-		// the sandbox admits two per request at a quarter of a megabyte each.
-		// The server's own decode caps (`max_image_bytes`, `max_image_pixels`)
-		// bound the pixel count; this bounds the wire.
-		MaxImages:     2,
-		MaxImageBytes: 256 << 10,
-		WorkWindow:    60 * time.Second,
-		WorkCeiling:   20_000,
-		Timeout:       30 * time.Second,
+		MaxImages:      2,
+		MaxImageBytes:  256 << 10,
+		WorkWindow:     60 * time.Second,
+		WorkCeiling:    20_000,
+		Timeout:        30 * time.Second,
 	}
 }
 
@@ -150,12 +146,13 @@ func (r *rolling) add(now time.Time, n int) {
 // ponytail: in-memory only, so a restart resets the ceiling — accepted for a
 // sandbox. Back it with a store if the ceiling must survive a deploy.
 type limiter struct {
-	limits  Limits
-	mu      sync.Mutex
-	global  bucket
-	clients map[string]*bucket
-	work    *rolling
-	slots   chan struct{}
+	limits          Limits
+	mu              sync.Mutex
+	global          bucket
+	clients         map[string]*bucket
+	lastClientSweep time.Time
+	work            *rolling
+	slots           chan struct{}
 }
 
 func newLimiter(l Limits) *limiter {
@@ -172,36 +169,43 @@ func newLimiter(l Limits) *limiter {
 // bucket idle this long has refilled to burst, so dropping it and recreating it
 // later make the same decision; the map then follows concurrent clients rather
 // than every address ever seen.
-const clientIdle = 10 * time.Minute
+const (
+	clientIdle          = 10 * time.Minute
+	clientSweepInterval = time.Minute
+)
 
-// clientSweepThreshold bounds the sweep's per-request cost: idle buckets are
-// only pruned once the map has grown past this many clients.
-const clientSweepThreshold = 4096
-
-// rate applies the per-client and global token buckets. The per-client refusal
-// names the cooling period, so a visitor understands the wait rather than
-// reading it as a failure of the command.
+// rate applies per-client and global token buckets. New keys are rejected
+// against the global bucket before allocation; existing clients retain
+// per-client refusal precedence.
 func (l *limiter) rate(client string, now time.Time) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.clients) > clientSweepThreshold {
+	if l.lastClientSweep.IsZero() || !now.Before(l.lastClientSweep.Add(clientSweepInterval)) {
 		for k, b := range l.clients {
 			if now.Sub(b.last) >= clientIdle {
 				delete(l.clients, k)
 			}
 		}
+		l.lastClientSweep = now
 	}
 	b, ok := l.clients[client]
-	if !ok {
-		b = &bucket{rate: l.limits.PerClientRate, burst: l.limits.PerClientBurst}
-		l.clients[client] = b
+	if ok {
+		if !b.allow(now) {
+			return &boundError{text: "rate limit exceeded for this client; wait a moment and retry"}
+		}
+		if !l.global.allow(now) {
+			return &boundError{text: "the sandbox is serving at its global rate limit; retry shortly"}
+		}
+		return nil
 	}
+	b = &bucket{rate: l.limits.PerClientRate, burst: l.limits.PerClientBurst}
 	if !b.allow(now) {
 		return &boundError{text: "rate limit exceeded for this client; wait a moment and retry"}
 	}
 	if !l.global.allow(now) {
 		return &boundError{text: "the sandbox is serving at its global rate limit; retry shortly"}
 	}
+	l.clients[client] = b
 	return nil
 }
 

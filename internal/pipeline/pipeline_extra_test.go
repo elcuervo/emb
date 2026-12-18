@@ -2,7 +2,9 @@ package pipeline
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +19,32 @@ func (s *closeErrSession) Run(_, _ []int64, batchSize, seqLen, dim int) ([]float
 	return make([]float32, batchSize*seqLen*dim), nil
 }
 func (s *closeErrSession) Close() error { return s.err }
+
+type maskCaptureSession struct{ mask []int64 }
+
+func (s *maskCaptureSession) Run(_, mask []int64, _, _, _ int) ([]float32, error) {
+	s.mask = append([]int64(nil), mask...)
+	return []float32{0, 10, 20}, nil
+}
+func (*maskCaptureSession) Close() error { return nil }
+
+func TestRunEncodingsPreservesExplicitMaskForONNXAndMeanPool(t *testing.T) {
+	sess := &maskCaptureSession{}
+	embeddings, _, _, err := runEncodings(context.Background(), sess, []Encoding{{
+		InputIDs:      []int64{11, 22, 33},
+		AttentionMask: []int64{1, 0, 1},
+	}}, 1, false, "mean")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sess.mask) != 3 || sess.mask[0] != 1 || sess.mask[1] != 0 || sess.mask[2] != 1 {
+		t.Fatalf("ONNX attention mask = %v, want [1 0 1]", sess.mask)
+	}
+	got := math.Float32frombits(binary.LittleEndian.Uint32(embeddings[0]))
+	if got != 10 {
+		t.Fatalf("mean-pooled embedding = %v, want 10 from only unmasked tokens", got)
+	}
+}
 
 // slowBadTok blocks on "slow", fails on "bad", and tokenizes anything else
 // normally, so a test can queue a failing request while the run loop is parked

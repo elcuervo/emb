@@ -17,6 +17,10 @@ func TestTextCacheKeyNamespaces(t *testing.T) {
 	text := "vision:" + hex.EncodeToString(sum[:])
 
 	textKey := textCacheKey("img", text)
+	wantPrefix := "img:vision:" + hex.EncodeToString(sum[:]) + ":"
+	if got := imageCacheKeyPrefix("vision", data); got != wantPrefix {
+		t.Fatalf("image cache key prefix = %q, want %q", got, wantPrefix)
+	}
 	imgKey := imageCacheKey("vision", data, "embedding")
 	if textKey == imgKey {
 		t.Fatalf("text and image cache keys collide: %q", textKey)
@@ -35,6 +39,9 @@ func TestTextCacheKeyNamespaces(t *testing.T) {
 	// to the model.
 	pooled := imageCacheKey("vision", data, "embedding")
 	grid := imageCacheKey("vision", data, "patches")
+	if got := imageCacheKey("vision", data, "embedding"); got != wantPrefix+"embedding" {
+		t.Fatalf("image cache key = %q, want unchanged byte identity %q", got, wantPrefix+"embedding")
+	}
 	if pooled == grid {
 		t.Fatal("two outputs of one image share a cache key")
 	}
@@ -43,6 +50,30 @@ func TestTextCacheKeyNamespaces(t *testing.T) {
 			t.Fatalf("modelOf(%q) = %q, want vision", key, got)
 		}
 	}
+}
+
+var imageKeyBenchSink string
+
+func BenchmarkImageCacheKeyHashing(b *testing.B) {
+	data := make([]byte, 64<<10)
+	outputs := []string{"embedding", "patches", "tokens"}
+	b.Run("rehash-per-output", func(b *testing.B) {
+		b.SetBytes(int64(len(data) * len(outputs)))
+		for b.Loop() {
+			for _, output := range outputs {
+				imageKeyBenchSink = imageCacheKey("vision", data, output)
+			}
+		}
+	})
+	b.Run("hash-once", func(b *testing.B) {
+		b.SetBytes(int64(len(data)))
+		for b.Loop() {
+			prefix := imageCacheKeyPrefix("vision", data)
+			for _, output := range outputs {
+				imageKeyBenchSink = prefix + output
+			}
+		}
+	})
 }
 
 // TestModelOfHandlesColonsInModelNames verifies per-model attribution when a

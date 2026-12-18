@@ -86,6 +86,12 @@ SIGTERM, SIGINT, and the `SHUTDOWN` command run one sequence (see
    is attempted within that same budget, telemetry flushes, and ONNX Runtime
    resources are released. The process exits 0.
 
+Each snapshot captures shards independently and records the cache generation
+before walking them; a concurrent write can be absent from that capture but
+keeps the cache dirty. Shutdown waits for an in-flight periodic save, then
+rechecks dirtiness and writes only the needed final snapshot within the
+remaining context. A clean overlapping save is not repeated.
+
 Signals run the sequence with the flags in `shutdown_on_sigterm` /
 `shutdown_on_sigint` (`default`, `save`, `nosave`, `now`, `force`). A second
 SIGINT while a shutdown is pending logs `You insist... exiting now.` and exits
@@ -174,6 +180,14 @@ means **not the service** — unreachable, or a reply that is not the status JSO
 or a version string (a proxy error page, a wrong host); that may be the network
 rather than the deployment, and redeploying does not fix it. A status probe
 that reported `busy` is retried once before the run is decided.
+The public `/api/exec` bridge consumes a per-client/global rate token before it
+reads or decodes the request body, so malformed submissions are charged and
+capacity refusals return immediately as HTTP 429. The default command slot is
+one because the upstream RESP connection is serialized; `/api/status` remains a
+nonblocking probe. A command whose write, flush, or reply read fails is reported
+unavailable rather than replayed, because the server may already have executed
+it. Bridge changes are deployed manually with `just sandbox-deploy`; static-site
+CI does not update `website/repl`.
 `just website-presets-live-check` runs the preset half alone.
 
 ## Troubleshooting
@@ -322,6 +336,11 @@ backend. Export is off until an endpoint is configured:
 See [Configuration → Telemetry](configuration.md#telemetry-opentelemetry) for the
 settings and the standard `OTEL_*` variables. Counters are sent with delta
 temporality, which is what Datadog's OTLP metrics intake expects.
+
+If a payload fails, it is discarded but the cumulative-counter and histogram
+baselines are not advanced. The next successful export includes the
+undelivered interval once. The final shutdown export serializes behind any
+in-flight export and is bounded by the shutdown context.
 
 **Datadog.** Two deployment shapes work:
 
