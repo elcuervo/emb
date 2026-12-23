@@ -16,8 +16,7 @@ import (
 // requirement: when the session destroys its output tensor to re-create it for
 // a new shape and that creation fails, the next run must create the tensor
 // again rather than treat the destroyed one as still valid and hand out its
-// slice. The creation is injected through the newEmptyTensor seam so the
-// failure needs no host memory pressure.
+// slice. Exercise both allocating and rebinding the output buffer.
 func TestRuntimeSessionFailedOutputCreationIsNotReused(t *testing.T) {
 	if err := InitEnvironment(""); err != nil {
 		t.Skipf("onnx runtime unavailable: %v", err)
@@ -64,45 +63,87 @@ func TestRuntimeSessionFailedOutputCreationIsNotReused(t *testing.T) {
 	copy(firstCopy, first)
 	heldTensor := sess.outTensor
 
-	// The next run asks for a different sequence length, so the session
-	// destroys the held tensor and its replacement fails.
-	injected := errors.New("injected: output creation failed")
-	realNew := newEmptyTensor
-	newEmptyTensor = func(ort.Shape) (*ort.Tensor[float32], error) { return nil, injected }
-	t.Cleanup(func() { newEmptyTensor = realNew })
-
-	const otherSeq = 8
-	if _, err := sess.Run(ids(otherSeq), mask(otherSeq), 1, otherSeq, 384); !errors.Is(err, injected) {
-		t.Fatalf("run with a failing output creation = %v, want the injected error", err)
+	for _, otherSeq := range []int{2, 8} {
+		// Shrinking can reuse the backing slice; growing cannot.
+		injected := errors.New("injected: output creation failed")
+		realNew := newOutputTensor
+		newOutputTensor = func(ort.Shape, []float32) (*ort.Tensor[float32], error) { return nil, injected }
+		_, err := sess.Run(ids(otherSeq), mask(otherSeq), 1, otherSeq, 384)
+		newOutputTensor = realNew
+		if !errors.Is(err, injected) {
+			t.Fatalf("run with a failing output creation = %v, want the injected error", err)
+		}
+		if sess.outTensor != nil || sess.outShape != nil || sess.outFlat != 0 {
+			t.Fatalf("failed output creation retained tensor=%p shape=%v flat=%d", sess.outTensor, sess.outShape, sess.outFlat)
+		}
+		again, err := sess.Run(ids(seq), mask(seq), 1, seq, 384)
+		if err != nil {
+			t.Fatalf("run after the failed creation: %v", err)
+		}
+		if sess.outTensor == heldTensor || !slices.Equal(again, firstCopy) {
+			t.Fatal("run after failed creation did not reproduce the data with a fresh tensor")
+		}
+		heldTensor = sess.outTensor
 	}
+}
 
-	// The failed creation must leave nothing behind that a later run could read
-	// as a valid buffer: neither the tensor pointer nor the shape bookkeeping
-	// that would make this shape look already allocated.
-	if sess.outTensor != nil {
-		t.Fatalf("failed output creation left the session holding %p (the destroyed tensor was %p)", sess.outTensor, heldTensor)
-	}
-	if sess.outShape != nil || sess.outFlat != 0 {
-		t.Fatalf("failed output creation left outShape=%v outFlat=%d, want the reuse state cleared", sess.outShape, sess.outFlat)
-	}
-
-	// With creation working again, the shape the session used to hold must be
-	// re-created (not reused from the destroyed tensor) and must reproduce the
-	// first run's data.
-	newEmptyTensor = realNew
-	again, err := sess.Run(ids(seq), mask(seq), 1, seq, 384)
+func TestRunShrinkAndRegrow(t *testing.T) {
+	ensureORT(t)
+	sess, err := NewRuntimeSessionFromBytes(namedTestModel(t), "",
+		[]string{"input_ids", "attention_mask", "token_type_ids"}, []string{"last_hidden_state"},
+		384, 3, 1, 2, ExecModeSequential, true, ProviderConfig{})
 	if err != nil {
-		t.Fatalf("run after the failed creation: %v", err)
+		t.Fatal(err)
 	}
-	if sess.outTensor == heldTensor {
-		t.Fatal("run after the failed creation reused the destroyed output tensor")
+	defer func() { _ = sess.Close() }()
+
+	ids := []int64{101, 2023, 2003, 102, 101, 2003, 102, 0}
+	mask := []int64{1, 1, 1, 1, 1, 1, 1, 0}
+	first, err := sess.Run(ids, mask, 2, 4, 384)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(again) != len(firstCopy) {
-		t.Fatalf("run after the failed creation returned %d floats, want %d", len(again), len(firstCopy))
+	want := slices.Clone(first)
+	clear(first)
+	small, err := sess.Run(ids[4:], mask[4:], 1, 4, 384)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for i := range again {
-		if again[i] != firstCopy[i] {
-			t.Fatalf("run after the failed creation[%d] = %v, want %v (data from the destroyed tensor)", i, again[i], firstCopy[i])
+	if len(small) != 4*384 || cap(small) != len(small) {
+		t.Fatalf("smaller result exposes old rows: len=%d cap=%d", len(small), cap(small))
+	}
+	again, err := sess.Run(ids, mask, 2, 4, 384)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(again, want) {
+		t.Fatal("regrowing the batch returned stale or incorrect output")
+	}
+}
+
+func TestInputReshapeClearsShortTailsAndReleasesOutliers(t *testing.T) {
+	ensureORT(t)
+	s := newRuntimeSession(nil, []string{"input_ids", "attention_mask", "token_type_ids"}, 384, 3)
+	defer s.destroyInputs()
+	if _, err := s.ensureInputs([]int64{1, 2, 3, 4}, []int64{1, 1, 1, 1}, 2, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ensureInputs([]int64{9}, []int64{1}, 1, 4); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(s.inIDs.GetData(), []int64{9, 0, 0, 0}) ||
+		!slices.Equal(s.inMask.GetData(), []int64{1, 0, 0, 0}) ||
+		!slices.Equal(s.inTT.GetData(), []int64{0, 0, 0, 0}) {
+		t.Fatal("input data leaked across a change of shape")
+	}
+	for _, n := range []int{maxInputElements + 1, 4} {
+		if _, err := s.ensureInputs(nil, nil, 1, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tensor := range []*ort.Tensor[int64]{s.inIDs, s.inMask, s.inTT} {
+		if cap(tensor.GetData()) > maxInputElements {
+			t.Fatal("small request retained an oversized input buffer")
 		}
 	}
 }

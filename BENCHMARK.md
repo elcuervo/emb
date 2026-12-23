@@ -1531,6 +1531,47 @@ were +8.6% for three-text MiniLM commands, +0.3% for single-text MiniLM
 and −0.7% for short MiniLM/BGE pairs, all inside the respective same-build
 noise bands. Both models matched solo bytes in the 1,536-vector width sweep.
 
+### FP32 MiniLM on L4 and T4
+
+Same workload and CUDA runtime as the launch study, against `0a62902991`,
+with TF32 **off throughout**. The default reuses tensor storage when shapes
+change. The [optional export](docs/aws-gpu-deployment.md#optional-fp32-minilm-export-for-cuda)
+also fuses attention and returns masked means. For 12 rows of 44 tokens the
+L4 execution trace went from 183 operators to 54, and output from 811,008
+to 18,432 bytes. This is a different model file, not a server default.
+
+Median **commands/s (p95 ms)** over 18 measured passes per cell, nine in
+each direction after warmup. Each three-way comparison ran in one Modal
+container. Shared hosts, not cross-device or cross-run comparisons.
+
+| Device / workload | Prior FP32 | Default | Default + export |
+|---|---:|---:|---:|
+| L4 uniform, three | 1,137 (12.80) | 1,414 (7.01) | 1,881 (5.14) |
+| L4 mixed, three | 681 (16.15) | 813 (11.22) | 1,029 (8.93) |
+| L4 odd, three | 696 (12.92) | 821 (10.84) | 1,002 (9.17) |
+| L4 mixed, one | 1,326 (7.39) | 1,638 (5.76) | 2,115 (4.56) |
+| T4 uniform, three | 849 (10.41) | 913 (9.64) | 1,036 (8.75) |
+| T4 mixed, three | 501 (18.96) | 523 (18.25) | 572 (17.08) |
+| T4 odd, three | 491 (18.48) | 512 (18.17) | 563 (17.60) |
+| T4 mixed, one | 896 (10.34) | 964 (9.57) | 1,164 (8.15) |
+
+Including short and long controls (12 and 128 tokens), each arm returned
+36,864 timed vectors per device. None exceeded `1e-4` against either
+its own solo vectors or prior FP32 solo vectors (maximum `2.31e-7`).
+All 1,669 default solo results per device matched prior bytes. The export
+changed all 1,669. At zero tolerance both graphs disabled batching on both
+GPUs and the checked replies matched their respective solo bytes.
+
+In a separate ten-pass experiment with the fused, pooled graph, CUDA Graph
+replay versus the same device I/O binding without capture improved uniform
+throughput by 8.4% on L4 and 1.3% on T4. Mixed three-text gains were 2.3%
+and 0.1%. The server does not retain a per-shape device graph cache.
+
+On the M5 Pro, five paired 384-text MiniLM replays reduced allocated bytes
+by 91% for both single- and three-text commands. Throughput changes were
+within same-build variation. MiniLM and BGE matched prior solo bytes in the
+1,536-vector CPU width sweep.
+
 ## Reproduce
 
 ```bash

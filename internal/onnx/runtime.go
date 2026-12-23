@@ -54,20 +54,51 @@ func (s *RuntimeSession) destroyInputs() {
 	s.inShape = nil
 }
 
-// ensureInputs reuses the input tensors when the shape matches, copying the
-// caller's token IDs into them. A shape change destroys and recreates them.
+// Keep one backing array per tensor. Larger tensors can still be reused for
+// identical shapes, but release their storage on the next shape change.
+const (
+	maxInputElements  = 8192    // 64 KiB per input
+	maxOutputElements = 2 << 20 // 8 MiB; fits [32,128,384]
+)
+
+func reusableData[T int64 | float32](t *ort.Tensor[T], n, limit int) []T {
+	if t != nil {
+		data := t.GetData()
+		if n >= 0 && n <= cap(data) && cap(data) <= limit {
+			return data[:n]
+		}
+	}
+	return nil
+}
+
+// A short input must leave a zero tail, as on a newly allocated shape.
+func inputData(data []int64, n, written int) []int64 {
+	if data == nil {
+		return make([]int64, n)
+	}
+	if written < n {
+		clear(data[written:])
+	}
+	return data
+}
+
+// Reuse the handles when the shape matches. On changes take the Go buffers
+// before Destroy detaches them from their ORT handles.
 func (s *RuntimeSession) ensureInputs(inputIDs, attnMask []int64, batchSize, seqLen int) ([]ort.Value, error) {
 	shape := []int64{int64(batchSize), int64(seqLen)}
 	if s.inIDs == nil || !slices.Equal(s.inShape, shape) {
-		s.destroyInputs()
 		n := batchSize * seqLen
-		ids, err := newInt64Tensor(ort.NewShape(shape...), make([]int64, n))
+		idsData := reusableData(s.inIDs, n, maxInputElements)
+		maskData := reusableData(s.inMask, n, maxInputElements)
+		typeData := reusableData(s.inTT, n, maxInputElements)
+		s.destroyInputs()
+		ids, err := newInt64Tensor(shape, inputData(idsData, n, len(inputIDs)))
 		if err != nil {
 			return nil, fmt.Errorf("creating input_ids tensor: %w", err)
 		}
 		s.inIDs = ids
 		if s.hasAttnMask {
-			mask, err := newInt64Tensor(ort.NewShape(shape...), make([]int64, n))
+			mask, err := newInt64Tensor(shape, inputData(maskData, n, len(attnMask)))
 			if err != nil {
 				s.destroyInputs()
 				return nil, fmt.Errorf("creating attention_mask tensor: %w", err)
@@ -75,7 +106,8 @@ func (s *RuntimeSession) ensureInputs(inputIDs, attnMask []int64, batchSize, seq
 			s.inMask = mask
 		}
 		if s.hasTokenType {
-			tt, err := newInt64Tensor(ort.NewShape(shape...), make([]int64, n))
+			// This buffer is always zero, even when a larger prefix is reused.
+			tt, err := newInt64Tensor(shape, inputData(typeData, n, n))
 			if err != nil {
 				s.destroyInputs()
 				return nil, fmt.Errorf("creating token_type_ids tensor: %w", err)
@@ -218,10 +250,13 @@ func newRuntimeSession(session *ort.DynamicAdvancedSession, inputNames []string,
 	}
 }
 
-// newEmptyTensor allocates the session's reused output tensor. It is a package
-// var so a failed creation — the path the reused-buffer requirement guards — is
-// testable without exhausting host memory.
-var newEmptyTensor = ort.NewEmptyTensor[float32]
+// Injectable so both allocation and rebinding failures are testable.
+var newOutputTensor = func(shape ort.Shape, data []float32) (*ort.Tensor[float32], error) {
+	if data == nil {
+		return ort.NewEmptyTensor[float32](shape)
+	}
+	return ort.NewTensor(shape, data)
+}
 
 // newInt64Tensor is the input-tensor constructor, injectable so each input's
 // creation failure is testable without exhausting host memory.
@@ -244,6 +279,7 @@ func (s *RuntimeSession) Run(inputIDs, attnMask []int64, batchSize, seqLen, dim 
 	}
 
 	if s.outTensor == nil || !slices.Equal(s.outShape, outputShape) || s.outFlat != flatSize {
+		data := reusableData(s.outTensor, flatSize, maxOutputElements)
 		// Forget the old tensor before its replacement exists: if the creation
 		// fails, the session must re-create on the next run instead of matching
 		// this shape against a buffer that has already been destroyed.
@@ -254,7 +290,7 @@ func (s *RuntimeSession) Run(inputIDs, attnMask []int64, batchSize, seqLen, dim 
 		s.outShape = nil
 		s.outFlat = 0
 
-		tensor, err := newEmptyTensor(ort.NewShape(outputShape...))
+		tensor, err := newOutputTensor(outputShape, data)
 		if err != nil {
 			return nil, fmt.Errorf("creating output tensor: %w", err)
 		}
@@ -271,7 +307,8 @@ func (s *RuntimeSession) Run(inputIDs, attnMask []int64, batchSize, seqLen, dim 
 
 	// Zero-copy: the pooled tensor's backing slice is returned directly (no
 	// per-run make + copy). The caller must not retain it past pooling.
-	return s.outTensor.GetData(), nil
+	data := s.outTensor.GetData()
+	return data[:len(data):len(data)], nil
 }
 
 func (s *RuntimeSession) Close() error {
