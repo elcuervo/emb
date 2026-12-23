@@ -276,8 +276,9 @@ commands and uses TLS for every client connection.
 
 For a one-off cloud check without provisioning AWS or a Docker GPU host,
 `just bench-gpu-modal [T4|L4|...]` builds `Dockerfile.cuda` on Modal and runs the
-real binary against `models/minilm` (requires `pip install modal`, an
-authenticated Modal account, and a payment method for GPU functions). It
+real binary against `models/minilm`. Both `nix develop` and `nix develop
+.#server` include the Modal CLI. Authenticate once with `modal token new`
+using an account with a payment method for GPU functions. The smoke test
 validates provider resolution, architecture inference, reply shape, and batch
 determinism, then reports rough sequential, batched, and concurrent timings
 for CUDA against a same-container CPU baseline. `just bench-gpu-sweep T4 3 500`

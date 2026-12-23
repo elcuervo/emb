@@ -7,7 +7,7 @@ architecture, reply shape, and batch determinism, then compares CUDA and CPU
 latency/throughput in the same container.
 
 Requires:
-    pip install modal
+    nix develop .#server
     modal token new
     # a Modal workspace with a payment method for GPU functions
 

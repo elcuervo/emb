@@ -525,12 +525,12 @@ bench-plain-emb:
 # Run a CUDA smoke test and rough CUDA-vs-CPU benchmark on a Modal GPU. Builds
 # Dockerfile.cuda remotely and runs the real binary against models/minilm;
 # validates provider resolution, arch inference, reply shape, and batch
-# determinism. Requires `pip install modal` plus an authenticated Modal account
-# with a payment method for GPU functions.
+# determinism. The Nix server shell includes Modal; run `modal token new`
+# once with an account that has a payment method for GPU functions.
 #   just bench-gpu-modal            # T4
 #   just bench-gpu-modal L4
 bench-gpu-modal gpu="T4": download-model
-    @command -v modal >/dev/null 2>&1 || { echo "ERROR: modal CLI not found (pip install modal)"; exit 1; }
+    @command -v modal >/dev/null 2>&1 || { echo "ERROR: modal CLI not found; run nix develop .#server"; exit 1; }
     @modal run bench/gpu/modal_smoke.py --gpu {{gpu}}
 
 # Run the CUDA configuration sweep on Modal (CUDA thread/tokenizer/spinning
@@ -538,7 +538,7 @@ bench-gpu-modal gpu="T4": download-model
 #   just bench-gpu-sweep            # T4, 3 rounds
 #   just bench-gpu-sweep L4 5 1000
 bench-gpu-sweep gpu="T4" rounds="3" requests="200": download-model
-    @command -v modal >/dev/null 2>&1 || { echo "ERROR: modal CLI not found (pip install modal)"; exit 1; }
+    @command -v modal >/dev/null 2>&1 || { echo "ERROR: modal CLI not found; run nix develop .#server"; exit 1; }
     @modal run bench/gpu/modal_smoke.py --gpu {{gpu}} --mode sweep --rounds {{rounds}} --requests {{requests}}
 
 # Run the dispatched reference workflow locally, including a Fargate bundle

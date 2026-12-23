@@ -99,6 +99,7 @@
           golangci-lint
           just
           python3             # generator + bench scripts
+          python3Packages.modal # `modal run` for the remote GPU smoke tests
           redis               # integration tests and the bench harness
           ruby_3_4
           bundler             # gems/emb and gems/emb-server
