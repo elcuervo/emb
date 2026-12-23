@@ -187,14 +187,14 @@ type Pool struct {
 // lifetime.
 func (p *Pool) Tokenizer() tokenizer.Tokenizer { return p.tok }
 
-func NewPool(sessionFactory func() (onnx.Session, error), tok tokenizer.Tokenizer, numWorkers, dim, maxLen int, normalize bool, pooling string, timeoutMS, maxBatch, maxBatchTokens, tokenizeWorkers int) (*Pool, error) {
+func NewPool(sessionFactory func() (onnx.Session, error), tok tokenizer.Tokenizer, numWorkers, dim, maxLen int, normalize bool, pooling string, timeoutMS, maxBatch, maxBatchTokens, tokenizeWorkers int, opts ...BatcherOption) (*Pool, error) {
 	if timeoutMS > 0 {
 		sess, err := sessionFactory()
 		if err != nil {
 			return nil, fmt.Errorf("creating batcher session: %w", err)
 		}
 		return &Pool{
-			batcher:   NewBatcher(sess, tok, dim, maxLen, normalize, pooling, timeoutMS, maxBatch, maxBatchTokens, tokenizeWorkers),
+			batcher:   NewBatcher(sess, tok, dim, maxLen, normalize, pooling, timeoutMS, maxBatch, maxBatchTokens, tokenizeWorkers, opts...),
 			pooling:   pooling,
 			normalize: normalize,
 			maxLen:    maxLen,
@@ -292,6 +292,7 @@ func (p *Pool) Stats() Stats {
 			BatchingTimeout:   int(p.batcher.timeout.Milliseconds()),
 			BatchingMaxBatch:  p.batcher.maxBatch,
 			BatchingMaxTokens: p.batcher.maxBatchTokens,
+			ProcessedSlots:    p.batcher.processedSlots.Load(),
 			PaddingEfficiency: p.batcher.paddingEfficiency(),
 			DispatchWaitUs:    p.batcher.dispatchWaitUs.Load(),
 			AdmissionWaitUs:   p.batcher.admissionWaitUs.Load(),

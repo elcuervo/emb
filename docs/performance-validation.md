@@ -116,8 +116,8 @@ effective allowance and its source, scheduler and affinity limits, memory limit,
 server budget). The sampled `steal_verdict` and `throttle_verdict` are recorded
 beside it but deliberately excluded: they follow the load on the host rather
 than identify it, and a key that drifted with them could never be compared with
-itself. Two bundles with the same `identity` are comparable even when their
-sampled verdicts differ.
+itself. Matching identities satisfy the host check even when sampled verdicts
+differ; they do not establish workload equivalence.
 
 ### Refusal rules
 
@@ -128,6 +128,12 @@ sampled verdicts differ.
 - **Diff** (`just bench-fargate-diff`) refuses two bundles whose
   `host.identity` differs, printing both fingerprints field by field, and exits
   non-zero.
+- **Unique-text methods must match.** `config.unique_text_method` identifies the
+  deterministic, cache-disabled corpus replay (`corpus-index-v1`): one distinct
+  text per command within each repetition, with complete pipelined replies.
+  Diff refuses missing or different identities for any unique-text comparison,
+  even on the same host. Re-record both sides with corrected tooling. Do not
+  compare its latency to a fixed-input run from `redis-benchmark`.
 - **Pre-fingerprint bundles are refused too.** The committed
   `bench/fargate/baseline.<sha>.json` files predate the fingerprint, so a diff
   involving them is refused (they carry no identity) rather than silently
@@ -145,8 +151,10 @@ just bench-fargate                                         # any host → bench/
 just bench-fargate-diff <baseline.json> <candidate.json>    # same-host, per-cell PASS/FAIL
 ```
 
-The diff gates inference-bound cells (<5000 req/s) at req/s ≥ −5% and p50 ≤ +10%,
-and saturated cells at p50 only.
+For matching workload methods and cell dimensions, the diff gates
+inference-bound cells (<5000 req/s) at req/s ≥ −5% and p50 ≤ +10%, and saturated
+cells at p50 only. The legacy mixed-length control's reported rate is count
+divided by summed request latencies, not aggregate capacity at multiple clients.
 
 ## Which gate runs where
 

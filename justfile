@@ -302,19 +302,17 @@ bench-script BASE="" CAND="":
 bench-shape:
     @DYLD_LIBRARY_PATH="{{ort_lib}}:$DYLD_LIBRARY_PATH" bash bench/script/shape.sh
 
-# Seeded local inference benchmark. Offers model-call pairs on a fixed open-loop
-# schedule (default 10 pairs/s, the reported production load shape) for single,
-# paired-serial, and paired-parallel layouts under warm and cold cache, then
-# writes a self-contained JSON report to bench-out/inference/inference.json with
-# offered/completed/dropped pairs, per-leg and pair latency, CPU seconds per
-# pair and per ORT row, RSS, cache hits/misses, errors, and the selected layout.
-# Requires both fixtures: just download-model && just download-model repo=Xenova/bge-small-en-v1.5 dir=./models/bge
-# Args are positional (rate pairs/s, seconds):
-#   just bench-inference          # 10 pairs/s for 2s per case
-#   just bench-inference 5 10     # 5 pairs/s for 10s per case
-bench-inference rate="10" duration="2":
-    @mkdir -p bench-out/inference
-    @EMB_BENCH_PAIR_RATE={{rate}} EMB_BENCH_DURATION={{duration}} DYLD_LIBRARY_PATH="{{ort_lib}}:$DYLD_LIBRARY_PATH" go test ./internal/server/ -run=^$ -bench="BenchmarkInferencePairs" -benchtime=1x -timeout 30m -v
+# Compare single EMB, serial/parallel EMB pairs and actual EMB.MULTI twins.
+# The fixed open-loop rate is a target, not a capacity measurement; saturation
+# refills each client independently and ignores the fixed rate. Both run warm
+# and cold cases and write inference.json to EMB_BENCH_OUT or bench-out/inference.
+# Requires: just download-model && just download-model Xenova/bge-small-en-v1.5 ./models/bge
+# Args: fixed pairs/s, offer-window seconds, load mode, client ceilings, Go bench selector.
+#   just bench-inference
+#   just bench-inference 5 10
+#   just bench-inference 10 2 both 1,4,8,16 '^BenchmarkInferencePairs$/^paired-multi$'
+bench-inference rate="10" duration="2" load="fixed" clients="8" pattern="^BenchmarkInferencePairs$":
+    @EMB_BENCH_PAIR_RATE="{{rate}}" EMB_BENCH_DURATION="{{duration}}" EMB_BENCH_LOAD="{{load}}" EMB_BENCH_IN_FLIGHT="{{clients}}" LD_LIBRARY_PATH="{{ort_lib}}:$LD_LIBRARY_PATH" DYLD_LIBRARY_PATH="{{ort_lib}}:$DYLD_LIBRARY_PATH" go test ./internal/server/ -run=^$ -bench='{{pattern}}' -benchtime=1x -timeout 30m -v
 
 # Enforce the scripted-inference budgets (latency parity, metal parity,
 # materialization, memory, throughput scaling). Timing- and RSS-sensitive: run
@@ -527,12 +525,12 @@ bench-plain-emb:
 # Run a CUDA smoke test and rough CUDA-vs-CPU benchmark on a Modal GPU. Builds
 # Dockerfile.cuda remotely and runs the real binary against models/minilm;
 # validates provider resolution, arch inference, reply shape, and batch
-# determinism. Requires `pip install modal` plus an authenticated Modal account
-# with a payment method for GPU functions.
+# determinism. The Nix server shell includes Modal; run `modal token new`
+# once with an account that has a payment method for GPU functions.
 #   just bench-gpu-modal            # T4
 #   just bench-gpu-modal L4
 bench-gpu-modal gpu="T4": download-model
-    @command -v modal >/dev/null 2>&1 || { echo "ERROR: modal CLI not found (pip install modal)"; exit 1; }
+    @command -v modal >/dev/null 2>&1 || { echo "ERROR: modal CLI not found; run nix develop .#server"; exit 1; }
     @modal run bench/gpu/modal_smoke.py --gpu {{gpu}}
 
 # Run the CUDA configuration sweep on Modal (CUDA thread/tokenizer/spinning
@@ -540,7 +538,7 @@ bench-gpu-modal gpu="T4": download-model
 #   just bench-gpu-sweep            # T4, 3 rounds
 #   just bench-gpu-sweep L4 5 1000
 bench-gpu-sweep gpu="T4" rounds="3" requests="200": download-model
-    @command -v modal >/dev/null 2>&1 || { echo "ERROR: modal CLI not found (pip install modal)"; exit 1; }
+    @command -v modal >/dev/null 2>&1 || { echo "ERROR: modal CLI not found; run nix develop .#server"; exit 1; }
     @modal run bench/gpu/modal_smoke.py --gpu {{gpu}} --mode sweep --rounds {{rounds}} --requests {{requests}}
 
 # Run the dispatched reference workflow locally, including a Fargate bundle

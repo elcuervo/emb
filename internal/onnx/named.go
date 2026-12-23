@@ -223,24 +223,19 @@ func namedTensorValue(t NamedTensor) (ort.Value, error) {
 // not support.
 var namedOutputFromValue = namedTensorFromValue
 
+// Only take ownership of outputs from nil slots in DynamicAdvancedSession.Run.
+// onnxruntime_go v1.31.0's createTensorWithCData already copies each of these
+// types into a fresh Go slice. GetShape clones the shape, and Destroy releases
+// the handle without invalidating either slice. Preallocated or bound outputs
+// would not give us the same ownership guarantee.
 func namedTensorFromValue(name string, v ort.Value) (NamedTensor, error) {
-	shape := v.GetShape()
 	switch t := v.(type) {
 	case *ort.Tensor[int64]:
-		data := t.GetData()
-		out := make([]int64, len(data))
-		copy(out, data)
-		return NamedTensor{Name: name, Shape: shape, DType: TensorInt64, Int64: out}, nil
+		return NamedTensor{Name: name, Shape: t.GetShape(), DType: TensorInt64, Int64: t.GetData()}, nil
 	case *ort.Tensor[float32]:
-		data := t.GetData()
-		out := make([]float32, len(data))
-		copy(out, data)
-		return NamedTensor{Name: name, Shape: shape, DType: TensorFloat32, Float: out}, nil
+		return NamedTensor{Name: name, Shape: t.GetShape(), DType: TensorFloat32, Float: t.GetData()}, nil
 	case *ort.Tensor[bool]:
-		data := t.GetData()
-		out := make([]bool, len(data))
-		copy(out, data)
-		return NamedTensor{Name: name, Shape: shape, DType: TensorBool, Bool: out}, nil
+		return NamedTensor{Name: name, Shape: t.GetShape(), DType: TensorBool, Bool: t.GetData()}, nil
 	default:
 		return NamedTensor{}, fmt.Errorf("output %q: unsupported tensor type %T", name, v)
 	}

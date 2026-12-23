@@ -2,6 +2,7 @@
 
 require_relative 'connection_router'
 require_relative 'image_command'
+require_relative 'text_packing'
 require 'redis_client'
 
 module Emb
@@ -14,8 +15,7 @@ module Emb
     def initialize(pool: nil, lazy: nil, **redis_options)
       cfg = Emb.configuration
       @lazy_mode = lazy.nil? ? cfg.lazy : validate_lazy!(lazy)
-      @batch_size = redis_options.delete(:batch_size) || cfg.batch_size
-      @max_image_batch_bytes = image_batch_bytes(redis_options, cfg)
+      configure_batch(redis_options, cfg)
       url = extract_url!(redis_options, cfg)
       # Captured before ConnectionRouter consumes the merged options, so
       # fail-closed batches can report the retry budget (Emb::ServerError).
@@ -29,7 +29,7 @@ module Emb
 
     def pools = @router.pools
 
-    attr_reader :batch_size, :lazy_mode, :reconnect_attempts, :max_image_batch_bytes
+    attr_reader :batch_size, :lazy_mode, :reconnect_attempts, :max_image_batch_bytes, :text_packing
 
     def [](name)
       @registry[name] ||= Proxy.new(self, name.to_sym)
@@ -90,6 +90,13 @@ module Emb
 
     private
 
+    def configure_batch(opts, cfg)
+      @batch_size = opts.delete(:batch_size) || cfg.batch_size
+      @max_image_batch_bytes = image_batch_bytes(opts, cfg)
+      options = opts.delete(:text_packing) { cfg.text_packing }
+      @text_packing = TextPacking.new(**options) if options
+    end
+
     def image_batch_bytes(opts, cfg)
       value = opts.delete(:max_image_batch_bytes) || cfg.max_image_batch_bytes
       Configuration.validate_image_batch_bytes!(value)
@@ -107,7 +114,7 @@ module Emb
     # Per-call protocol: bypasses Configuration#protocol=, so validate here too.
     def merged_redis_options(opts, cfg, url)
       defaults = cfg.to_h
-      keys = defaults.keys - %i[url pool lazy batch_size max_image_batch_bytes]
+      keys = defaults.keys - %i[url pool lazy batch_size max_image_batch_bytes text_packing]
       keys -= %i[host port] if url
 
       keys.each do |key|

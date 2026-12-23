@@ -209,8 +209,17 @@ func TestApplyExecutionProviderBranches(t *testing.T) {
 		}
 	})
 	t.Run("success", func(t *testing.T) {
-		updateCUDAProviderOptions = func(*ort.CUDAProviderOptions, map[string]string) error { return nil }
-		appendExecutionProviderCUDA = func(*ort.SessionOptions, *ort.CUDAProviderOptions) error { return nil }
+		var options map[string]string
+		updateCUDAProviderOptions = func(_ *ort.CUDAProviderOptions, values map[string]string) error {
+			options = values
+			return nil
+		}
+		appendExecutionProviderCUDA = func(*ort.SessionOptions, *ort.CUDAProviderOptions) error {
+			if options["device_id"] != "3" || options["use_tf32"] != "0" {
+				t.Fatalf("CUDA options before append = %v, want device 3 without TF32", options)
+			}
+			return nil
+		}
 		if err := applyExecutionProvider(nil, ProviderConfig{Provider: ProviderCUDA, DeviceID: 3}); err != nil {
 			t.Fatalf("apply error = %v", err)
 		}

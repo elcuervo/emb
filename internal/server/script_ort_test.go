@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"os"
 	"testing"
 
@@ -14,7 +15,13 @@ import (
 var ortOK bool
 
 func TestMain(m *testing.M) {
-	ortOK = onnx.InitEnvironment("") == nil
+	lib := os.Getenv("EMB_TEST_ORT_LIB")
+	err := onnx.InitEnvironment(lib)
+	if err != nil && lib != "" {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	ortOK = err == nil
 	code := m.Run()
 	if ortOK {
 		_ = onnx.DestroyEnvironment()

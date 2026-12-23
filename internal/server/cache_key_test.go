@@ -7,6 +7,16 @@ import (
 	"testing"
 )
 
+func TestTextCacheKeyBytes(t *testing.T) {
+	for _, text := range []string{"", "a\x00\xffb", strings.Repeat("ab ", 256)} {
+		sum := sha256.Sum256([]byte(text))
+		want := "txt:team:model:" + hex.EncodeToString(sum[:])
+		if got := textCacheKey("team:model", text); got != want {
+			t.Fatalf("text key = %q, want %q", got, want)
+		}
+	}
+}
+
 // TestTextCacheKeyNamespaces verifies text embeddings live in their own cache
 // namespace. Text, image, and script reply-cache entries share one cache map,
 // so an unprefixed "model:text" key could collide with an image entry

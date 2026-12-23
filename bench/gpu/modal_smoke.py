@@ -7,7 +7,7 @@ architecture, reply shape, and batch determinism, then compares CUDA and CPU
 latency/throughput in the same container.
 
 Requires:
-    pip install modal
+    nix develop .#server
     modal token new
     # a Modal workspace with a payment method for GPU functions
 
@@ -205,6 +205,24 @@ def _vector(blob: object) -> tuple[float, ...]:
     return struct.unpack(f"<{MODEL_DIM}f", blob)
 
 
+def _check_batch(r: _RespClient, texts: list[str], tolerance: float) -> float:
+    solo = [r.command("EMB", MODEL_NAME, text) for text in texts]
+    batched = r.command("EMB", MODEL_NAME, *texts)
+    if not isinstance(batched, list) or len(batched) != len(texts):
+        raise RuntimeError(f"expected {len(texts)} embeddings in batch")
+    worst = 0.0
+    for index, (expected, actual) in enumerate(zip(solo, batched)):
+        a, b = _vector(expected), _vector(actual)
+        if not tolerance and expected != actual:
+            raise RuntimeError(f"batch row {index} is not byte-exact")
+        for x, y in zip(a, b):
+            diff = abs(x - y)
+            if not math.isfinite(diff) or diff > tolerance:
+                raise RuntimeError(f"batch row {index} drift {diff} exceeds {tolerance}")
+            worst = max(worst, diff)
+    return worst
+
+
 def _stats(samples_ms: list[float]) -> dict[str, float]:
     ordered = sorted(samples_ms)
 
@@ -313,26 +331,15 @@ def _benchmark(
         if len(values) != MODEL_DIM:
             raise RuntimeError(f"VALUES returned {len(values)} values, want {MODEL_DIM}")
 
-        probe = "determinism probe text"
-        solo_blob = r.command("EMB", MODEL_NAME, probe)
-        solo = _vector(solo_blob)
-
-        # Verify the same text solo vs in a batch; CUDA uses the configured
-        # tolerance, CPU requires byte-exact equality.
-        batched = r.command("EMB", MODEL_NAME, probe, "second text")
-        if not isinstance(batched, list) or len(batched) != 2:
-            raise RuntimeError(f"multi-text EMB reply = {batched!r}, want 2 vectors")
-        batched_vec = _vector(batched[0])
-        if tolerance > 0:
-            max_diff = max(abs(a - b) for a, b in zip(solo, batched_vec))
-            if not math.isfinite(max_diff) or max_diff > tolerance:
-                raise RuntimeError(
-                    f"batch determinism drift {max_diff} exceeds tolerance {tolerance}"
-                )
-        else:
-            if batched[0] != solo_blob:
-                raise RuntimeError("CPU batch determinism is not byte-exact")
-            max_diff = 0.0
+        max_diff = _check_batch(r, ["determinism probe text", "second text"], tolerance)
+        if resolved == "cuda":
+            # Exercise more than the two-row probe: TF32 drift depends on
+            # shape and can affect rows other than the first.
+            prefixes = ["red tree", "green dog", "black cat", "blue sky",
+                        "book white", "water bird", "time green", "sun ice"]
+            for widths in ([44] * 8, [12, 44, 128, 13, 45, 127, 44, 128]):
+                texts = [prefix + " a" * (n - 4) for prefix, n in zip(prefixes, widths)]
+                max_diff = max(max_diff, _check_batch(r, texts, tolerance))
 
         for _ in range(10):
             r.command("EMB", MODEL_NAME, "hello world")

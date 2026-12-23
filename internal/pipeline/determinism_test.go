@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/elcuervo/emb/internal/onnx"
@@ -199,5 +201,143 @@ func TestProbeBatchDeterminismRequiresValidDims(t *testing.T) {
 	}
 	if err := ProbeBatchDeterminism(func() (onnx.Session, error) { return nil, nil }, fakeTok{}, 4, 0, true, "mean", 0); err == nil {
 		t.Fatal("expected error for max_length=0")
+	}
+}
+
+// Model a word tokenizer with two special tokens. Different inputs produce
+// different outputs, so comparing a mixed row with the wrong solo is visible.
+type cudaProbeTok struct {
+	fixed bool
+	err   error
+}
+
+func (t cudaProbeTok) Encode(text string, limit int) ([]int64, []int64, error) {
+	words := strings.Fields(text)
+	if len(words) > 20 && t.err != nil {
+		return nil, nil, t.err
+	}
+	n := min(limit, len(words)+2)
+	if t.fixed {
+		n = limit
+	}
+	ids := make([]int64, n)
+	ids[0] = int64(text[0])
+	return ids, nil, nil
+}
+
+func (cudaProbeTok) Close() error { return nil }
+
+type cudaProbeSession struct {
+	calls, closes int
+	driftWidth    int
+	drift         float32
+	batchErr      error
+	batchWidths   []int
+}
+
+func (s *cudaProbeSession) Run(ids, mask []int64, size, width, dim int) ([]float32, error) {
+	s.calls++
+	out := make([]float32, size*dim)
+	for i := range size {
+		out[i*dim] = float32(ids[i*width])
+	}
+	if size <= 2 {
+		return out, nil
+	}
+	s.batchWidths = append(s.batchWidths, width)
+	if s.batchErr != nil {
+		return nil, s.batchErr
+	}
+	// Drift only in a later row of the affected shape. A uniform kernel
+	// sees no padding, whereas a mixed batch has all three real lengths.
+	if size == 8 && width == s.driftWidth {
+		var lengths [8]int
+		for i, m := range mask {
+			lengths[i/width] += int(m)
+		}
+		if lengths == [8]int{44, 44, 44, 44, 44, 44, 44, 44} ||
+			(lengths[0] == 12 && lengths[1] == 44 && lengths[7] == 128) {
+			out[6*dim+1] = s.drift
+		}
+	}
+	return out, nil
+}
+
+func (s *cudaProbeSession) Close() error {
+	s.closes++
+	return nil
+}
+
+func TestProbeCUDABatchDeterminismLaterRowDrift(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		width     int
+		drift     float32
+		tolerance float64
+		want      error
+	}{
+		{"uniform", 44, 1.2e-4, 1e-4, ErrBatchDependence},
+		{"mixed", 128, 1.2e-4, 1e-4, ErrBatchDependence},
+		{"within tolerance", 44, 5e-5, 1e-4, nil},
+		{"custom tolerance", 128, 1.2e-4, 2e-4, nil},
+		{"byte exact", 128, 5e-5, 0, ErrBatchDependence},
+		{"nonfinite", 44, float32(math.NaN()), 1e-4, ErrBatchDependence},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &cudaProbeSession{driftWidth: tc.width, drift: tc.drift}
+			session, err := OpenCUDABatchSession(func() (onnx.Session, error) { return s, nil }, cudaProbeTok{}, 2, 512, false, "none", tc.tolerance)
+			if session != nil {
+				if err != nil || s.closes != 0 {
+					t.Fatalf("returned an unusable session: error=%v closes=%d", err, s.closes)
+				}
+				_ = session.Close()
+			}
+			if !errors.Is(err, tc.want) || s.closes != 1 {
+				t.Fatalf("error = %v, closes = %d; want %v and one close", err, s.closes, tc.want)
+			}
+		})
+	}
+}
+
+func TestProbeCUDABatchDeterminismBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		maxLen int
+		fixed  bool
+		want   []int
+	}{
+		{"short", 1, false, []int{1, 1}},
+		{"truncated", 64, false, []int{44, 64}},
+		{"long context", 32768, false, []int{44, 128}},
+		{"fixed padding", 77, true, []int{77, 77}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &cudaProbeSession{}
+			session, err := OpenCUDABatchSession(func() (onnx.Session, error) { return s, nil }, cudaProbeTok{fixed: tc.fixed}, 2, tc.maxLen, false, "none", 0)
+			if err != nil || session != s || !slices.Equal(s.batchWidths, tc.want) || s.calls > 15 || s.closes != 0 {
+				t.Fatalf("error = %v, session = %+v; want widths %v within probe budget", err, s, tc.want)
+			}
+			_ = session.Close()
+		})
+	}
+}
+
+func TestProbeCUDABatchDeterminismReleasesOnError(t *testing.T) {
+	boom := errors.New("probe failure")
+	for _, tc := range []struct {
+		name     string
+		tokErr   error
+		batchErr error
+	}{
+		{"tokenization", boom, nil},
+		{"inference", nil, boom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &cudaProbeSession{batchErr: tc.batchErr}
+			session, err := OpenCUDABatchSession(func() (onnx.Session, error) { return s, nil }, cudaProbeTok{err: tc.tokErr}, 2, 128, false, "none", 0)
+			if session != nil || !errors.Is(err, boom) || s.closes != 1 {
+				t.Fatalf("error = %v, closes = %d; want underlying error and one close", err, s.closes)
+			}
+		})
 	}
 }

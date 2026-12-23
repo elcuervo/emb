@@ -31,6 +31,7 @@ type cacheEntry struct {
 // shards update them concurrently; no lock is held on the hit path for them.
 type cacheModelStats struct {
 	hits, misses, evictions, entries, bytes atomic.Int64
+	joined                                  atomic.Int64 // completed text followers; not cache hits or wire counters
 }
 
 type CacheModelStats struct {
@@ -227,8 +228,22 @@ func isLowerHex(s string) bool {
 // entry ("<model>:<sha>:..."), which share the same cache map. The text is
 // hashed so keys stay bounded in length instead of embedding the payload.
 func textCacheKey(model, text string) string {
-	sum := sha256.Sum256([]byte(text))
-	return "txt:" + model + ":" + hex.EncodeToString(sum[:])
+	var digest textDigest
+	digest.hash([]byte(text))
+	return digest.key(model)
+}
+
+// Only the digest is independent of the model. Keep it in a fixed buffer so
+// building a key needs no intermediate hex string.
+type textDigest [sha256HexLen]byte
+
+func (d *textDigest) hash(text []byte) {
+	sum := sha256.Sum256(text)
+	hex.Encode(d[:], sum[:])
+}
+
+func (d *textDigest) key(model string) string {
+	return "txt:" + model + ":" + string(d[:])
 }
 
 // perModel returns (creating on demand) the stats bucket for a model.
@@ -241,6 +256,11 @@ func (c *Cache) perModel(model string) *cacheModelStats {
 }
 
 func (c *Cache) Get(key string) ([]byte, bool) {
+	return c.lookup(key, true)
+}
+
+// A miss rechecked while registering a fill is not a new cache probe.
+func (c *Cache) lookup(key string, countMiss bool) ([]byte, bool) {
 	sh := c.shardFor(key)
 	model := modelOf(key)
 	ms := c.perModel(model)
@@ -249,8 +269,10 @@ func (c *Cache) Get(key string) ([]byte, bool) {
 	elem, ok := sh.entries[key]
 	if !ok {
 		sh.mu.Unlock()
-		ms.misses.Add(1)
-		c.misses.Add(1)
+		if countMiss {
+			ms.misses.Add(1)
+			c.misses.Add(1)
+		}
 		return nil, false
 	}
 	sh.ll.MoveToFront(elem)

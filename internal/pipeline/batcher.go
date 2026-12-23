@@ -15,20 +15,86 @@ type batchItem struct {
 	req    Request
 	encs   []Encoding
 	tokens int // real tokens in this item's texts
+	width  int // maximum encoded length across len(encs) rows
 }
 
 // tokResult is what a tokenizer producer hands to the run loop.
 type tokResult struct {
-	req    Request
-	encs   []Encoding
-	tokens int
-	err    error
+	batchItem
+	err error
+}
+
+func (b *Batcher) encode(req Request) tokResult {
+	encs, tokens, width, err := encodeTexts(b.tokenizer, req.Texts, b.maxLen)
+	return tokResult{batchItem{req: req, encs: encs, tokens: tokens, width: width}, err}
+}
+
+type batchShape struct {
+	tokens, rows, width int
+	tailLimit           int // smallest scalar-tail bound; zero means unrestricted
+}
+
+// NEON64 reduces one vector as (a+b)+(c+d). With fewer than four
+// real terms that matches the scalar order. Only a tail following at
+// least one complete vector can change the grouping of real terms.
+func tailLimit(width int) int {
+	if width <= 4 || width%4 == 0 {
+		return 0
+	}
+	return width | 3
+}
+
+func (s *batchShape) add(it *batchItem, cuda bool) {
+	s.tokens += it.tokens
+	s.rows += len(it.encs)
+	s.width = max(s.width, it.width)
+	if cuda {
+		return
+	}
+	if bound := tailLimit(it.width); bound != 0 && (s.tailLimit == 0 || bound < s.tailLimit) {
+		s.tailLimit = bound
+	}
+}
+
+// split reports whether the next whole request needs a new window. The
+// count bound is checked before draining another item.
+func (s batchShape) split(it *batchItem, limit int, cuda bool) bool {
+	if limit <= 0 {
+		return false
+	}
+	if s.tokens >= limit || it.tokens > limit-s.tokens {
+		return true
+	}
+	// On CUDA, consider launch cost only after the window closes. Neither
+	// the CPU reduction boundary nor incremental padding forces a launch.
+	if cuda {
+		return false
+	}
+
+	bound := tailLimit(it.width)
+	if (s.tailLimit != 0 && it.width > s.tailLimit) || (bound != 0 && s.width > bound) {
+		return true
+	}
+
+	// Only the narrower group incurs extra padding. Widen before multiplying
+	// slot counts and divide the separate cost rather than quadrupling extra.
+	rows, delta := s.rows, it.width-s.width
+	if delta < 0 {
+		rows, delta = len(it.encs), -delta
+	}
+	extra := int64(rows) * int64(delta)
+	if extra < 32 {
+		return false
+	}
+	separate := int64(s.rows)*int64(s.width) + int64(len(it.encs))*int64(it.width)
+	return extra > separate/4
 }
 
 type Batcher struct {
 	reqChan         chan Request
 	workChan        chan tokResult
 	session         onnx.Session
+	cuda            bool
 	tokenizer       tokenizer.Tokenizer
 	dim             int
 	maxLen          int
@@ -60,12 +126,21 @@ type Batcher struct {
 	closeErr        error
 }
 
+// BatcherOption configures a batcher before its goroutines start.
+type BatcherOption func(*Batcher)
+
+// WithProvider selects scheduling for the session's resolved provider.
+// The default is CPU.
+func WithProvider(provider onnx.Provider) BatcherOption {
+	return func(b *Batcher) { b.cuda = provider == onnx.ProviderCUDA }
+}
+
 // NewBatcher creates a windowed batch collector. maxBatch bounds the window by
-// request count; maxBatchTokens > 0 additionally bounds it by accumulated real
-// tokens (0 = count-only behavior). A single request is never split, even when
-// its own tokens exceed the budget. tokenizeWorkers > 0 spawns dedicated
-// tokenizer goroutines so tokenization overlaps inference.
-func NewBatcher(sess onnx.Session, tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, timeoutMS, maxBatch, maxBatchTokens, tokenizeWorkers int) *Batcher {
+// request count; maxBatchTokens > 0 additionally bounds real tokens and enables
+// provider-specific padding decisions (0 = count-only). A request belongs to one
+// window even when its rows need different inference widths. tokenizeWorkers > 0
+// spawns dedicated tokenizer goroutines so tokenization overlaps inference.
+func NewBatcher(sess onnx.Session, tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, timeoutMS, maxBatch, maxBatchTokens, tokenizeWorkers int, opts ...BatcherOption) *Batcher {
 	b := &Batcher{
 		reqChan:         make(chan Request, 128),
 		workChan:        make(chan tokResult, 256),
@@ -82,6 +157,9 @@ func NewBatcher(sess onnx.Session, tok tokenizer.Tokenizer, dim, maxLen int, nor
 		done:            make(chan struct{}),
 		runDone:         make(chan struct{}),
 		accepting:       true,
+	}
+	for _, opt := range opts {
+		opt(b)
 	}
 	for range tokenizeWorkers {
 		b.producerWG.Add(1)
@@ -101,9 +179,9 @@ func (b *Batcher) producer() {
 			if !ok {
 				return
 			}
-			encs, toks, err := encodeTexts(b.tokenizer, req.Texts, b.maxLen)
+			tr := b.encode(req)
 			select {
-			case b.workChan <- tokResult{req: req, encs: encs, tokens: toks, err: err}:
+			case b.workChan <- tr:
 			case <-b.done:
 				return
 			}
@@ -155,10 +233,9 @@ func (b *Batcher) EmbedContext(ctx context.Context, texts []string) (Response, e
 func (b *Batcher) run() {
 	defer close(b.runDone)
 	var batch []batchItem
-	budget := 0
+	var shape batchShape
 	var deads []time.Time
 	var all []Encoding
-	var offsets []int
 	var timer *time.Timer
 	var timerC <-chan time.Time
 	var lastDispatch time.Time
@@ -181,105 +258,88 @@ func (b *Batcher) run() {
 	}
 	defer stopTimer()
 
-	flush := func() {
-		stopTimer()
-		if len(batch) == 0 {
-			return
+	dropCanceled := func(req Request) bool {
+		if req.Ctx != nil {
+			if err := req.Ctx.Err(); err != nil {
+				b.errors.Add(1)
+				req.Result <- Response{Err: err}
+				return true
+			}
 		}
-		// Drop work whose caller has already gone away before it can consume a
-		// run: an abandoned request must not make the batch wait for it.
+		return false
+	}
+
+	// When a candidate triggered the flush, removing canceled work may
+	// let it fit after all. Keep the original timer in that case.
+	flush := func(next *batchItem) {
 		live := batch[:0]
 		deads = deads[:0]
 		for _, it := range batch {
-			if it.req.Ctx != nil && it.req.Ctx.Err() != nil {
-				b.errors.Add(1)
-				it.req.Result <- Response{Err: it.req.Ctx.Err()}
+			if dropCanceled(it.req) {
 				continue
 			}
 			deads = append(deads, it.req.Deadline)
 			live = append(live, it)
 		}
-		batch = live
-		if len(batch) == 0 {
-			budget = 0
+		if len(live) > 0 && len(live) < len(batch) {
+			shape = batchShape{}
+			for i := range live {
+				shape.add(&live[i], b.cuda)
+			}
+			if next != nil && !shape.split(next, b.maxBatchTokens, b.cuda) {
+				clear(batch[len(live):])
+				batch = live
+				return
+			}
+		}
+		stopTimer()
+		window := shape
+		shape = batchShape{}
+		if len(live) != 0 {
+			lastDispatch = time.Now()
+			b.requests.Add(int64(len(live)))
+			if plan := b.splitPlan(live, window); plan != noSplit {
+				b.runSplit(live, window, plan)
+			} else {
+				all = all[:0]
+				for i := range live {
+					all = append(all, live[i].encs...)
+				}
+				resp := b.infer(all, deads, window.tokens)
+				for i := range live {
+					out := resp
+					if resp.Err == nil {
+						n := len(live[i].encs)
+						out.Embeddings = resp.Embeddings[:n:n]
+						resp.Embeddings = resp.Embeddings[n:]
+					}
+					live[i].req.Result <- out
+				}
+				clear(all)
+			}
+		}
+		clear(batch)
+		batch = batch[:0]
+	}
+
+	appendReady := func(tr tokResult) {
+		if tr.err != nil {
+			b.errors.Add(1)
+			tr.req.Result <- Response{Err: tr.err}
 			return
 		}
-		start := time.Now()
-		lastDispatch = start
-		b.busy.Add(1)
-
-		all = all[:0]
-		if cap(offsets) < len(batch) {
-			offsets = make([]int, len(batch))
-		} else {
-			offsets = offsets[:len(batch)]
+		if dropCanceled(tr.req) {
+			return
 		}
-		totalTokens := 0
-		for i, it := range batch {
-			offsets[i] = len(all)
-			all = append(all, it.encs...)
-			totalTokens += it.tokens
-		}
-
-		// A coalesced batch is abandoned only once every request in it has
-		// expired, so the latest deadline is what bounds its wait for admission.
-		runCtx, cancelRun := DeadlineAfter(deads...)
-		resp, seqLen, waited, err := b.process(runCtx, all)
-		cancelRun()
-		b.busy.Add(-1)
-		if !permit.IsAdmissionError(err) {
-			b.runs.Add(1)
-		}
-		if err == nil {
-			// Track padding efficiency: real tokens / processed token-slots.
-			b.tokens.Add(int64(totalTokens))
-			b.realTokens.Add(int64(totalTokens))
-			b.processedSlots.Add(int64(len(all)) * int64(seqLen))
-		} else {
-			b.errors.Add(1)
-		}
-
-		b.requests.Add(int64(len(batch)))
-		// The wait is subtracted from the batch's run time, never added to it.
-		run := time.Since(start) - waited
-		if run < 0 {
-			run = 0
-		}
-		b.totalLat.Add(run.Microseconds())
-		if waited > 0 {
-			b.admissionWaitUs.Add(waited.Microseconds())
-		}
-
-		// Every item in the batch waited for and shared its run, so each
-		// carries the batch's own phases rather than the model's totals.
-		for i, it := range batch {
-			n := len(it.encs)
-			out := Response{AdmissionWait: waited, Run: run}
-			if err != nil {
-				out.Err = resp.Err
-			} else {
-				out.Embeddings = resp.Embeddings[offsets[i] : offsets[i]+n]
+		if len(batch) > 0 && shape.split(&tr.batchItem, b.maxBatchTokens, b.cuda) {
+			flush(&tr.batchItem)
+			// The caller may have left while the preceding run was in flight.
+			if dropCanceled(tr.req) {
+				return
 			}
-			it.req.Result <- out
 		}
-
-		batch = batch[:0]
-		budget = 0
-	}
-
-	// appendItem adds a ready item to the window.
-	appendItem := func(it batchItem) {
-		batch = append(batch, it)
-		budget += it.tokens
-	}
-	// A request is indivisible; hand it to the next run instead of exceeding a
-	// non-empty batch's token budget.
-	appendReady := func(it batchItem) {
-		if b.maxBatchTokens > 0 && len(batch) > 0 &&
-			(budget >= b.maxBatchTokens || it.tokens > b.maxBatchTokens-budget) {
-			flush()
-		}
-		appendItem(it)
+		batch = append(batch, tr.batchItem)
+		shape.add(&tr.batchItem, b.cuda)
 	}
 
 	// With dedicated tokenizer producers, the run loop must never pull raw
@@ -291,86 +351,71 @@ func (b *Batcher) run() {
 		reqCh = b.reqChan
 	}
 
-	// tryAppendOne non-blockingly pulls one queued request (raw or
-	// pre-tokenized) into the window; returns false when nothing is ready.
-	tryAppendOne := func() bool {
-		select {
-		case req := <-reqCh:
-			encs, toks, err := encodeTexts(b.tokenizer, req.Texts, b.maxLen)
-			if err != nil {
-				b.errors.Add(1)
-				req.Result <- Response{Err: err}
-				return true
-			}
-			appendReady(batchItem{req: req, encs: encs, tokens: toks})
-			return true
-		case tr := <-b.workChan:
-			if tr.err != nil {
-				b.errors.Add(1)
-				tr.req.Result <- Response{Err: tr.err}
-				return true
-			}
-			appendReady(batchItem{req: tr.req, encs: tr.encs, tokens: tr.tokens})
-			return true
-		default:
-			return false
-		}
-	}
-
-	enqueue := func(it batchItem) {
-		appendReady(it)
-		for len(batch) < b.maxBatch &&
-			(b.maxBatchTokens <= 0 || budget < b.maxBatchTokens) &&
-			tryAppendOne() {
-		}
-		// Idle-flush: with no recent dispatch there is no window to wait out,
-		// so a lone request is served immediately. After a run, hold arrivals
-		// for the rest of the configured window so a burst shares one batch.
-		if b.timeout <= 0 || time.Since(lastDispatch) >= b.timeout {
-			flush()
-			return
-		}
-		if len(batch) >= b.maxBatch || (b.maxBatchTokens > 0 && budget >= b.maxBatchTokens) {
-			flush()
-			return
-		}
-		armTimer(b.timeout - time.Since(lastDispatch))
-	}
-
 	for {
 		select {
 		case req := <-reqCh:
-			// Serial (tokenizeWorkers == 0): encode inline like pre-change behavior.
-			encs, toks, err := encodeTexts(b.tokenizer, req.Texts, b.maxLen)
-			if err != nil {
-				b.errors.Add(1)
-				req.Result <- Response{Err: err}
-				continue
-			}
-			enqueue(batchItem{req: req, encs: encs, tokens: toks})
+			appendReady(b.encode(req))
 		case tr := <-b.workChan:
-			// Async: a producer tokenized this request off the run path.
-			if tr.err != nil {
-				b.errors.Add(1)
-				tr.req.Result <- Response{Err: tr.err}
-				continue
-			}
-			enqueue(batchItem{req: tr.req, encs: tr.encs, tokens: tr.tokens})
+			appendReady(tr)
 		case <-timerC:
-			flush()
+			flush(nil)
+			continue
 		case <-b.done:
-			flush()
+			flush(nil)
 			return
 		}
+
+		// Drain only ready work, never reading past either hard bound.
+	drain:
+		for len(batch) < b.maxBatch && (b.maxBatchTokens <= 0 || shape.tokens < b.maxBatchTokens) {
+			select {
+			case req := <-reqCh:
+				appendReady(b.encode(req))
+			case tr := <-b.workChan:
+				appendReady(tr)
+			default:
+				break drain
+			}
+		}
+		if len(batch) == 0 {
+			continue
+		}
+		// Idle-flush: a lone request has no window to wait out. After a run,
+		// hold arrivals only for the remainder of the configured window.
+		remaining := b.timeout - time.Since(lastDispatch)
+		if remaining <= 0 || len(batch) >= b.maxBatch || (b.maxBatchTokens > 0 && shape.tokens >= b.maxBatchTokens) {
+			flush(nil)
+			continue
+		}
+		armTimer(remaining)
 	}
 }
 
-func (b *Batcher) process(ctx context.Context, encs []Encoding) (Response, int, time.Duration, error) {
-	embeddings, seqLen, waited, err := runEncodings(ctx, b.session, encs, b.dim, b.normalize, b.pooling)
-	if err != nil {
-		return Response{Err: err}, seqLen, waited, err
+// infer charges a physical run once, independent of how many commands
+// consume its rows. A refused admission never reached the model.
+func (b *Batcher) infer(encs []Encoding, deadlines []time.Time, tokens int) Response {
+	start := time.Now()
+	b.busy.Add(1)
+	ctx, cancel := DeadlineAfter(deadlines...)
+	embeddings, width, waited, err := runEncodings(ctx, b.session, encs, b.dim, b.normalize, b.pooling)
+	cancel()
+	b.busy.Add(-1)
+	if !permit.IsAdmissionError(err) {
+		b.runs.Add(1)
 	}
-	return Response{Embeddings: embeddings}, seqLen, waited, nil
+	if err == nil {
+		b.tokens.Add(int64(tokens))
+		b.realTokens.Add(int64(tokens))
+		b.processedSlots.Add(int64(len(encs)) * int64(width))
+	} else {
+		b.errors.Add(1)
+	}
+	run := max(time.Since(start)-waited, 0)
+	b.totalLat.Add(run.Microseconds())
+	if waited > 0 {
+		b.admissionWaitUs.Add(waited.Microseconds())
+	}
+	return Response{Embeddings: embeddings, Err: err, AdmissionWait: waited, Run: run}
 }
 
 func (b *Batcher) paddingEfficiency() float64 {

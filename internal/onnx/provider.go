@@ -216,8 +216,8 @@ var updateCUDAProviderOptions = (*ort.CUDAProviderOptions).Update
 var appendExecutionProviderCUDA = (*ort.SessionOptions).AppendExecutionProviderCUDA
 
 // applyExecutionProvider attaches provider to opts. CPU is the zero-effect
-// path; CUDA creates provider options, sets device_id, and appends the CUDA
-// execution provider, always destroying the provider options afterward.
+// path. Disable TF32 in the CUDA provider rather than mutating process-wide
+// NVIDIA settings: its reduced mantissa can exceed the batch tolerance on L4.
 func applyExecutionProvider(opts *ort.SessionOptions, provider ProviderConfig) error {
 	if provider.Provider != ProviderCUDA {
 		return nil
@@ -227,7 +227,10 @@ func applyExecutionProvider(opts *ort.SessionOptions, provider ProviderConfig) e
 		return fmt.Errorf("%w: execution_provider=cuda device=%d: %w", ErrProviderConfig, provider.DeviceID, err)
 	}
 	defer func() { _ = cudaOpts.Destroy() }()
-	if err := updateCUDAProviderOptions(cudaOpts, map[string]string{"device_id": strconv.Itoa(provider.DeviceID)}); err != nil {
+	if err := updateCUDAProviderOptions(cudaOpts, map[string]string{
+		"device_id": strconv.Itoa(provider.DeviceID),
+		"use_tf32":  "0",
+	}); err != nil {
 		return fmt.Errorf("%w: execution_provider=cuda device=%d: %w", ErrProviderConfig, provider.DeviceID, err)
 	}
 	if err := appendExecutionProviderCUDA(opts, cudaOpts); err != nil {

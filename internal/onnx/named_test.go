@@ -4,6 +4,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -115,6 +116,104 @@ func TestRunNamedMatchesRun(t *testing.T) {
 		if got[i] != baseline[i] {
 			t.Fatalf("output %q[%d]: named=%v session=%v", outNames[0], i, got[i], baseline[i])
 		}
+	}
+}
+
+// namedIdentityModel passes a dynamic-length vector of each supported type
+// through ORT without changing the bits of any element.
+func namedIdentityModel() []byte {
+	graph := pbStringField(nil, 2, "identities")
+	shape := pbBytesField(nil, 1, pbStringField(nil, 2, "n")) // dim_param
+	for _, v := range []struct {
+		name string
+		elem uint64
+	}{
+		{"i", 7}, // INT64
+		{"f", 1}, // FLOAT
+		{"b", 9}, // BOOL
+	} {
+		in, out := v.name, v.name+"_out"
+		node := pbStringField(pbStringField(nil, 1, in), 2, out)
+		graph = pbBytesField(graph, 1, pbStringField(node, 4, "Identity"))
+
+		tensor := pbBytesField(pbVarintField(nil, 1, v.elem), 2, shape)
+		typ := pbBytesField(nil, 1, tensor)
+		graph = pbBytesField(graph, 11, pbBytesField(pbStringField(nil, 1, in), 2, typ))
+		graph = pbBytesField(graph, 12, pbBytesField(pbStringField(nil, 1, out), 2, typ))
+	}
+	model := pbBytesField(pbVarintField(nil, 1, 8), 7, graph) // IR version 8
+	return pbBytesField(model, 8, pbVarintField(nil, 2, 17))  // opset 17
+}
+
+func TestRunNamedOutputOwnership(t *testing.T) {
+	ownORT(t)
+	sess, err := NewNamedRuntimeSessionFromBytes(namedIdentityModel(), "",
+		[]string{"i", "f", "b"}, []string{"i_out", "f_out", "b_out"},
+		1, 1, ExecModeSequential, false, ProviderConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+
+	const negativeZero, nanPayload = 0x80000000, 0x7fc01234
+	shape := []int64{2}
+	inputs := []NamedTensor{
+		{Name: "i", Shape: shape, DType: TensorInt64, Int64: []int64{1<<60 + 3, -7}},
+		{Name: "f", Shape: shape, DType: TensorFloat32,
+			Float: []float32{math.Float32frombits(negativeZero), math.Float32frombits(nanPayload)}},
+		{Name: "b", Shape: shape, DType: TensorBool, Bool: []bool{true, false}},
+	}
+	retained, err := sess.RunNamed(inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(shape)
+	clear(inputs[0].Int64)
+	clear(inputs[1].Float)
+	clear(inputs[2].Bool)
+
+	// Reuse the session concurrently with both the same and a different
+	// shape. Each caller can overwrite its own results immediately.
+	var wg sync.WaitGroup
+	for _, n := range []int64{2, 3} {
+		wg.Go(func() {
+			dims := []int64{n}
+			out, err := sess.RunNamed([]NamedTensor{
+				{Name: "i", Shape: dims, DType: TensorInt64, Int64: make([]int64, n)},
+				{Name: "f", Shape: dims, DType: TensorFloat32, Float: make([]float32, n)},
+				{Name: "b", Shape: dims, DType: TensorBool, Bool: make([]bool, n)},
+			})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			for _, v := range out {
+				clear(v.Shape)
+				clear(v.Int64)
+				clear(v.Float)
+				clear(v.Bool)
+			}
+		})
+	}
+	wg.Wait()
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, v := range retained {
+		if v.Name != name || len(v.Shape) != 1 || v.Shape[0] != 2 {
+			t.Errorf("retained %q: name %q, shape %v", name, v.Name, v.Shape)
+		}
+	}
+	if v := retained["i_out"]; v.DType != TensorInt64 || len(v.Int64) != 2 || v.Int64[0] != 1<<60+3 || v.Int64[1] != -7 {
+		t.Errorf("retained int64 output = %+v", v)
+	}
+	if v := retained["f_out"]; v.DType != TensorFloat32 || len(v.Float) != 2 ||
+		math.Float32bits(v.Float[0]) != negativeZero || math.Float32bits(v.Float[1]) != nanPayload {
+		t.Errorf("retained float32 output = %+v", v)
+	}
+	if v := retained["b_out"]; v.DType != TensorBool || len(v.Bool) != 2 || !v.Bool[0] || v.Bool[1] {
+		t.Errorf("retained bool output = %+v", v)
 	}
 }
 

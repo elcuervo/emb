@@ -187,7 +187,7 @@ Emb.setup(
 ```
 
 See the [redis-client documentation](https://github.com/redis-rb/redis-client) for
-all available options. Only `pool`, `lazy`, `batch_size`, and
+all available options. Only `pool`, `lazy`, `batch_size`, `text_packing`, and
 `max_image_batch_bytes` are handled by the gem — everything else passes through
 to `RedisClient.new`.
 
@@ -633,6 +633,59 @@ one share per deferred script call, and every share executes concurrently —
 `EMB.MULTI` is never sent; with multiple `url`s the shares fan out across instances.
 The default is eager (`lazy: false`). `Emb.multi` remains the explicit, eager,
 deterministic composition API in every mode.
+
+### Opt-in text packing
+
+For a model whose embeddings are **byte-identical across batch compositions**,
+you can opt into either or both optimizations. Both are off by default. Use
+only verified model names on interchangeable replicas; a passing `EMB.INFO`
+`batch_determinism` probe with zero tolerance is a useful check, not proof for
+every input. Do not enable these settings for batch-dependent models.
+
+```ruby
+client = Emb.new(lazy: :multi, batch_size: 4, text_packing: {
+  by_length: [:minilm],     # omit for deduplication alone
+  deduplicate: [:minilm],   # omit for length packing alone
+  max_texts: 512,
+  max_command_bytes: 1_048_576
+})
+
+Emb::BatchScope.wrap do
+  pending = texts.map { |text| client[:minilm][text] }
+  pending.map(&:to_a)  # original input order
+end
+```
+
+- `by_length` groups deferred calls by the byte length of their longest text
+  when a single model and format span multiple commands. It keeps each call
+  intact and uses the new grouping only if estimated padding drops without
+  changing the command count. Under `:batch` this applies per model. **Wire
+  order and which calls share a failure can change**; result order and
+  failure isolation per command do not. Byte length only approximates tokens.
+- `deduplicate` sends each distinct text once within a plain `EMB` command,
+  including repeated texts in a single eager or deferred call such as
+  `client[:minilm]["a", "b", "a"]` or `client[:minilm][texts]`. It returns all rows, independently
+  mutable, in the requested order. It never merges separate commands.
+
+Both work with binary and `format: :values` replies. Mixed-model `EMB.MULTI`,
+explicit `client.multi` blocks, scripts and images are unchanged. The same
+options can be set with `Emb.configure { |c| c.text_packing = ... }`; pass
+`text_packing: nil` to disable them for one client.
+
+The two positive limits are **required safety bounds**, not server settings.
+Use values no higher than the smallest `max_texts` and `max_command_bytes`
+accepted by any replica, including after runtime configuration changes (use a
+finite bound for an unlimited server). The client does not query the server.
+It skips optimization when an original or proposed command may exceed those
+bounds or the client's `batch_size`, so oversized calls still reach the server
+unchanged for normal truncation or rejection.
+
+To measure each option separately, run `bundle exec ruby bench/text_packing.rb`
+from `gems/emb` against an isolated, preloaded fp32 `minilm` on
+`127.0.0.1:27531` with caching disabled, one worker, eight intra-op threads,
+`max_length: 128` and batching enabled. The benchmark checks every vector
+against the unoptimized public API in input order and reports paired wall
+and server CPU measurements alongside unchanged-client controls.
 
 ### Clearing the cache per request
 

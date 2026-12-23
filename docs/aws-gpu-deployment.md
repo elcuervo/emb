@@ -121,6 +121,14 @@ Changing `execution_provider`, `cuda_device_id`, `batch_determinism_tolerance`,
 or `image.onnx` changes the model fingerprint, so a persisted cache snapshot
 tied to the old configuration is rejected once and rebuilt.
 
+### CUDA session startup
+
+emb runs the ONNX graph you supply. With batching enabled, the CUDA
+batch-independence check warms the session that serves requests, avoiding
+a second load of the same weights. If the check fails, emb closes that
+session and starts the unbatched workers. With batching disabled, workers
+start directly. No model-specific export step or additional setting is needed.
+
 ## Build and push the CUDA image
 
 The release workflow publishes the linux/amd64 CUDA image to Docker Hub as
@@ -276,8 +284,9 @@ commands and uses TLS for every client connection.
 
 For a one-off cloud check without provisioning AWS or a Docker GPU host,
 `just bench-gpu-modal [T4|L4|...]` builds `Dockerfile.cuda` on Modal and runs the
-real binary against `models/minilm` (requires `pip install modal`, an
-authenticated Modal account, and a payment method for GPU functions). It
+real binary against `models/minilm`. Both `nix develop` and `nix develop
+.#server` include the Modal CLI. Authenticate once with `modal token new`
+using an account with a payment method for GPU functions. The smoke test
 validates provider resolution, architecture inference, reply shape, and batch
 determinism, then reports rough sequential, batched, and concurrent timings
 for CUDA against a same-container CPU baseline. `just bench-gpu-sweep T4 3 500`

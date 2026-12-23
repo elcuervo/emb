@@ -10,6 +10,7 @@ module Emb
     def initialize(client, name)
       @client = client
       @name = name
+      @packing = client.text_packing if client.respond_to?(:text_packing)
     end
 
     # Queries the model for one or more texts. format: :binary (default)
@@ -25,11 +26,8 @@ module Emb
 
       Emb::Telemetry.embed_call(operation: 'embed', model: @name, texts: 1 + texts.size,
                                 format: format, mode: 'eager') do
-        if format == :values
-          values_query(text, texts)
-        else
-          unpack_set(@client.send_command('EMB', @name.to_s, text, *texts))
-        end
+        reply = text_reply(text, texts, format)
+        format == :values ? values_query(reply, texts) : unpack_set(reply)
       end
     end
 
@@ -124,8 +122,27 @@ module Emb
       ImageCommand.validate_format!(format)
     end
 
-    def values_query(text, texts)
-      reply = @client.send_command('EMB', @name.to_s, 'VALUES', text, *texts)
+    # redis-client flattens an Array argument once. Keep the original call
+    # shape for decoding (in particular, a single VALUES Array stays flat).
+    def packing_inputs(text, texts)
+      return [text, *texts] unless texts.empty?
+      return unless text.is_a?(Array) && text.size > 1 && text.all?(String)
+
+      text
+    end
+
+    def text_reply(text, texts, format)
+      inputs = packing_inputs(text, texts) if @packing
+      if inputs
+        TextPacking.embed(@client, @name, inputs, format)
+      elsif format == :values
+        @client.send_command('EMB', @name.to_s, 'VALUES', text, *texts)
+      else
+        @client.send_command('EMB', @name.to_s, text, *texts)
+      end
+    end
+
+    def values_query(reply, texts)
       envelope = Emb::ValuesReply.parse(reply)
       return envelope if texts.empty?
 

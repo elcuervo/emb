@@ -1,74 +1,148 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Pure-stdlib mixed-length RESP driver for the Fargate benchmark harness.
-#
-# Reads a corpus file (one text per line, generated deterministically by main.go),
-# embeds each text with `EMB <model> <text>` over raw RESP, and writes one latency
-# (ms) per request to the latencies file. Concurrency = --clients (one socket each).
-# No external gems; runs from the `nix develop` shell (ruby 3.x).
+# Replay a line-delimited corpus over RESP2. Each client owns a disjoint range
+# of requests; a twin sends the same input to both models in one EMB.MULTI.
+# Report one latency (ms) per input, in corpus order, only on complete success.
 
 require 'socket'
 require 'optparse'
+require 'json'
 
-args = {
-  port: 16_379, clients: 4, count: 400, model: 'minilm',
-  corpus: nil, latencies: nil
-}
+module CorpusReplay
+  CLOCK = Process::CLOCK_MONOTONIC
+  module_function
 
-OptionParser.new do |o|
-  o.on('--port N', Integer) { |v| args[:port] = v }
-  o.on('--clients N', Integer) { |v| args[:clients] = v }
-  o.on('--count N', Integer) { |v| args[:count] = v }
-  o.on('--model M') { |v| args[:model] = v }
-  o.on('--corpus FILE') { |v| args[:corpus] = v }
-  o.on('--latencies FILE') { |v| args[:latencies] = v }
-end.parse!
+  def command(*parts)
+    "*#{parts.size}\r\n".b << parts.map { |part| "$#{part.bytesize}\r\n".b << part.b << "\r\n" }.join
+  end
 
-texts = File.readlines(args[:corpus], chomp: true)
-abort "corpus smaller than count (#{texts.size} < #{args[:count]})" if texts.size < args[:count]
-texts = texts.first(args[:count]).freeze
-model = args[:model]
-expected = Integer(ENV.fetch('EMB_BENCH_EXPECT', '0'))
-abort "corpus/expected mismatch" if expected.positive? && expected > args[:count]
+  def expect_header(sock, expected)
+    line = sock.gets(1024)
+    raise "expected #{expected.inspect}, got #{line.inspect}" unless line == expected
+  end
 
-def frame(model, text)
-  "*3\r\n$3\r\nEMB\r\n$#{model.bytesize}\r\n#{model}\r\n$#{text.bytesize}\r\n#{text}\r\n"
-end
+  def read_embedding(sock, bytes)
+    expect_header(sock, "$#{bytes}\r\n")
+    body = sock.read(bytes + 2)
+    raise 'incomplete embedding or invalid bulk terminator' unless body&.bytesize == bytes + 2 && body.end_with?("\r\n")
 
-def read_bulk(sock)
-  line = sock.gets
-  raise "unexpected reply #{line.inspect}" unless line&.start_with?('$')
+    body
+  end
 
-  len = line[1..].to_i
-  sock.read(len + 2)
-end
-
-start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-latencies = Queue.new
-errors = Queue.new
-
-threads = args[:clients].times.map do |ci|
-  Thread.new do
-    begin
-      sock = Socket.tcp('127.0.0.1', args[:port], connect_timeout: 10)
-      chunk = (texts.size.fdiv(args[:clients])).ceil
-      texts[ci * chunk, chunk].to_a.each do |t|
-        t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        sock.write(frame(model, t))
-        read_bulk(sock)
-        latencies << (Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000.0
+  # An array entry denotes one indivisible multi-text EMB. Optional reply
+  # capture lets the padding benchmark compare exact bytes after timing.
+  def run(texts, port:, clients:, pipeline:, model:, dim:, second_model: nil, second_dim: nil, replies: nil)
+    count = texts.size
+    clients = [clients, count].min
+    bytes = dim * 4
+    second_bytes = second_dim * 4 if second_model
+    latencies = Array.new(count)
+    errors = Queue.new
+    gate = Queue.new
+    threads = clients.times.map do |client|
+      first = client * count / clients
+      last = (client + 1) * count / clients
+      batches = (first...last).each_slice(pipeline).map do |indices|
+        payload = ''.b
+        indices.each do |i|
+          text = texts[i]
+          payload << if second_model
+                       command('EMB.MULTI', model, text, second_model, text)
+                     else
+                       command('EMB', model, *text)
+                     end
+        end
+        [indices.first, indices.size, payload]
       end
-      sock.close
-    rescue StandardError => e
-      errors << "#{ci}: #{e.class}: #{e.message}"
+      Thread.new do
+        sock = gate.pop
+        next unless sock
+
+        begin
+          batches.each do |index, size, payload|
+            submitted = Process.clock_gettime(CLOCK)
+            sock.write(payload)
+            size.times do |offset|
+              i = index + offset
+              if second_model
+                expect_header(sock, "*2\r\n")
+                left = read_embedding(sock, bytes)
+                right = read_embedding(sock, second_bytes)
+                replies[i] = [left, right] if replies
+              elsif texts[i].is_a?(Array)
+                rows = texts[i].size
+                expect_header(sock, "*#{rows}\r\n")
+                values = Array.new(rows) { read_embedding(sock, bytes) }
+                replies[i] = values if replies
+              else
+                value = read_embedding(sock, bytes)
+                replies[i] = [value] if replies
+              end
+              latencies[i] = (Process.clock_gettime(CLOCK) - submitted) * 1000
+            end
+          end
+        rescue StandardError => e
+          errors << "client #{client}: #{e.class}: #{e.message}"
+        ensure
+          sock.close
+        end
+      end
     end
+
+    sockets = []
+    begin
+      clients.times do
+        sock = Socket.tcp('127.0.0.1', port, connect_timeout: 10)
+        sockets << sock
+        sock.timeout = 30
+      end
+      start = Process.clock_gettime(CLOCK)
+      sockets.each { |sock| gate << sock }
+    rescue StandardError => e
+      sockets.each(&:close)
+      clients.times { gate << nil }
+      errors << "connect: #{e.class}: #{e.message}"
+    end
+    threads.each(&:join)
+    raise errors.pop unless errors.empty?
+
+    [latencies, Process.clock_gettime(CLOCK) - start]
   end
 end
-threads.each(&:join)
-wall = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start
 
-abort "load.rb errors: #{errors.pop.inspect}" unless errors.empty?
+if $PROGRAM_NAME == __FILE__
+  args = { port: 16_379, clients: 4, pipeline: 1, count: 400, model: 'minilm' }
+  OptionParser.new do |o|
+    o.banner = 'Usage: load.rb --corpus FILE --latencies FILE --dim N [options]'
+    o.on('--port N', Integer) { |v| args[:port] = v }
+    o.on('--clients N', Integer) { |v| args[:clients] = v }
+    o.on('--pipeline N', Integer) { |v| args[:pipeline] = v }
+    o.on('--count N', Integer) { |v| args[:count] = v }
+    o.on('--model M') { |v| args[:model] = v }
+    o.on('--dim N', Integer) { |v| args[:dim] = v }
+    o.on('--second-model M') { |v| args[:second_model] = v }
+    o.on('--second-dim N', Integer) { |v| args[:second_dim] = v }
+    o.on('--corpus FILE') { |v| args[:corpus] = v }
+    o.on('--latencies FILE') { |v| args[:latencies] = v }
+  end.parse!
+  %i[clients pipeline count dim].each do |key|
+    abort "#{key} must be positive" unless args[key]&.positive?
+  end
+  abort 'expected --corpus and --latencies' unless args[:corpus] && args[:latencies]
+  if args[:second_model] || args[:second_dim]
+    abort 'expected --second-model and positive --second-dim' unless args[:second_model] && args[:second_dim]&.positive?
+  end
 
-File.open(args[:latencies], 'w') { |f| f.puts(latencies.pop) until latencies.empty? }
-puts format('mixed clients=%d count=%d wall_ms=%.1f', args[:clients], texts.size, wall * 1000)
+  count = args.delete(:count)
+  latencies = args.delete(:latencies)
+  texts = File.foreach(args.delete(:corpus), mode: 'rb', chomp: true).take(count)
+  abort "corpus smaller than count (#{texts.size} < #{count})" if texts.size < count
+  begin
+    samples, wall = CorpusReplay.run(texts, **args)
+  rescue StandardError => e
+    abort "load.rb: #{e.message}"
+  end
+  File.write(latencies, samples.join("\n") + "\n")
+  puts JSON.generate(count: count, clients: args[:clients], pipeline: args[:pipeline], wall_seconds: wall)
+end

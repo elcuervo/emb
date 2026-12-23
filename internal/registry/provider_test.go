@@ -259,8 +259,12 @@ func TestCUDABatchedLayoutReportsEffectiveWorkers(t *testing.T) {
 	onnxPath, tokPath := tempModelFiles(t)
 	orig := newRuntimeSession
 	t.Cleanup(func() { newRuntimeSession = orig })
+	var opens, closes atomic.Int64
 	newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool, onnx.ProviderConfig) (onnx.Session, error) {
-		return &fakeSession{}, nil
+		if opens.Add(1) != 1 {
+			return nil, errors.New("unexpected reopen after successful CUDA probe")
+		}
+		return &poolCloseSession{closes: &closes}, nil
 	}
 	window := 5
 	entry, err := LoadModel(config.ModelConfig{
@@ -284,6 +288,13 @@ func TestCUDABatchedLayoutReportsEffectiveWorkers(t *testing.T) {
 	}
 	if got := entry.Pool.Stats().NumWorkers; got != 1 {
 		t.Fatalf("pool workers = %d, want 1", got)
+	}
+	resp, err := entry.Pool.Embed([]string{"first", "second"})
+	if err != nil || resp.Err != nil || len(resp.Embeddings) != 2 || closes.Load() != 0 {
+		t.Fatalf("serving after probe: err=%v response=%v rows=%d closes=%d", err, resp.Err, len(resp.Embeddings), closes.Load())
+	}
+	if err := reg.Close(); err != nil || closes.Load() != 1 {
+		t.Fatalf("closing warmed session: err=%v closes=%d", err, closes.Load())
 	}
 }
 
@@ -412,8 +423,18 @@ func TestCUDABatchDeterminismTolerance(t *testing.T) {
 		return entry
 	}
 
-	t.Run("explicit tolerance accepts small drift", func(t *testing.T) {
+	// fakeSession adds batchSize to every element. The two-row check
+	// differs by one, but the wider CUDA check differs by seven.
+	t.Run("drift only outside the two-row tolerance degrades", func(t *testing.T) {
 		tol := 2.0
+		entry := run(t, &tol)
+		if entry.BatchDeterminism != "failed" || entry.BatchDeterminismReason != "dql_batch_dependence" || entry.Pool.Stats().BatchingTimeout != 0 {
+			t.Fatalf("wider probe did not disable batching: %s/%s", entry.BatchDeterminism, entry.BatchDeterminismReason)
+		}
+	})
+
+	t.Run("explicit tolerance accepts drift at the boundary", func(t *testing.T) {
+		tol := 7.0
 		entry := run(t, &tol)
 		if entry.BatchDeterminism != "passed" {
 			t.Fatalf("verdict = %q/%q, want passed", entry.BatchDeterminism, entry.BatchDeterminismReason)
@@ -498,11 +519,8 @@ func TestCUDAPoolConstructionFailureClosesOpenedSessions(t *testing.T) {
 }
 
 type poolCloseSession struct {
+	fakeSession
 	closes *atomic.Int64
-}
-
-func (s *poolCloseSession) Run([]int64, []int64, int, int, int) ([]float32, error) {
-	return make([]float32, 4), nil
 }
 
 func (s *poolCloseSession) Close() error {

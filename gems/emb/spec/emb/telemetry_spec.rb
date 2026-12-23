@@ -11,7 +11,7 @@ RSpec.describe Emb::Telemetry do
     meter_provider = OpenTelemetry.meter_provider
     example.run
   ensure
-    Thread.current[:emb_telemetry_deferrals]&.clear
+    Thread.current[:emb_telemetry_deferrals] = nil
     BatchLoader::Executor.clear_current
     restore_providers(tracer_provider, meter_provider)
   end
@@ -30,16 +30,37 @@ RSpec.describe Emb::Telemetry do
       expect(described_class.start_span('emb.embed')).to be_nil
     end
 
+    it 'propagates an eager command error without retrying' do
+      error = RedisClient::CommandError.new('rejected')
+      client = TelemetryHelpers::FakeClient.new { raise error }
+
+      expect { Emb::Proxy.new(client, :minilm)['hello'] }.to raise_error(error)
+      expect(client.commands).to eq([%w[EMB minilm hello]])
+    end
+
     it 'forces a deferred batch without raising' do
       client = TelemetryHelpers::FakeClient.new(lazy_mode: :batch)
       loader = Emb.build_batch_loader(client, :minilm, 'hello')
 
+      expect(Thread.current[:emb_telemetry_deferrals]).to be_nil
       expect(force(loader)).to eq([1.0, 2.0])
       expect(Emb::BatchScope.wrap { nil }).to be_nil
     end
   end
 
   describe 'without an SDK' do
+    it 'keeps a deferred clock when the SDK is configured between collection and dispatch' do
+      install_noop_providers
+      client = TelemetryHelpers::FakeClient.new(lazy_mode: :multi)
+      loader = Emb.build_batch_loader(client, :minilm, 'hello')
+
+      install_telemetry_sdk
+      force(loader)
+
+      expect(span_named('emb.embed').attributes['emb.dispatched']).to be(true)
+      expect(histogram('emb.client.queue.duration').count).to eq(1)
+    end
+
     it 'is inert: the same result, no raise, no export' do
       install_noop_providers
       client = TelemetryHelpers::FakeClient.new
@@ -68,6 +89,16 @@ RSpec.describe Emb::Telemetry do
       )
       point = histogram('emb.client.embed.duration', attributes: { 'emb.model' => 'minilm' })
       expect(point.count).to eq(1)
+      expect(point.attributes).to eq('emb.model' => 'minilm', 'emb.mode' => 'eager', 'emb.format' => 'binary')
+    end
+
+    it 'records a failed eager call once without changing its error' do
+      error = RedisClient::CommandError.new('rejected')
+      client = TelemetryHelpers::FakeClient.new { raise error }
+
+      expect { Emb::Proxy.new(client, :clip).image('bytes') }.to raise_error(error)
+      expect(span_named('emb.embed').status.code).to eq(OpenTelemetry::Trace::Status::ERROR)
+      expect(histogram('emb.client.embed.duration').count).to eq(1)
     end
 
     it 'spans an image call' do
@@ -132,19 +163,22 @@ RSpec.describe Emb::Telemetry do
 
     it 'collapses duplicate deferrals into one item and keeps the first timestamp' do
       client = TelemetryHelpers::FakeClient.new(lazy_mode: :multi)
-      first = Emb.build_batch_loader(client, :minilm, 'hello')
-      sleep 0.02
+      clock = 1.0
+      allow(described_class).to receive(:mono) { clock }
       Emb.build_batch_loader(client, :minilm, 'hello')
+      clock = 3.0
+      duplicate = Emb.build_batch_loader(client, :minilm, 'hello')
+      clock = 6.0
 
-      force(first)
+      force(duplicate)
 
       expect(client.commands).to eq([%w[EMB minilm hello]])
       spans = spans_named('emb.embed')
       expect(spans.size).to eq(1)
-      expect(spans.first.attributes['emb.queue']).to be >= 0.02
+      expect(spans.first.attributes['emb.queue']).to eq(5.0)
       # Both coalesced calls share the first item's entry; resolution removes it,
       # so the scope end has nothing to flush as not dispatched.
-      expect(Thread.current[:emb_telemetry_deferrals]).to be_empty
+      expect(Thread.current[:emb_telemetry_deferrals]).to be_nil
     end
 
     it 'records the queue from deferral to dispatch and leaves nothing pending' do
@@ -172,7 +206,31 @@ RSpec.describe Emb::Telemetry do
 
       expect(client.commands).to eq([%w[EMB minilm hello]])
       expect(spans_named('emb.embed').size).to eq(1)
-      expect(Thread.current[:emb_telemetry_deferrals]).to be_empty
+      expect(Thread.current[:emb_telemetry_deferrals]).to be_nil
+    end
+
+    it 'resolves a script by identity when its argument changes after registration' do
+      client = TelemetryHelpers::FakeClient.new(lazy_mode: :multi)
+      argument = +'before'
+      loader = client.eval(:minilm, 'return 1', %w[hello], [argument])
+      argument.replace('after')
+
+      Emb::BatchScope.wrap { force(loader) }
+
+      expect(spans_named('emb.embed').map(&:attributes)).to contain_exactly(
+        include('emb.operation' => 'script', 'emb.dispatched' => true)
+      )
+    end
+
+    it 'separates identical items from different clients and starts fresh after a scope flush' do
+      clients = Array.new(2) { TelemetryHelpers::FakeClient.new(lazy_mode: :multi) }
+      Emb::BatchScope.wrap do
+        clients.each { |client| 2.times { Emb::Proxy.new(client, :clip).image('same') } }
+      end
+      Emb::BatchScope.wrap { force(Emb::Proxy.new(clients.first, :clip).image('same')) }
+
+      expect(spans_named('emb.embed').map { |span| span.attributes['emb.dispatched'] }).to eq([false, false, true])
+      expect(histogram('emb.client.queue.duration').count).to eq(1)
     end
 
     it 'drains a mixed text and image scope and flushes what never dispatched' do
@@ -188,7 +246,7 @@ RSpec.describe Emb::Telemetry do
       Emb.build_batch_loader(client, :bge, 'later')
       Emb::BatchScope.wrap { nil }
 
-      expect(Thread.current[:emb_telemetry_deferrals]).to be_empty
+      expect(Thread.current[:emb_telemetry_deferrals]).to be_nil
       expect(spans_named('emb.embed').size).to eq(3)
       expect(spans_named('emb.embed').last.attributes['emb.dispatched']).to be(false)
     end
@@ -342,6 +400,23 @@ RSpec.describe Emb::Telemetry do
       expect(share.status.code).to eq(OpenTelemetry::Trace::Status::ERROR)
       expect(span_named('emb.batch').status.code).to eq(OpenTelemetry::Trace::Status::ERROR)
       expect(span_named('emb.embed').status.code).to eq(OpenTelemetry::Trace::Status::ERROR)
+    end
+
+    it 'records a fresh deferral of the same item after a failed batch' do
+      failing = true
+      client = TelemetryHelpers::FakeClient.new(lazy_mode: :multi) do
+        raise RedisClient::CommandError, 'rejected' if failing
+      end
+      loader = Emb.build_batch_loader(client, :minilm, 'hello')
+      Emb.build_batch_loader(client, :minilm, 'hello')
+      expect { force(loader) }.to raise_error(Emb::ServerError)
+
+      failing = false
+      expect(force(Emb.build_batch_loader(client, :minilm, 'hello'))).to eq([1.0, 2.0])
+      expect(spans_named('emb.embed').map { |span| span.status.code }).to eq(
+        [OpenTelemetry::Trace::Status::ERROR, OpenTelemetry::Trace::Status::UNSET]
+      )
+      expect(histogram('emb.client.queue.duration').count).to eq(2)
     end
 
     it 'attempts every share before failing closed and records each share duration' do
