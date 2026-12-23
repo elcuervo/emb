@@ -121,47 +121,13 @@ Changing `execution_provider`, `cuda_device_id`, `batch_determinism_tolerance`,
 or `image.onnx` changes the model fingerprint, so a persisted cache snapshot
 tied to the old configuration is rejected once and rebuilt.
 
-### Optional FP32 MiniLM export for CUDA
+### CUDA session startup
 
-For `EMB` and `EMB.MULTI`, the FP32 `Xenova/all-MiniLM-L6-v2` model can
-return one vector per text instead of transferring every token's hidden
-state to the CPU. The exporter fuses the six attention layers and computes
-the masked mean on the GPU. `emb` still applies L2 normalization. See the
-[throughput and precision comparison](../BENCHMARK.md#fp32-minilm-on-l4-and-t4).
-
-Run once from the repository root inside `nix develop`. The export needs
-no GPU. `uv` installs the exporter's Python dependencies in isolation; the
-serving image is unchanged. The script checks the source weights and compares
-padded and unpadded results before writing a **new** file.
-
-```bash
-just download-model
-nix shell --inputs-from . nixpkgs#uv -c uv run scripts/minilm_cuda.py \
-    models/minilm/model.onnx models/minilm/model_cuda.onnx
-```
-
-Mount the new file alongside the original tokenizer and configure a separate
-model entry:
-
-```yaml
-models:
-  minilm-cuda:
-    onnx: /models/minilm/model_cuda.onnx
-    tokenizer: /models/minilm/tokenizer.json
-    output_tensor: sentence_embedding
-    pooling: none
-    normalize: true
-    quantize: "off"
-    dim: 384
-    max_length: 128
-    execution_provider: cuda
-```
-
-The export changes floating-point reduction order. It is **not byte-identical**
-to the original, even for solo requests. Keep the original graph for existing
-byte-exact indexes, token outputs, and scripts using `emb.embed`. Setting a
-zero batching tolerance checks a graph against its own solo output; it does
-not make different graphs agree.
+emb runs the ONNX graph you supply. With batching enabled, the CUDA
+batch-independence check warms the session that serves requests, avoiding
+a second load of the same weights. If the check fails, emb closes that
+session and starts the unbatched workers. With batching disabled, workers
+start directly. No model-specific export step or additional setting is needed.
 
 ## Build and push the CUDA image
 

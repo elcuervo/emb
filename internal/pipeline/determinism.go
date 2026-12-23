@@ -62,27 +62,37 @@ func EmbeddingsEqual(a, b []byte, tolerance float64) bool {
 // It returns nil for batch-invariant graphs and ErrBatchDependence otherwise.
 // Cost: one session + three small runs, intended to run once per model at load.
 func ProbeBatchDeterminism(sessionFactory func() (onnx.Session, error), tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, tolerance float64) error {
-	return probeBatchDeterminism(sessionFactory, tok, dim, maxLen, normalize, pooling, tolerance, false)
+	sess, err := probeBatchDeterminism(sessionFactory, tok, dim, maxLen, normalize, pooling, tolerance, false)
+	if err == nil {
+		// CPU calibration can change the thread layout after the probe.
+		_ = sess.Close()
+	}
+	return err
 }
 
-// ProbeCUDABatchDeterminism also checks larger uniform and mixed batches.
-// CUDA kernels can change with row count even when there is no padding.
-// Both probes share one session; at most 15 inferences run at load.
-func ProbeCUDABatchDeterminism(sessionFactory func() (onnx.Session, error), tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, tolerance float64) error {
+// OpenCUDABatchSession checks the normal pair plus larger uniform and mixed
+// batches (at most 15 runs). CUDA's layout is fixed, so on success the caller
+// owns the warmed session. A failed probe closes it before worker fallback.
+func OpenCUDABatchSession(sessionFactory func() (onnx.Session, error), tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, tolerance float64) (onnx.Session, error) {
 	return probeBatchDeterminism(sessionFactory, tok, dim, maxLen, normalize, pooling, tolerance, true)
 }
 
-func probeBatchDeterminism(sessionFactory func() (onnx.Session, error), tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, tolerance float64, cuda bool) error {
+func probeBatchDeterminism(sessionFactory func() (onnx.Session, error), tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, tolerance float64, cuda bool) (onnx.Session, error) {
 	if dim <= 0 || maxLen <= 0 {
-		return fmt.Errorf("probe requires dim and max_length > 0 (got dim=%d max_length=%d)", dim, maxLen)
+		return nil, fmt.Errorf("probe requires dim and max_length > 0 (got dim=%d max_length=%d)", dim, maxLen)
 	}
-
 	sess, err := sessionFactory()
 	if err != nil {
-		return fmt.Errorf("opening probe session: %w", err)
+		return nil, fmt.Errorf("opening probe session: %w", err)
 	}
-	defer func() { _ = sess.Close() }()
+	if err := checkBatchDeterminism(sess, tok, dim, maxLen, normalize, pooling, tolerance, cuda); err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
+	return sess, nil
+}
 
+func checkBatchDeterminism(sess onnx.Session, tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, tolerance float64, cuda bool) error {
 	run := func(rows []Encoding) ([][]byte, error) {
 		out, _, _, err := runEncodings(context.Background(), sess, rows, dim, normalize, pooling)
 		return out, err

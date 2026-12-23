@@ -1534,17 +1534,16 @@ noise bands. Both models matched solo bytes in the 1,536-vector width sweep.
 ### FP32 MiniLM on L4 and T4
 
 Same workload and CUDA runtime as the launch study, against `0a62902991`,
-with TF32 **off throughout**. The default reuses tensor storage when shapes
-change. The [optional export](docs/aws-gpu-deployment.md#optional-fp32-minilm-export-for-cuda)
-also fuses attention and returns masked means. For 12 rows of 44 tokens the
-L4 execution trace went from 183 operators to 54, and output from 811,008
-to 18,432 bytes. This is a different model file, not a server default.
+with TF32 **off throughout**. This study compared tensor storage reuse
+alone with a separately exported graph that also fused attention and returned
+masked means. For 12 rows of 44 tokens the L4 execution trace went from
+183 operators to 54, and output from 811,008 to 18,432 bytes.
 
 Median **commands/s (p95 ms)** over 18 measured passes per cell, nine in
 each direction after warmup. Each three-way comparison ran in one Modal
 container. Shared hosts, not cross-device or cross-run comparisons.
 
-| Device / workload | Prior FP32 | Default | Default + export |
+| Device / workload | Prior FP32 | Buffer reuse | Reuse + export |
 |---|---:|---:|---:|
 | L4 uniform, three | 1,137 (12.80) | 1,414 (7.01) | 1,881 (5.14) |
 | L4 mixed, three | 681 (16.15) | 813 (11.22) | 1,029 (8.93) |
@@ -1558,7 +1557,7 @@ container. Shared hosts, not cross-device or cross-run comparisons.
 Including short and long controls (12 and 128 tokens), each arm returned
 36,864 timed vectors per device. None exceeded `1e-4` against either
 its own solo vectors or prior FP32 solo vectors (maximum `2.31e-7`).
-All 1,669 default solo results per device matched prior bytes. The export
+All 1,669 buffer-reuse solo results per device matched prior bytes. The export
 changed all 1,669. At zero tolerance both graphs disabled batching on both
 GPUs and the checked replies matched their respective solo bytes.
 
@@ -1571,6 +1570,10 @@ On the M5 Pro, five paired 384-text MiniLM replays reduced allocated bytes
 by 91% for both single- and three-text commands. Throughput changes were
 within same-build variation. MiniLM and BGE matched prior solo bytes in the
 1,536-vector CPU width sweep.
+
+The fused export above was a model preparation experiment, not a runtime
+optimization. emb does not identify or rewrite individual models. Use the
+buffer-reuse column for the stock graph, not the separate export's results.
 
 ## Reproduce
 

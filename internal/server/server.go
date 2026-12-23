@@ -1421,10 +1421,11 @@ func (s *Server) handleINFO(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	stats := pipeline.Stats{}
+	var verdict, reason string
 	if pool := entry.LoadedPool(); pool != nil {
 		stats = pool.Stats()
+		verdict, reason = entry.BatchDeterminism, entry.BatchDeterminismReason
 	}
-	verdict, reason := entry.BatchDeterminism, entry.BatchDeterminismReason
 	if verdict == "" {
 		verdict, reason = "untested", "untested"
 	}

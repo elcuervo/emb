@@ -285,7 +285,13 @@ func TestProbeCUDABatchDeterminismLaterRowDrift(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &cudaProbeSession{driftWidth: tc.width, drift: tc.drift}
-			err := ProbeCUDABatchDeterminism(func() (onnx.Session, error) { return s, nil }, cudaProbeTok{}, 2, 512, false, "none", tc.tolerance)
+			session, err := OpenCUDABatchSession(func() (onnx.Session, error) { return s, nil }, cudaProbeTok{}, 2, 512, false, "none", tc.tolerance)
+			if session != nil {
+				if err != nil || s.closes != 0 {
+					t.Fatalf("returned an unusable session: error=%v closes=%d", err, s.closes)
+				}
+				_ = session.Close()
+			}
 			if !errors.Is(err, tc.want) || s.closes != 1 {
 				t.Fatalf("error = %v, closes = %d; want %v and one close", err, s.closes, tc.want)
 			}
@@ -307,10 +313,11 @@ func TestProbeCUDABatchDeterminismBounds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &cudaProbeSession{}
-			err := ProbeCUDABatchDeterminism(func() (onnx.Session, error) { return s, nil }, cudaProbeTok{fixed: tc.fixed}, 2, tc.maxLen, false, "none", 0)
-			if err != nil || !slices.Equal(s.batchWidths, tc.want) || s.calls > 15 || s.closes != 1 {
+			session, err := OpenCUDABatchSession(func() (onnx.Session, error) { return s, nil }, cudaProbeTok{fixed: tc.fixed}, 2, tc.maxLen, false, "none", 0)
+			if err != nil || session != s || !slices.Equal(s.batchWidths, tc.want) || s.calls > 15 || s.closes != 0 {
 				t.Fatalf("error = %v, session = %+v; want widths %v within probe budget", err, s, tc.want)
 			}
+			_ = session.Close()
 		})
 	}
 }
@@ -327,8 +334,8 @@ func TestProbeCUDABatchDeterminismReleasesOnError(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &cudaProbeSession{batchErr: tc.batchErr}
-			err := ProbeCUDABatchDeterminism(func() (onnx.Session, error) { return s, nil }, cudaProbeTok{err: tc.tokErr}, 2, 128, false, "none", 0)
-			if !errors.Is(err, boom) || s.closes != 1 {
+			session, err := OpenCUDABatchSession(func() (onnx.Session, error) { return s, nil }, cudaProbeTok{err: tc.tokErr}, 2, 128, false, "none", 0)
+			if session != nil || !errors.Is(err, boom) || s.closes != 1 {
 				t.Fatalf("error = %v, closes = %d; want underlying error and one close", err, s.closes)
 			}
 		})

@@ -827,13 +827,6 @@ func (e *ModelEntry) ensurePool() error {
 	if st, statErr := os.Stat(cfg.ONNX); statErr == nil {
 		e.ModelSize = st.Size()
 	}
-	// Quantization label from the resolved weight path — the prod siglip2 file is
-	// text_model_int8.onnx, and the decision-model exports ship model_int8.onnx.
-	if isQuantizedWeights(cfg.ONNX) {
-		e.Quantization = "int8"
-	} else {
-		e.Quantization = "fp32"
-	}
 	out, ok := outInfo[cfg.OutputTensor]
 	if !ok {
 		name, rank := selectOutputTensor(outInfo)
@@ -880,19 +873,8 @@ func (e *ModelEntry) ensurePool() error {
 	}
 
 	sessionFactoryFor := func(threads int) (onnx.Session, error) {
-		return newRuntimeSession(
-			modelData,
-			cfg.ONNX,
-			inputNames,
-			[]string{cfg.OutputTensor},
-			cfg.Dim,
-			out.Rank,
-			threads,
-			cfg.InterOpThreads,
-			execMode,
-			spinning,
-			providerCfg,
-		)
+		return newRuntimeSession(modelData, cfg.ONNX, inputNames, []string{cfg.OutputTensor}, cfg.Dim, out.Rank,
+			threads, cfg.InterOpThreads, execMode, spinning, providerCfg)
 	}
 	sessionFactory := func() (onnx.Session, error) { return sessionFactoryFor(intraThreads) }
 
@@ -918,21 +900,28 @@ func (e *ModelEntry) ensurePool() error {
 	// is off by config (nothing to gate). The verdict is computed at most
 	// once per model lifetime: ensurePool runs once (GetOrInit's once / the
 	// Preload path).
-	probe := pipeline.ProbeBatchDeterminism
-	if isCUDA {
-		probe = pipeline.ProbeCUDABatchDeterminism
+	var verified onnx.Session
+	var probeErr error
+	if timeoutMS > 0 {
+		tolerance := e.BatchDeterminismTolerance()
+		if isCUDA {
+			verified, probeErr = pipeline.OpenCUDABatchSession(sessionFactory, tok, cfg.Dim, cfg.MaxLength, cfg.Normalize, cfg.Pooling, tolerance)
+		} else {
+			probeErr = pipeline.ProbeBatchDeterminism(sessionFactory, tok, cfg.Dim, cfg.MaxLength, cfg.Normalize, cfg.Pooling, tolerance)
+		}
 	}
-	if timeoutMS <= 0 {
+	switch {
+	case timeoutMS <= 0:
 		e.BatchDeterminism, e.BatchDeterminismReason = "untested", "untested"
-	} else if err := probe(sessionFactory, tok, cfg.Dim, cfg.MaxLength, cfg.Normalize, cfg.Pooling, e.BatchDeterminismTolerance()); err != nil {
+	case probeErr != nil:
 		reason := "probe_error"
-		if errors.Is(err, pipeline.ErrBatchDependence) {
+		if errors.Is(probeErr, pipeline.ErrBatchDependence) {
 			reason = "dql_batch_dependence"
 		}
 		e.BatchDeterminism, e.BatchDeterminismReason = "failed", reason
-		log.Printf("  %s: batch determinism probe failed (%v) — degrading to unbatched (worker pool); batch_determinism=failed reason=%s", e.Name, err, reason)
+		log.Printf("  %s: batch determinism probe failed (%v) — degrading to unbatched (worker pool); batch_determinism=failed reason=%s", e.Name, probeErr, reason)
 		timeoutMS = 0
-	} else {
+	default:
 		e.BatchDeterminism, e.BatchDeterminismReason = "passed", "passed"
 	}
 
@@ -1013,9 +1002,15 @@ func (e *ModelEntry) ensurePool() error {
 	}
 
 	poolFactory := func() (onnx.Session, error) {
-		sess, err := sessionFactoryFor(intraThreads)
-		if err != nil {
-			return nil, err
+		sess := verified
+		if sess != nil {
+			verified = nil // NewPool takes ownership, including on rollback.
+		} else {
+			var err error
+			sess, err = sessionFactoryFor(intraThreads)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if admitCPU {
 			width := intraThreads
@@ -1617,14 +1612,14 @@ func loadModel(cfg config.ModelConfig, name string, preload bool) (*ModelEntry, 
 	// resolveModelConfig fills metadata from the graph; it never fails.
 	_ = resolveModelConfig(&cfg, name)
 
+	// Publish the resolved precision before lazy load so INFO can read it
+	// without racing session creation.
+	precision := "fp32"
+	if isQuantizedWeights(cfg.ONNX) {
+		precision = "int8"
+	}
 	if cfg.Quantize == "on" || cfg.Quantize == "auto" {
-		// Name the weights in use, so an int8 mount that fell back to fp32 is a log
-		// line rather than a mystery.
-		label := "fp32"
-		if isQuantizedWeights(cfg.ONNX) {
-			label = "int8"
-		}
-		log.Printf("  %s: quantization=%s weights=%s", name, label, filepath.Base(cfg.ONNX))
+		log.Printf("  %s: quantization=%s weights=%s", name, precision, filepath.Base(cfg.ONNX))
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -1632,9 +1627,10 @@ func loadModel(cfg config.ModelConfig, name string, preload bool) (*ModelEntry, 
 	}
 
 	entry := &ModelEntry{
-		Name: name,
-		Dim:  cfg.Dim,
-		cfg:  cfg,
+		Name:         name,
+		Dim:          cfg.Dim,
+		cfg:          cfg,
+		Quantization: precision,
 	}
 
 	if cfg.Image != nil {

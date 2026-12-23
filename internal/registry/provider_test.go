@@ -259,8 +259,12 @@ func TestCUDABatchedLayoutReportsEffectiveWorkers(t *testing.T) {
 	onnxPath, tokPath := tempModelFiles(t)
 	orig := newRuntimeSession
 	t.Cleanup(func() { newRuntimeSession = orig })
+	var opens, closes atomic.Int64
 	newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool, onnx.ProviderConfig) (onnx.Session, error) {
-		return &fakeSession{}, nil
+		if opens.Add(1) != 1 {
+			return nil, errors.New("unexpected reopen after successful CUDA probe")
+		}
+		return &poolCloseSession{closes: &closes}, nil
 	}
 	window := 5
 	entry, err := LoadModel(config.ModelConfig{
@@ -284,6 +288,13 @@ func TestCUDABatchedLayoutReportsEffectiveWorkers(t *testing.T) {
 	}
 	if got := entry.Pool.Stats().NumWorkers; got != 1 {
 		t.Fatalf("pool workers = %d, want 1", got)
+	}
+	resp, err := entry.Pool.Embed([]string{"first", "second"})
+	if err != nil || resp.Err != nil || len(resp.Embeddings) != 2 || closes.Load() != 0 {
+		t.Fatalf("serving after probe: err=%v response=%v rows=%d closes=%d", err, resp.Err, len(resp.Embeddings), closes.Load())
+	}
+	if err := reg.Close(); err != nil || closes.Load() != 1 {
+		t.Fatalf("closing warmed session: err=%v closes=%d", err, closes.Load())
 	}
 }
 
@@ -508,11 +519,8 @@ func TestCUDAPoolConstructionFailureClosesOpenedSessions(t *testing.T) {
 }
 
 type poolCloseSession struct {
+	fakeSession
 	closes *atomic.Int64
-}
-
-func (s *poolCloseSession) Run([]int64, []int64, int, int, int) ([]float32, error) {
-	return make([]float32, 4), nil
 }
 
 func (s *poolCloseSession) Close() error {
