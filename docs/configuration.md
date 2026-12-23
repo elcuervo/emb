@@ -691,11 +691,16 @@ To avoid changing the CPU softmax reduction order, the batcher keeps rows
 with a partial four-token group after a full group from crossing the next
 multiple of four. A 13-token row can share width 15 but not 16. A multi-text
 `EMB` still counts as one request, but incompatible rows may run separately
-inside its window. When several multi-text commands share a window with no
-single-text requests, the batcher can also run short rows together instead
-of padding them to the longest row. For example, two commands with lengths
-12, 44 and 128 each can use three two-row runs rather than one six-row run
-at width 128. This does not extend the collection window.
+inside its window.
+
+For a single CPU command within the token budget that needs no such
+separation, the batcher can group rows up to half the longest length
+in a separate run. It does so only when this saves at least 64 slots and
+at least 25% of the padded work. For example, lengths 12, 44 and 128 use
+216 slots (two rows at 44 and one at 128) instead of 384. When several
+multi-text commands share a window with no single-text requests, the batcher
+can group similar lengths across commands: two such commands can use three
+two-row runs. Neither policy extends the collection window.
 
 On CUDA, extra launches can cost more than the padding they save. Length
 differences do not close a window early. Single-text windows run together.

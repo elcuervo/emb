@@ -228,8 +228,22 @@ func isLowerHex(s string) bool {
 // entry ("<model>:<sha>:..."), which share the same cache map. The text is
 // hashed so keys stay bounded in length instead of embedding the payload.
 func textCacheKey(model, text string) string {
-	sum := sha256.Sum256([]byte(text))
-	return "txt:" + model + ":" + hex.EncodeToString(sum[:])
+	var digest textDigest
+	digest.hash([]byte(text))
+	return digest.key(model)
+}
+
+// Only the digest is independent of the model. Keep it in a fixed buffer so
+// building a key needs no intermediate hex string.
+type textDigest [sha256HexLen]byte
+
+func (d *textDigest) hash(text []byte) {
+	sum := sha256.Sum256(text)
+	hex.Encode(d[:], sum[:])
+}
+
+func (d *textDigest) key(model string) string {
+	return "txt:" + model + ":" + string(d[:])
 }
 
 // perModel returns (creating on demand) the stats bucket for a model.

@@ -82,8 +82,43 @@ func TestBatcherSplitRows(t *testing.T) {
 			},
 		},
 		{
-			name:    "lone compatible command",
+			name:    "lone CPU command uses one narrower run",
 			budget:  16384,
+			widths:  [][]int{{12, 44, 128}},
+			calls:   []runCall{{2, 44, 2}, {1, 128, 2}},
+			answers: []answer{{[]int{0, 1, 0}, 2, 2 + 3}},
+		},
+		{
+			name:    "CPU saves exactly 64 and a quarter at token budget",
+			budget:  192,
+			widths:  [][]int{{128, 64}},
+			calls:   []runCall{{1, 128, 2}, {1, 64, 2}},
+			answers: []answer{{[]int{0, 0}, 2, 2 + 3}},
+		},
+		{
+			name:    "CPU saves 63 despite more total padding",
+			budget:  16384,
+			widths:  [][]int{{12, 40, 75}},
+			calls:   []runCall{{3, 75, 2}},
+			answers: []answer{{[]int{0, 1, 2}, 1, 2}},
+		},
+		{
+			name:    "CPU short maximum saves 146 of 585 slots",
+			budget:  16384,
+			widths:  [][]int{{12, 44, 117, 117, 117}},
+			calls:   []runCall{{5, 117, 2}},
+			answers: []answer{{[]int{0, 1, 2, 3, 4}, 1, 2}},
+		},
+		{
+			name:    "mandatory CPU tail preempts optional split",
+			budget:  16384,
+			widths:  [][]int{{12, 44, 128, 13}},
+			calls:   []runCall{{3, 128, 2}, {1, 13, 2}},
+			answers: []answer{{[]int{0, 1, 2, 0}, 2, 2 + 3}},
+		},
+		{
+			name:    "oversized CPU command skips optional split",
+			budget:  183,
 			widths:  [][]int{{12, 44, 128}},
 			calls:   []runCall{{3, 128, 2}},
 			answers: []answer{{[]int{0, 1, 2}, 1, 2}},
@@ -205,6 +240,69 @@ func TestBatcherSplitRows(t *testing.T) {
 				}
 				runs := int64(len(tc.calls) + 1)
 				checkBatchTotals(t, b, tokens, slots, int64(len(results)+1), runs, 0, runs)
+			})
+		})
+	}
+}
+
+func TestBatcherCPUHalvesMatchSolo(t *testing.T) {
+	s := &invariantSession{}
+	b := NewBatcher(s, fakeTok{}, 8, 128, true, "mean", 0, 32, 16384, 0)
+	defer b.Close()
+	texts := []string{strings.Repeat("a", 128), strings.Repeat("b", 12), strings.Repeat("c", 68), strings.Repeat("d", 44)}
+	mixed, err := b.Embed(texts)
+	if err != nil || mixed.Err != nil || len(mixed.Embeddings) != len(texts) {
+		t.Fatalf("mixed response = %+v, %v", mixed, err)
+	}
+	if want := []runCall{{2, 128, 8}, {2, 44, 8}}; !slices.Equal(s.calls, want) {
+		t.Fatalf("runs = %v, want %v", s.calls, want)
+	}
+	for i := range texts {
+		solo, err := b.Embed(texts[i : i+1])
+		if err != nil || solo.Err != nil || len(solo.Embeddings) != 1 || !bytes.Equal(mixed.Embeddings[i], solo.Embeddings[0]) {
+			t.Fatalf("row %d = %v, solo = %+v, %v", i, mixed.Embeddings[i], solo, err)
+		}
+	}
+}
+
+func TestBatcherCPUHalvesFailure(t *testing.T) {
+	for _, failure := range []error{errors.New("failed inference"), context.Canceled, permit.ErrBusy} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			inBatchModes(t, func(t *testing.T, workers int) {
+				b, s, first := startPaddingBatch(t, workers, 32, 16384)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				s.failAt, s.failure = 2, failure
+				if failure == context.Canceled {
+					s.failAt = 0
+				} else if failure == permit.ErrBusy {
+					s.failAt = 3
+				}
+				out := queueTexts(b, ctx, strings.Repeat("a", 12), strings.Repeat("b", 128), strings.Repeat("c", 44))
+				s.runRelease <- struct{}{}
+				<-first
+				waitOn(t, s.runStarted)
+				if failure == context.Canceled {
+					cancel()
+				}
+				releaseSplitRun(s)
+				attempts, wait := 1, 2
+				if failure == permit.ErrBusy {
+					waitOn(t, s.runStarted)
+					releaseSplitRun(s)
+					attempts, wait = 2, 2+3
+				}
+				if r := splitResponse(t, out, attempts, wait); !errors.Is(r.Err, failure) || len(r.Embeddings) != 0 {
+					t.Fatalf("failed command = %+v", r)
+				}
+				// The gate and first run reached inference. Only successful
+				// work, including rows completed before cancellation, counts.
+				tokens, slots := int64(1), int64(1)
+				if failure == context.Canceled || failure == permit.ErrBusy {
+					tokens += 12 + 44
+					slots += 2 * 44
+				}
+				checkBatchTotals(t, b, tokens, slots, 2, 2, 1, int64(1+attempts))
 			})
 		})
 	}

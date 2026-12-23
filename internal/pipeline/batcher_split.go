@@ -8,14 +8,15 @@ const (
 	noSplit splitPlan = iota
 	cpuTails
 	cpuBands
-	cudaHalves
+	splitHalves
 )
 
 // Zero denotes the widest run; negative keys are narrower padding bands.
 // On CPU, displaced scalar tails need their own reduction groups (positive
-// keys). CUDA permits just one narrower band, regardless of scalar tails.
+// keys). A halves plan has just one narrower band and no displaced tails
+// that require separate runs.
 func (p splitPlan) rowGroup(n, width int) int {
-	if p == cudaHalves {
+	if p == splitHalves {
 		if n <= width/2 {
 			return -1
 		}
@@ -38,12 +39,12 @@ func (b *Batcher) splitPlan(batch []batchItem, window batchShape) splitPlan {
 	if b.maxBatchTokens <= 0 || window.rows <= len(batch) {
 		return noSplit
 	}
-	if b.cuda {
-		return cudaSplitPlan(batch, window)
+	if b.cuda || (len(batch) == 1 && window.tokens <= b.maxBatchTokens) {
+		return b.halvesPlan(batch, window)
 	}
 
-	// Keep lone CPU commands and windows containing single-text requests
-	// intact unless a row crosses a reduction boundary.
+	// Keep oversized CPU commands and windows containing single-text
+	// requests intact unless a row crosses a reduction boundary.
 	plan := cpuTails
 	if len(batch) > 1 {
 		plan = cpuBands
@@ -64,19 +65,25 @@ func (b *Batcher) splitPlan(batch []batchItem, window batchShape) splitPlan {
 	return noSplit
 }
 
-// Pay for a second CUDA launch only when it saves at least 512 slots and
-// a quarter of the original padded work. Total padding is an upper bound
-// on savings, so efficient windows need no per-row scan or scratch space.
-func cudaSplitPlan(batch []batchItem, window batchShape) splitPlan {
+// Pay for a second run only if it saves a quarter of the padded work
+// and at least 64 CPU or 512 CUDA slots. Total padding bounds savings,
+// but only CUDA can skip the row scan: CPU tails take precedence.
+func (b *Batcher) halvesPlan(batch []batchItem, window batchShape) splitPlan {
 	padded := int64(window.rows) * int64(window.width)
-	minSaved := max(int64(512), (padded+3)/4)
-	if padded-int64(window.tokens) < minSaved {
-		return noSplit
+	minSaved := max(int64(64), (padded+3)/4)
+	if b.cuda {
+		minSaved = max(minSaved, 512)
+		if padded-int64(window.tokens) < minSaved {
+			return noSplit
+		}
 	}
 	shortRows, shortWidth := 0, 0
 	for i := range batch {
 		for _, enc := range batch[i].encs {
 			n := len(enc.InputIDs)
+			if !b.cuda && cpuTails.rowGroup(n, window.width) != 0 {
+				return cpuTails
+			}
 			if n <= window.width/2 {
 				shortRows++
 				shortWidth = max(shortWidth, n)
@@ -84,7 +91,7 @@ func cudaSplitPlan(batch []batchItem, window batchShape) splitPlan {
 		}
 	}
 	if int64(shortRows)*int64(window.width-shortWidth) >= minSaved {
-		return cudaHalves
+		return splitHalves
 	}
 	return noSplit
 }

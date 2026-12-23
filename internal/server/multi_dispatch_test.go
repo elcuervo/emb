@@ -87,16 +87,26 @@ func TestMultiDispatchConcurrentMisses(t *testing.T) {
 }
 
 func BenchmarkMultiDispatchCached(b *testing.B) {
-	for _, n := range []int{1, 2, 4} {
-		b.Run(fmt.Sprintf("pairs=%d", n), func(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		texts []string
+	}{
+		{"pairs=1", []string{"benchmark"}},
+		{"pairs=2", []string{"benchmark", "benchmark"}},
+		{"pairs=4", []string{"benchmark", "benchmark", "benchmark", "benchmark"}},
+		{"long-identical", []string{fmt.Sprintf("%0512d", 1), fmt.Sprintf("%0512d", 1)}},
+		{"long-different", []string{fmt.Sprintf("%0512d", 1), fmt.Sprintf("%0512d", 2)}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			n := len(tc.texts)
 			reg := registry.New()
 			s := New("127.0.0.1:0", reg, "", "1MB", nil)
 			cmd := redcon.Command{Args: [][]byte{[]byte("EMB.MULTI")}}
-			for i := range n {
+			for i, text := range tc.texts {
 				model := fmt.Sprintf("model-%d", i)
 				reg.Add(model, &registry.ModelEntry{Name: model, Dim: 384})
-				s.cache.Set(textCacheKey(model, "benchmark"), make([]byte, 384*4))
-				cmd.Args = append(cmd.Args, []byte(model), []byte("benchmark"))
+				s.cache.Set(textCacheKey(model, text), make([]byte, 384*4))
+				cmd.Args = append(cmd.Args, []byte(model), []byte(text))
 			}
 			var c multiDispatchConn
 			b.ReportAllocs()

@@ -1913,11 +1913,19 @@ func (s *Server) dispatchMultiPairs(ctx context.Context, pairs, results [][]byte
 		// When every pair fits, answer hits inline and launch only misses.
 		// The caller takes the last slot (or all slots with serial dispatch).
 		var pending *sync.WaitGroup
+		var digest textDigest
 		for i := range n {
-			p, hit := s.probeMultiPair(pairs, results, i)
-			if hit {
+			p := multiPair{model: string(pairs[2*i]), started: time.Now()}
+			text := pairs[2*i+1]
+			if i == 0 || !bytes.Equal(text, pairs[2*i-1]) {
+				digest.hash(text)
+			}
+			p.key = digest.key(p.model)
+			if s.probeMultiPair(p, results, i) {
 				continue
 			}
+			// Only a miss needs an owned copy for inference.
+			p.text = string(text)
 			if fanOut == 1 || i == n-1 {
 				results[i] = s.resolveMultiPair(ctx, p)
 				continue
@@ -1935,19 +1943,47 @@ func (s *Server) dispatchMultiPairs(ctx context.Context, pairs, results [][]byte
 
 	// Keep the same scheduling for cacheless inference and large commands.
 	// Each slot has one writer, regardless of completion order.
-	jobs := make(chan int)
+	type job struct {
+		index  int
+		shared *textDigest
+	}
+	jobs := make(chan job)
 	var wg sync.WaitGroup
 	for range fanOut {
 		wg.Go(func() {
-			for i := range jobs {
-				if p, hit := s.probeMultiPair(pairs, results, i); !hit {
-					results[i] = s.resolveMultiPair(ctx, p)
+			for j := range jobs {
+				i := j.index
+				p := multiPair{model: string(pairs[2*i]), started: time.Now()}
+				text := pairs[2*i+1]
+				if s.cache != nil {
+					digest := j.shared
+					if digest == nil {
+						digest = new(textDigest)
+						digest.hash(text)
+					}
+					p.key = digest.key(p.model)
+					if s.probeMultiPair(p, results, i) {
+						continue
+					}
 				}
+				p.text = string(text)
+				results[i] = s.resolveMultiPair(ctx, p)
 			}
 		})
 	}
+	// Only repeated texts need a digest shared by workers. Publish one
+	// immutable digest per run; unrelated texts still hash in parallel.
+	var shared *textDigest
 	for i := range n {
-		jobs <- i
+		sameNext := s.cache != nil && i+1 < n && bytes.Equal(pairs[2*i+1], pairs[2*i+3])
+		if sameNext && shared == nil {
+			shared = new(textDigest)
+			shared.hash(pairs[2*i+1])
+		}
+		jobs <- job{i, shared}
+		if !sameNext {
+			shared = nil
+		}
 	}
 	close(jobs)
 	wg.Wait()
@@ -2032,17 +2068,13 @@ func (s *Server) recordMultiPair(p multiPair, attribution requestAttribution, fa
 
 // A miss carries its key and start time through dispatch: don't repeat the
 // first probe or lose its latency when a worker takes over.
-func (s *Server) probeMultiPair(pairs, results [][]byte, i int) (multiPair, bool) {
-	p := multiPair{model: string(pairs[i*2]), text: string(pairs[i*2+1]), started: time.Now()}
-	if s.cache != nil {
-		p.key = textCacheKey(p.model, p.text)
-		if emb, ok := s.cache.Get(p.key); ok {
-			results[i] = emb
-			s.recordMultiPair(p, requestAttribution{cachedTexts: 1, attributed: true}, false)
-			return p, true
-		}
+func (s *Server) probeMultiPair(p multiPair, results [][]byte, i int) bool {
+	if emb, ok := s.cache.Get(p.key); ok {
+		results[i] = emb
+		s.recordMultiPair(p, requestAttribution{cachedTexts: 1, attributed: true}, false)
+		return true
 	}
-	return p, false
+	return false
 }
 
 func (s *Server) resolveMultiPair(ctx context.Context, p multiPair) []byte {
