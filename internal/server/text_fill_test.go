@@ -36,17 +36,17 @@ func TestTextFillClaim(t *testing.T) {
 		t.Fatal("unexpected hit")
 	}
 	first := textMiss{key: key}
-	s.reserveText(entry, &first)
+	s.reserveText(entry, &first, true)
 	other := &registry.ModelEntry{Name: entry.Name}
 	second := textMiss{key: key}
-	s.reserveText(other, &second)
+	s.reserveText(other, &second, true)
 	if !first.owner || !second.owner || first.fill == second.fill {
 		t.Fatal("two model generations shared an owner")
 	}
 	s.finishText(other, second, nil, pipeline.ErrClosed, false)
 	// A reader paused after its miss resumes once the successful owner has retired.
 	s.finishText(entry, first, []byte("winner"), nil, false)
-	got, attr, err := s.resolveTextMiss(t.Context(), entry, "shared", key, true)
+	got, attr, err := s.resolveTextMiss(t.Context(), entry, "shared", key)
 	st := s.cache.Stats()
 	if err != nil || string(got) != "winner" || attr.cachedTexts != 1 || st.Hits != 1 || st.Misses != 1 || entry.Pool.Stats().Runs != 0 || len(s.fills.active) != 0 {
 		t.Fatalf("late resolution = %q %v, cache %+v, attribution %+v", got, err, st, attr)
@@ -58,10 +58,10 @@ func TestTextFillCapacity(t *testing.T) {
 	slots := make([]textMiss, maxTextFills)
 	for i := range slots {
 		slots[i].key = textCacheKey(entry.Name, fmt.Sprint(i))
-		s.reserveText(entry, &slots[i])
+		s.reserveText(entry, &slots[i], true)
 	}
 	m := textMiss{key: slots[0].key}
-	s.reserveText(entry, &m)
+	s.reserveText(entry, &m, true)
 	if m.owner || m.fill == nil || m.fill != slots[0].fill {
 		t.Fatal("existing key not joinable at capacity")
 	}
@@ -94,7 +94,7 @@ func TestTextFillReversedOwners(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 2)
 	for _, batch := range []*textBatch{&a, &b} {
-		go func() { done <- batch.complete(ctx, s, entry, true) }()
+		go func() { done <- batch.complete(ctx, s, entry) }()
 	}
 	for range 2 {
 		if err := <-done; err != nil {
@@ -215,6 +215,96 @@ func TestTextFillOwnerFailure(t *testing.T) {
 				t.Fatal("leaked permit")
 			}
 		})
+	}
+}
+
+func TestTextFillRetryAfterReplacement(t *testing.T) {
+	for _, scenario := range []string{"active", "published", "waiter canceled"} {
+		t.Run(scenario, func(t *testing.T) {
+			s, entry := fillServer(t, idBasedSession{})
+			key := textCacheKey(entry.Name, "shared")
+			a, c := textMiss{key: key}, textMiss{key: key}
+			s.reserveText(entry, &a, true)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			// B has joined A but hasn't read its outcome. Retire A and install
+			// C before B can retry. If B joins C, it inherits a second timeout.
+			s.fills.onJoin = func(string) {
+				if c.owner {
+					s.finishText(entry, c, nil, context.DeadlineExceeded, true)
+					return
+				}
+				s.finishText(entry, a, nil, context.DeadlineExceeded, true)
+				s.reserveText(entry, &c, true)
+				switch scenario {
+				case "published":
+					s.finishText(entry, c, []byte("winner"), nil, false)
+				case "waiter canceled":
+					cancel()
+				}
+			}
+			got, attr, err := s.embedTexts(ctx, entry, entry.Name, []string{"shared"})
+			st, pool := s.cache.Stats(), entry.Pool.Stats()
+			if st.Misses != 1 || s.cache.perModel(entry.Name).joined.Load() != 0 {
+				t.Fatalf("failed fill counted as another miss or a join: %+v", st)
+			}
+			if scenario == "published" {
+				if err != nil || string(got[0]) != "winner" || attr.cachedTexts != 1 || !attr.attributed || st.Hits != 1 || pool.Requests != 0 || len(s.fills.active) != 0 {
+					t.Fatalf("published result: %q, %v, %+v, %+v, %+v", got, err, attr, st, pool)
+				}
+				return
+			}
+			if s.fills.active[fillKey{entry, key}] != c.fill || c.fill == nil {
+				t.Fatal("retry displaced or retired the replacement owner")
+			}
+			s.finishText(entry, c, nil, context.DeadlineExceeded, true)
+			if scenario == "waiter canceled" {
+				if !errors.Is(err, context.Canceled) || pool.Requests != 0 || st.Entries != 0 || st.Hits != 0 {
+					t.Fatalf("canceled waiter: %v, %+v, %+v", err, st, pool)
+				}
+				return
+			}
+			if err != nil || len(got[0]) != 16 || !attr.attributed || attr.cachedTexts != 0 || pool.Requests != 1 || pool.Runs != 1 || st.Hits != 0 || st.Entries != 1 {
+				t.Fatalf("independent retry: %x, %v, %+v, %+v, %+v", got, err, attr, st, pool)
+			}
+			if cached, ok := s.cache.Get(key); !ok || !bytes.Equal(cached, got[0]) {
+				t.Fatal("replacement timeout lost the successful retry")
+			}
+		})
+	}
+}
+
+func TestTextFillRetryHitWithJoinedSibling(t *testing.T) {
+	s, entry := fillServer(t, idBasedSession{})
+	a := textMiss{key: textCacheKey(entry.Name, "retry")}
+	b := textMiss{key: textCacheKey(entry.Name, "joined")}
+	s.reserveText(entry, &a, true)
+	s.reserveText(entry, &b, true)
+	publish := sync.OnceFunc(func() {
+		s.finishText(entry, a, nil, context.DeadlineExceeded, true)
+		s.cache.Set(a.key, []byte("cached"))
+		s.finishText(entry, b, []byte("shared"), nil, false)
+	})
+	s.fills.onJoin = func(string) { publish() }
+	got, attr, err := s.embedTexts(t.Context(), entry, entry.Name, []string{"retry", "joined"})
+	if err != nil || string(got[0]) != "cached" || string(got[1]) != "shared" || attr != (requestAttribution{cachedTexts: 1, attributed: true}) {
+		t.Fatalf("mixed resolution: %q, %+v, %v", got, attr, err)
+	}
+	if st := s.cache.Stats(); st.Hits != 1 || st.Misses != 2 || s.cache.perModel(entry.Name).joined.Load() != 1 || entry.Pool.Stats().Requests != 0 {
+		t.Fatalf("mixed resolution accounting: %+v, pool %+v", st, entry.Pool.Stats())
+	}
+}
+
+func TestTextFillRetryFailsOnce(t *testing.T) {
+	g := &fillGateSession{entered: make(chan struct{}), resume: make(chan struct{}), budget: permit.NewBudget(1), fail: context.DeadlineExceeded}
+	close(g.resume)
+	s, entry := fillServer(t, g)
+	owner := textMiss{key: textCacheKey(entry.Name, "shared")}
+	s.reserveText(entry, &owner, true)
+	s.fills.onJoin = func(string) { s.finishText(entry, owner, nil, context.Canceled, true) }
+	_, _, err := s.embedTexts(t.Context(), entry, entry.Name, []string{"shared"})
+	if !errors.Is(err, context.DeadlineExceeded) || g.calls.Load() != 1 || len(s.fills.active) != 0 || s.cache.Stats().Entries != 0 {
+		t.Fatalf("retry error %v, calls %d, active %d, cache %+v", err, g.calls.Load(), len(s.fills.active), s.cache.Stats())
 	}
 }
 

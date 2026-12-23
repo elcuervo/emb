@@ -1,6 +1,9 @@
 package pipeline
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 type splitPlan uint8
 
@@ -105,7 +108,14 @@ func (b *Batcher) runSplit(batch []batchItem, window batchShape, plan splitPlan)
 	byWidth := make(map[int]int)
 	results := make([]Response, len(batch))
 	vectors := make([][]byte, window.rows)
+	var byDeadline []int
 	for i := range batch {
+		if !batch[i].req.Deadline.IsZero() {
+			if byDeadline == nil {
+				byDeadline = make([]int, 0, len(batch)-i)
+			}
+			byDeadline = append(byDeadline, i)
+		}
 		encs := batch[i].encs
 		results[i].Embeddings = vectors[:len(encs):len(encs)]
 		vectors = vectors[len(encs):]
@@ -122,14 +132,16 @@ func (b *Batcher) runSplit(batch []batchItem, window batchShape, plan splitPlan)
 		}
 	}
 
+	// All callers wait for the whole window. Preserve its latest nonzero
+	// deadline even for groups missing that caller's rows. Order candidates
+	// once so each failed or abandoned caller is discarded at most once.
+	slices.SortFunc(byDeadline, func(i, j int) int {
+		return batch[j].req.Deadline.Compare(batch[i].req.Deadline)
+	})
 	encs := make([]Encoding, 0, largest)
-	deadlines := make([]time.Time, 0, len(batch))
 	for _, group := range groups {
-		// A failed or abandoned command must not consume another admission
-		// or contribute a deadline to an unrelated command's run.
 		live := group[:0]
 		encs = encs[:0]
-		deadlines = deadlines[:0]
 		tokens, prev := 0, -1
 		for _, r := range group {
 			i := r.request
@@ -141,9 +153,6 @@ func (b *Batcher) runSplit(batch []batchItem, window batchShape, plan splitPlan)
 						results[i].Err = err
 						b.errors.Add(1)
 					}
-				}
-				if results[i].Err == nil {
-					deadlines = append(deadlines, it.req.Deadline)
 				}
 			}
 			if results[i].Err != nil {
@@ -157,7 +166,17 @@ func (b *Batcher) runSplit(batch []batchItem, window batchShape, plan splitPlan)
 		if len(live) == 0 {
 			continue
 		}
-		part := b.infer(encs, deadlines, tokens)
+		var deadline time.Time
+		for len(byDeadline) > 0 {
+			i := byDeadline[0]
+			req := &batch[i].req
+			if results[i].Err == nil && (req.Ctx == nil || req.Ctx.Err() == nil) {
+				deadline = req.Deadline
+				break
+			}
+			byDeadline = byDeadline[1:]
+		}
+		part := b.infer(encs, []time.Time{deadline}, tokens)
 		prev = -1
 		for j, r := range live {
 			out := &results[r.request]

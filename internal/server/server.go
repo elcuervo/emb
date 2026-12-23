@@ -1096,7 +1096,7 @@ func (s *Server) embedTexts(ctx context.Context, entry *registry.ModelEntry, mod
 	for i := range misses {
 		batch.claim(s, entry, i)
 	}
-	if err := batch.complete(ctx, s, entry, true); err != nil {
+	if err := batch.complete(ctx, s, entry); err != nil {
 		return nil, requestAttribution{}, err
 	}
 	return results, batch.attr, nil
@@ -2091,7 +2091,7 @@ func (s *Server) resolveMultiPair(ctx context.Context, p multiPair) []byte {
 			s.recordMultiPair(p, requestAttribution{cachedTexts: 1, attributed: true}, false)
 			return emb
 		}
-		emb, attribution, err := s.resolveTextMiss(ctx, entry, p.text, p.key, true)
+		emb, attribution, err := s.resolveTextMiss(ctx, entry, p.text, p.key)
 		s.recordMultiPair(p, attribution, err != nil)
 		return emb
 	}

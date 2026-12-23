@@ -302,10 +302,10 @@ func TestInferenceBenchAttribution(t *testing.T) {
 	for _, tt := range []struct {
 		name, cache      string
 		a, b             inferenceModelCounters
-		offered, success  int64
+		offered, success int64
 		errors           int64
 		rows, runs, hits int64
-		wantValid       bool
+		wantValid        bool
 	}{
 		{"coalesced-mixed", "mixed", inferenceModelCounters{Hits: 1, Misses: 4, Requests: 2, Runs: 1}, inferenceModelCounters{Hits: 3}, 3, 3, 0, 2, 1, 4, true},
 		{"all-hit", "warm", inferenceModelCounters{Hits: 3}, inferenceModelCounters{Hits: 3}, 4, 3, 0, 0, 0, 6, true},
@@ -383,9 +383,9 @@ func TestInferenceBenchWarmSaturationRefillsEachClient(t *testing.T) {
 		}
 	}
 	res := runInferenceBenchPass(t, addr, srv, models, inferenceBenchCase{dispatch: "multi", models: models}, inferenceBenchOptions{
-		cache: "warm", load: "saturation", clients: 4, rate: 1, duration: 75 * time.Millisecond,
+		cache: "warm", load: "saturation", clients: 4, rate: 1, duration: inferenceBenchTimeout, maxPerClient: 2,
 	}, inferenceTestTimer{start: toggle(true), stop: toggle(false)})
-	if !res.Valid || res.Rate != nil || res.Offered != res.Completed || res.Completed <= 4 || res.Errors != 0 || res.Dropped != 0 ||
+	if !res.Valid || res.Rate != nil || res.Offered != res.Completed || res.Completed != 8 || res.Errors != 0 || res.Dropped != 0 ||
 		*res.Rows != 0 || *res.Runs != 0 || *res.CachedLegs != 2*res.Completed {
 		t.Fatalf("warm saturation failed to sustain successful work without pacing: %+v", res)
 	}
@@ -395,7 +395,7 @@ func TestInferenceBenchWarmSaturationRefillsEachClient(t *testing.T) {
 		t.Fatalf("expected four sustained client connections, observed %v", byClient)
 	}
 	for addr, commands := range byClient {
-		if commands < 2 {
+		if commands != 2 {
 			t.Fatalf("client %s did not refill after a reply: %v", addr, byClient)
 		}
 	}

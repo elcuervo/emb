@@ -307,6 +307,13 @@ assigned to a phase. On a server that predates these fields the event is the
 original six fields, which a reader must treat as "not measured" rather than as
 zero.
 
+When concurrent text requests share an in-flight cache miss, only the owner
+reports the inference phases. A request served entirely by joining other
+requests still counts toward volume and latency, but reports `attributed 0`:
+it neither ran inference nor hit the reply cache. `MONITOR` does not distinguish
+these joins from other unmeasured work. Treat attributed sample counts in
+`emb-top` as a subset of completions, not a count of all requests.
+
 `INFO [section...]` renders Redis-format sections; with no argument it returns
 all of them:
 

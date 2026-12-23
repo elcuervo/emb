@@ -159,6 +159,7 @@ type inferenceBenchOptions struct {
 	rate         float64
 	duration     time.Duration
 	coldCapacity int
+	maxPerClient int64 // optional saturation bound for deterministic refill tests
 }
 
 func newInferenceReport(srv *Server, method string, lengths [3]int) inferenceBenchReport {
@@ -197,7 +198,9 @@ func BenchmarkInferencePairs(b *testing.B) {
 			for _, load := range loads {
 				for _, clients := range ceilings {
 					name := fmt.Sprintf("%s/%s/%s/clients=%d", tc.name, cache, load, clients)
-					opts := inferenceBenchOptions{cache, load, clients, rate, duration, coldCapacity}
+					opts := inferenceBenchOptions{
+						cache: cache, load: load, clients: clients, rate: rate, duration: duration, coldCapacity: coldCapacity,
+					}
 					sample := 0
 					b.Run(name, func(b *testing.B) {
 						var res inferenceBenchResult
@@ -581,7 +584,7 @@ func runInferenceBenchPass(tb testing.TB, addr string, srv *Server, models []inf
 		for i := range clients {
 			cl := &clients[i]
 			wg.Go(func() {
-				for time.Now().Before(deadline) {
+				for time.Now().Before(deadline) && (opts.maxPerClient == 0 || cl.offered < opts.maxPerClient) {
 					idx := next.Add(1) - 1
 					if opts.cache == "cold" && idx >= int64(len(frames)) {
 						exhausted.Store(true)

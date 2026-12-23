@@ -41,11 +41,14 @@ type textMiss struct {
 
 // Reserve after resolution and quarantine admission. The second lookup and
 // retirement serialize with each other, closing the miss-to-claim gap.
-func (s *Server) reserveText(entry *registry.ModelEntry, m *textMiss) []byte {
+// Independent retries can become owners, but never wait on or replace a
+// newer fill. If one exists they use the same unregistered path as overflow.
+func (s *Server) reserveText(entry *registry.ModelEntry, m *textMiss, join bool) []byte {
 	id := fillKey{entry, m.key}
 	s.fills.mu.Lock()
 	defer s.fills.mu.Unlock()
-	if f := s.fills.active[id]; f != nil {
+	f := s.fills.active[id]
+	if join && f != nil {
 		m.fill = f
 		return nil
 	}
@@ -53,7 +56,7 @@ func (s *Server) reserveText(entry *registry.ModelEntry, m *textMiss) []byte {
 		return value
 	}
 	m.owner = true
-	if len(s.fills.active) < maxTextFills {
+	if f == nil && len(s.fills.active) < maxTextFills {
 		if s.fills.active == nil {
 			s.fills.active = make(map[fillKey]*textFill)
 		}
@@ -111,7 +114,7 @@ func (b *textBatch) claim(s *Server, entry *registry.ModelEntry, i int) {
 	if len(b.misses) > 1 && entry.BatchDeterminism != "passed" {
 		// A batch-sensitive graph must see its original neighbors.
 		m.owner = true
-	} else if hit := s.reserveText(entry, m); hit != nil {
+	} else if hit := s.reserveText(entry, m, true); hit != nil {
 		b.results[m.index] = hit
 		b.attr.cachedTexts++
 	}
@@ -123,57 +126,69 @@ func (b *textBatch) claim(s *Server, entry *registry.ModelEntry, i int) {
 	}
 }
 
-func (s *Server) resolveTextMiss(ctx context.Context, entry *registry.ModelEntry, text, key string, allowRetry bool) ([]byte, requestAttribution, error) {
+func (s *Server) resolveTextMiss(ctx context.Context, entry *registry.ModelEntry, text, key string) ([]byte, requestAttribution, error) {
 	b := textBatch{texts: []string{text}, results: make([][]byte, 1), misses: []textMiss{{key: key}}}
 	b.claim(s, entry, 0)
-	err := b.complete(ctx, s, entry, allowRetry)
+	err := b.complete(ctx, s, entry)
 	return b.results[0], b.attr, err
+}
+
+func (b *textBatch) submit(ctx context.Context, s *Server, entry *registry.ModelEntry, owned []string, misses []textMiss) error {
+	resp, err := entry.Pool.EmbedContext(ctx, owned)
+	if err == nil {
+		err = resp.Err
+	}
+	retry := err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		(len(owned) > 1 && !errors.Is(err, permit.ErrBusy) && !errors.Is(err, pipeline.ErrClosed)))
+	row := 0
+	for _, m := range misses {
+		if !m.owner {
+			continue
+		}
+		if err == nil {
+			b.results[m.index] = resp.Embeddings[row]
+			row++
+		}
+		s.finishText(entry, m, b.results[m.index], err, retry)
+	}
+	if err != nil {
+		return err
+	}
+	b.attr.dispatchWait += resp.DispatchWait
+	b.attr.admissionWait += resp.AdmissionWait
+	b.attr.run += resp.Run
+	b.attr.attributed = true
+	return nil
 }
 
 // Publish every owned key before waiting on any other owner. Two commands
 // may have reserved opposite halves of [A,B] and [B,A].
-func (b *textBatch) complete(ctx context.Context, s *Server, entry *registry.ModelEntry, allowRetry bool) error {
+func (b *textBatch) complete(ctx context.Context, s *Server, entry *registry.ModelEntry) error {
 	if len(b.owned) > 0 {
-		resp, err := entry.Pool.EmbedContext(ctx, b.owned)
-		if err == nil {
-			err = resp.Err
-		}
-		retry := err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-			(len(b.owned) > 1 && !errors.Is(err, permit.ErrBusy) && !errors.Is(err, pipeline.ErrClosed)))
-		row := 0
-		for _, m := range b.misses {
-			if !m.owner {
-				continue
-			}
-			if err == nil {
-				b.results[m.index] = resp.Embeddings[row]
-				row++
-			}
-			s.finishText(entry, m, b.results[m.index], err, retry)
-		}
-		if err != nil {
+		if err := b.submit(ctx, s, entry, b.owned, b.misses); err != nil {
 			return err
 		}
-		b.attr = fromResponse(b.attr.cachedTexts, resp)
 	}
 	for _, m := range b.misses {
 		if m.owner || m.fill == nil {
 			continue
 		}
 		value, retry, err := s.awaitText(ctx, entry, m)
-		if retry && allowRetry {
-			if ctx.Err() != nil {
-				return ctx.Err()
+		if retry {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			// The previous group may have failed on a different input. Give
-			// this text one independent attempt under the original deadline.
-			var own requestAttribution
-			value, own, err = s.resolveTextMiss(ctx, entry, b.texts[m.index], m.key, false)
-			b.attr.cachedTexts += own.cachedTexts
-			b.attr.dispatchWait += own.dispatchWait
-			b.attr.admissionWait += own.admissionWait
-			b.attr.run += own.run
-			b.attr.attributed = b.attr.attributed || own.attributed
+			// Recheck the cache, then make at most one independent attempt
+			// with this caller's original deadline and no sibling inputs.
+			own := textMiss{index: m.index, key: m.key}
+			if hit := s.reserveText(entry, &own, false); hit != nil {
+				b.results[m.index] = hit
+				b.attr.cachedTexts++
+				b.attr.attributed = true
+			} else if err := b.submit(ctx, s, entry, b.texts[m.index:m.index+1], []textMiss{own}); err != nil {
+				return err
+			}
+			continue
 		}
 		if err != nil {
 			return err

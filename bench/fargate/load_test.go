@@ -119,33 +119,44 @@ func startRubyLoad(t *testing.T, texts []string, port, clients, pipeline int, tw
 const fixtureBlob = "$4\r\na\x00bc\r\n"
 const fixtureTwin = "*2\r\n" + fixtureBlob + "$8\r\n\x00b\r\ne123\r\n"
 
-func TestRubyLoadReplaysTwinPipelines(t *testing.T) {
-	const count = 29 // 3 balanced clients have batches of 8 and a partial tail.
-	const clients, pipeline = 3, 8
-	texts := make([]string, count)
-	for i := range texts {
-		texts[i] = fmt.Sprintf("text \x00%d", i)
-	}
-	observed := make([]string, count)
-	port, done := recordingRESP(t, clients, func(client int, conn net.Conn) error {
+// Ruby hands connected sockets to workers through a queue. Only the first
+// command identifies the partition; TCP accept order does not.
+func recordPartitions(t *testing.T, count, clients, reps, pipeline int, reply string, command func(int) []string) (int, func()) {
+	t.Helper()
+	observed := make([]int, clients*reps)
+	port, done := recordingRESP(t, len(observed), func(socket int, conn net.Conn) error {
 		reader := bufio.NewReader(conn)
-		first, last := client*count/clients, (client+1)*count/clients
+		args, err := readRecordedCommand(reader)
+		if err != nil {
+			return err
+		}
+		offset := socket / clients * count // repetitions run sequentially
+		client := 0
+		for client < clients && !slices.Equal(args, command(offset+client*count/clients)) {
+			client++
+		}
+		if client == clients {
+			return fmt.Errorf("unexpected partition start on socket %d: %q", socket, args)
+		}
+		observed[socket] = client
+		first, last := offset+client*count/clients, offset+(client+1)*count/clients
 		for start := first; start < last; start += pipeline {
 			end := min(start+pipeline, last)
 			// Withhold replies until the entire batch arrives. A serial driver
 			// or a final batch that pads beyond its input range cannot pass.
 			for i := start; i < end; i++ {
+				if i == first {
+					continue // already checked when identifying the partition
+				}
 				args, err := readRecordedCommand(reader)
 				if err != nil {
 					return fmt.Errorf("command %d: %w", i, err)
 				}
-				want := []string{"EMB.MULTI", "left", texts[i], "right", texts[i]}
-				if !slices.Equal(args, want) {
+				if want := command(i); !slices.Equal(args, want) {
 					return fmt.Errorf("command %d = %q, want %q", i, args, want)
 				}
-				observed[i] = args[2]
 			}
-			if _, err := io.WriteString(conn, strings.Repeat(fixtureTwin, end-start)); err != nil {
+			if _, err := io.WriteString(conn, strings.Repeat(reply, end-start)); err != nil {
 				return err
 			}
 		}
@@ -154,13 +165,38 @@ func TestRubyLoadReplaysTwinPipelines(t *testing.T) {
 		}
 		return nil
 	})
+	return port, func() {
+		t.Helper()
+		done()
+		for rep := range reps {
+			partitions := observed[rep*clients : (rep+1)*clients]
+			slices.Sort(partitions)
+			for i, id := range partitions {
+				if id != i {
+					t.Fatalf("repetition %d: expected each partition once, got %v", rep, partitions)
+				}
+			}
+		}
+	}
+}
+
+func TestRubyLoadReplaysTwinPipelines(t *testing.T) {
+	const count = 29 // 3 balanced clients have batches of 8 and a partial tail.
+	const clients, pipeline = 3, 8
+	texts := make([]string, count)
+	for i := range texts {
+		texts[i] = fmt.Sprintf("text \x00%d", i)
+	}
+	port, done := recordPartitions(t, count, clients, 1, pipeline, fixtureTwin, func(i int) []string {
+		return []string{"EMB.MULTI", "left", texts[i], "right", texts[i]}
+	})
 	latencies, out, err := startRubyLoad(t, texts, port, clients, pipeline, true)
 	if err != nil {
 		t.Fatalf("load.rb: %v\n%s", err, out)
 	}
 	done()
 	var summary struct{ Count int }
-	if err := json.Unmarshal(out, &summary); err != nil || summary.Count != len(observed) {
+	if err := json.Unmarshal(out, &summary); err != nil || summary.Count != count {
 		t.Fatalf("load.rb summary %q: %v", out, err)
 	}
 	data, err := os.ReadFile(latencies)
@@ -191,30 +227,8 @@ func TestUniqueCellReplaysTheMatrix(t *testing.T) {
 	for _, pipeline := range []int{1, 8} {
 		t.Run(fmt.Sprintf("pipeline=%d", pipeline), func(t *testing.T) {
 			o := &options{model: "minilm", count: count, outDir: t.TempDir()}
-			port, done := recordingRESP(t, clients*reps, func(socket int, conn net.Conn) error {
-				rep, client := socket/clients, socket%clients
-				first, last := client*count/clients, (client+1)*count/clients
-				reader := bufio.NewReader(conn)
-				for start := first; start < last; start += pipeline {
-					end := min(start+pipeline, last)
-					for i := start; i < end; i++ {
-						args, err := readRecordedCommand(reader)
-						if err != nil {
-							return err
-						}
-						want := []string{"EMB", o.model, fmt.Sprintf("benchmark text %016d", rep*count+i)}
-						if !slices.Equal(args, want) {
-							return fmt.Errorf("request %d in repetition %d: got %q, want %q", i, rep, args, want)
-						}
-					}
-					if _, err := io.WriteString(conn, strings.Repeat(fixtureBlob, end-start)); err != nil {
-						return err
-					}
-				}
-				if _, err := reader.ReadByte(); err != io.EOF {
-					return fmt.Errorf("client sent more than its corpus share: %v", err)
-				}
-				return nil
+			port, done := recordPartitions(t, count, clients, reps, pipeline, fixtureBlob, func(i int) []string {
+				return []string{"EMB", o.model, fmt.Sprintf("benchmark text %016d", i)}
 			})
 			var res result
 			if err := collectUniqueCell(o, &res, 1, port, 1, clients, pipeline); err != nil {

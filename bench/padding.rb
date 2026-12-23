@@ -18,11 +18,30 @@ class PaddingServer
     layout = JSON.parse(@control.readline)
     warn JSON.generate(layout.merge(binary: binary))
     @port = Integer(layout.fetch('addr').split(':').last)
+  ensure
+    unless @port
+      child&.close
+      close if @control
+    end
   end
 
   def close
     @control.close
-    raise 'server benchmark failed' unless Process.wait2(@pid).last.success?
+    return unless @pid
+
+    pid, @pid = @pid, nil
+    status = wait_for_exit(pid, 3)
+    unless status
+      signal_child(pid, 'TERM')
+      unless wait_for_exit(pid, 1)
+        signal_child(pid, 'KILL')
+        Process.detach(pid).join(1)
+      end
+    end
+    return if $! # Preserve the startup or replay error that triggered cleanup.
+
+    raise 'server benchmark shutdown timed out' unless status
+    raise 'server benchmark failed' unless status.success?
   end
 
   def snapshot
@@ -85,6 +104,23 @@ class PaddingServer
   end
 
   private
+
+  def wait_for_exit(pid, seconds)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+    loop do
+      result = Process.wait2(pid, Process::WNOHANG)
+      return result.last if result
+      return if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+      sleep 0.05
+    end
+  end
+
+  def signal_child(pid, signal)
+    Process.kill(signal, pid)
+  rescue Errno::ESRCH
+    # The child exited between the poll and the signal; still reap it.
+  end
 
   def reply_digest(replies)
     digest = Digest::SHA256.new
@@ -232,5 +268,9 @@ begin
     end
   end
 ensure
-  servers.each_value(&:close)
+  begin
+    servers['base']&.close
+  ensure
+    servers[other]&.close
+  end
 end

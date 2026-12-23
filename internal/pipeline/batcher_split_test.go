@@ -343,6 +343,95 @@ func TestBatcherCUDAMixedCommands(t *testing.T) {
 	}
 }
 
+// Each permit becomes available after two virtual milliseconds. As at the
+// CPU gate, expiration while queued refuses the run before it reaches ONNX.
+type delayedAdmissionSession struct {
+	recordingSession
+}
+
+func (s *delayedAdmissionSession) RunContextAdmitted(ctx context.Context, ids, mask []int64, rows, width, dim int) ([]float32, time.Duration, error) {
+	start := time.Now()
+	select {
+	case <-ctx.Done():
+		return nil, time.Since(start), ctx.Err()
+	case <-time.After(2 * time.Millisecond):
+	}
+	hidden, err := s.Run(ids, mask, rows, width, dim)
+	return hidden, time.Since(start), err
+}
+
+func TestBatcherSplitWindowDeadline(t *testing.T) {
+	inBatchModes(t, func(t *testing.T, workers int) {
+		s := &delayedAdmissionSession{}
+		b := NewBatcher(s, fakeTok{}, 2, 128, false, "cls", 0, 3, 16384, workers)
+		defer b.Close()
+		first := queueTexts(b, nil, "x")
+		synctest.Wait() // hold the batcher at the first admission while the window fills
+
+		// The first request expires during the tail's wait (2–4 ms). The
+		// third owns no tail row but keeps the window alive for the second.
+		early, cancelEarly := context.WithTimeout(context.Background(), 3*time.Millisecond)
+		defer cancelEarly()
+		late, cancelLate := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancelLate()
+		short, long := strings.Repeat("a", 13), strings.Repeat("b", 128)
+		a := queueTexts(b, early, short, long)
+		unbounded := queueTexts(b, nil, short, long)
+		c := queueTexts(b, late, long)
+		checkReady(t, b, 3)
+		<-first
+		if r := <-a; !errors.Is(r.Err, context.DeadlineExceeded) || len(r.Embeddings) != 0 {
+			t.Fatalf("expired command = %+v", r)
+		}
+		if r := <-unbounded; r.Err != nil || len(r.Embeddings) != 2 || r.AdmissionWait != 4*time.Millisecond {
+			t.Fatalf("unbounded command = %+v", r)
+		}
+		if r := <-c; r.Err != nil || len(r.Embeddings) != 1 || r.AdmissionWait != 2*time.Millisecond {
+			t.Fatalf("later command = %+v", r)
+		}
+		if want := []runCall{{1, 1, 2}, {2, 13, 2}, {2, 128, 2}}; !slices.Equal(s.calls, want) {
+			t.Fatalf("runs = %v, want %v", s.calls, want)
+		}
+	})
+}
+
+func TestBatcherSplitDropsAbandonedWindowDeadline(t *testing.T) {
+	inBatchModes(t, func(t *testing.T, workers int) {
+		b, s, first := startPaddingBatch(t, workers, 3, 16384)
+		live, cancelLive := context.WithTimeout(context.Background(), time.Minute)
+		defer cancelLive()
+		gone, cancelGone := context.WithTimeout(context.Background(), time.Hour)
+		defer cancelGone()
+		long := strings.Repeat("c", 128)
+		mixed := queueTexts(b, nil, strings.Repeat("a", 13), strings.Repeat("b", 17), long)
+		survivor := queueTexts(b, live, long)
+		abandoned := queueTexts(b, gone, long)
+		checkReady(t, b, 3)
+		s.runRelease <- struct{}{}
+		<-first
+		waitOn(t, s.runStarted)
+		cancelGone() // neither bounded caller participates in either tail
+		releaseSplitRun(s)
+		for range 2 {
+			waitOn(t, s.runStarted)
+			releaseSplitRun(s)
+		}
+		if r := splitResponse(t, mixed, 3, 2+3+4); r.Err != nil || len(r.Embeddings) != 3 {
+			t.Fatalf("mixed command = %+v", r)
+		}
+		if r := splitResponse(t, survivor, 1, 4); r.Err != nil || len(r.Embeddings) != 1 {
+			t.Fatalf("survivor = %+v", r)
+		}
+		if r := splitResponse(t, abandoned, 0, 0); !errors.Is(r.Err, context.Canceled) || len(r.Embeddings) != 0 {
+			t.Fatalf("abandoned command = %+v", r)
+		}
+		want := []time.Time{DeadlineOf(gone), DeadlineOf(live), DeadlineOf(live)}
+		if !slices.Equal(s.deadlines[1:], want) {
+			t.Fatalf("admission deadlines = %v, want %v", s.deadlines[1:], want)
+		}
+	})
+}
+
 func TestBatcherSplitFailureIsolation(t *testing.T) {
 	t.Run("CPU", func(t *testing.T) { testSplitFailure(t, onnx.ProviderCPU, 1) })
 	// Five short rows save enough padding for the extra CUDA launch.
