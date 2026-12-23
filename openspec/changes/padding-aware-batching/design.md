@@ -26,6 +26,12 @@ Keep multi-text commands whole for window admission. If a shorter row would cros
 
 Execute groups in first-occurrence order. Charge each physical run once and scatter embeddings back to input positions. Sum only participating runs' phases once per command. Recheck cancellations before subsequent admissions and discard partial output on any error without poisoning independent commands.
 
+### Bound CUDA launches separately from CPU padding
+
+Select the policy by resolved provider, including `auto`. CPU reduction boundaries are not CUDA constraints. On CUDA collect up to the existing real-token, count and time bounds. For multi-text windows consider just one partition at half the maximum width. Require at least 512 saved slots and 25% of the original padded size to justify a second launch. Coalesce single-text traffic and preserve count-only mode.
+
+Set `use_tf32=0` on CUDA sessions. A different arithmetic mode can affect even solo outputs, so invalidate CUDA snapshot fingerprints without changing CPU fingerprints. Keep the configured tolerance. Check wider uniform and mixed batches against solo output before enabling CUDA batching, degrading to the existing one-row path on failure.
+
 ### Keep the existing dispatch loop
 
 Apply the rule only to active batching with a positive effective token ceiling, after the existing count and real-token constraints. Treat it as another window bound, not a replacement timeout. Keep the current ready-item order, flush the existing prefix once and carry the triggering request whole into the new window. No looking ahead, bypassing long requests or waiting for a compatible request. Honor idle drain, timeout, count saturation and immediate dispatch of a lone oversized item. Track shape in batch-local scalars, reset on every flush including canceled-only windows, and do not let known-canceled work force a split. Keep normal tokenization errors local to the requester.

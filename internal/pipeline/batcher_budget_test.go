@@ -624,16 +624,20 @@ func checkReady(t *testing.T, b *Batcher, want int) {
 	}
 }
 
-func startPaddingBatch(t *testing.T, workers, maxBatch, budget int) (*Batcher, *paddingSession, chan Response) {
+func startPaddingBatch(t *testing.T, workers, maxBatch, budget int, opts ...BatcherOption) (*Batcher, *paddingSession, chan Response) {
 	t.Helper()
 	s := &paddingSession{gatedSession: gatedSession{
 		runStarted: make(chan struct{}, 16),
 		runRelease: make(chan struct{}),
 	}}
-	b := NewBatcher(s, &paddingTok{}, 2, 128, false, "cls", 10, maxBatch, budget, workers)
+	p, err := NewPool(func() (onnx.Session, error) { return s, nil }, &paddingTok{}, 1, 2, 128, false, "cls", 10, maxBatch, budget, workers, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := p.batcher
 	t.Cleanup(func() {
 		close(s.runRelease)
-		_ = b.Close()
+		_ = p.Close()
 	})
 	start := time.Now()
 	first := queueTexts(b, nil, "x")
@@ -763,6 +767,63 @@ func TestBatcherPaddingBoundaries(t *testing.T) {
 				}
 				runs := int64(len(tc.want) + 1)
 				checkBatchTotals(t, b, tokens, slots, int64(len(results)+1), runs, 0, runs)
+			})
+		})
+	}
+}
+
+func TestBatcherCUDAWindowLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		maxBatch int
+		budget   int
+		widths   []int
+		want     []runCall
+	}{
+		{"time", 32, 16384, []int{13, 45, 127, 13, 45, 127, 13, 45}, []runCall{{8, 127, 2}}},
+		{"count", 8, 16384, []int{128, 13, 13, 13, 13, 13, 13, 13}, []runCall{{8, 128, 2}}},
+		{"real tokens", 32, 141, []int{13, 128}, []runCall{{2, 128, 2}}},
+		{"carry", 32, 140, []int{13, 128, 12}, []runCall{{1, 13, 2}, {2, 128, 2}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inBatchModes(t, func(t *testing.T, workers int) {
+				b, s, first := startPaddingBatch(t, workers, tc.maxBatch, tc.budget, WithProvider(onnx.ProviderCUDA))
+				out := make([]chan Response, len(tc.widths))
+				tokens, slots := int64(1), int64(1)
+				for i, n := range tc.widths {
+					out[i] = queueTexts(b, nil, strings.Repeat("x", n))
+					tokens += int64(n)
+				}
+				checkReady(t, b, len(out))
+				start := time.Now()
+				s.runRelease <- struct{}{}
+				<-first
+				for _, run := range tc.want {
+					waitOn(t, s.runStarted)
+					var wantDelay time.Duration
+					if tc.name == "time" {
+						wantDelay = b.timeout
+					}
+					if elapsed := time.Since(start); elapsed != wantDelay {
+						t.Fatalf("dispatch after %s, want %s", elapsed, wantDelay)
+					}
+					s.runRelease <- struct{}{}
+					slots += int64(run.batchSize * run.seqLen)
+				}
+				synctest.Wait()
+				if !slices.Equal(s.calls[1:], tc.want) {
+					t.Fatalf("runs = %v, want %v", s.calls[1:], tc.want)
+				}
+				for i, ch := range out {
+					if len(ch) != 1 {
+						t.Fatalf("request %d got %d responses", i, len(ch))
+					}
+					if r := <-ch; r.Err != nil || len(r.Embeddings) != 1 {
+						t.Fatalf("request %d = %+v", i, r)
+					}
+				}
+				runs := int64(len(tc.want) + 1)
+				checkBatchTotals(t, b, tokens, slots, int64(len(out)+1), runs, 0, runs)
 			})
 		})
 	}

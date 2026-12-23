@@ -412,8 +412,18 @@ func TestCUDABatchDeterminismTolerance(t *testing.T) {
 		return entry
 	}
 
-	t.Run("explicit tolerance accepts small drift", func(t *testing.T) {
+	// fakeSession adds batchSize to every element. The two-row check
+	// differs by one, but the wider CUDA check differs by seven.
+	t.Run("drift only outside the two-row tolerance degrades", func(t *testing.T) {
 		tol := 2.0
+		entry := run(t, &tol)
+		if entry.BatchDeterminism != "failed" || entry.BatchDeterminismReason != "dql_batch_dependence" || entry.Pool.Stats().BatchingTimeout != 0 {
+			t.Fatalf("wider probe did not disable batching: %s/%s", entry.BatchDeterminism, entry.BatchDeterminismReason)
+		}
+	})
+
+	t.Run("explicit tolerance accepts drift at the boundary", func(t *testing.T) {
+		tol := 7.0
 		entry := run(t, &tol)
 		if entry.BatchDeterminism != "passed" {
 			t.Fatalf("verdict = %q/%q, want passed", entry.BatchDeterminism, entry.BatchDeterminismReason)

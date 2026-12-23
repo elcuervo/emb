@@ -1467,6 +1467,70 @@ The Modal path runs the real `Dockerfile.cuda` image directly on the GPU; it
 does not exercise Docker's NVIDIA container runtime or the AWS deployment
 wrapper. Use `scripts/gpu-smoke.sh` on a GPU host for that boundary.
 
+### CUDA launch and precision controls
+
+Compared with `23b605f5d8` (CPU-style padding splits on all devices), on the
+same GPU within each comparison. MiniLM FP32, 128-token cap, cache off,
+eight RESP clients, one outstanding command each. Each pass shuffled 128
+commands with a fixed seed. Widths were 12/44/128, 13/45/127 (odd), or 44
+(uniform). With three texts per command the shuffle preceded grouping.
+The CPU and GPU sweeps above are historical, not the baseline for these deltas.
+
+First, isolate each change. Medians of six measured passes per cell in
+forward/reverse stage order after warmup, **commands/s**. Launch policy
+keeps CUDA windows together during collection and allows at most one
+beneficial width split. The precision stage also disables TF32; the final
+stage adds the expanded startup check. The no-split control uses full FP32.
+
+| Device / workload | Baseline | Launch policy | + FP32 | + wider probe | FP32, no split |
+|---|---:|---:|---:|---:|---:|
+| T4 mixed, three | 401 | 387 | 372 | 378 | 289 |
+| T4 mixed, one | 782 | 874 | 928 | 927 | 853 |
+| T4 uniform, three | 798 | 859 | 827 | 801 | 803 |
+| T4 odd, three | 368 | 435 | 425 | 420 | 299 |
+| L4 mixed, three | 638 | 876 | 690 | 665 | 560 |
+| L4 mixed, one | 906 | 1,610 | 1,321 | 1,342 | 1,394 |
+| L4 uniform, three | 1,535 | 1,518 | 1,164 | 1,177 | 1,181 |
+| L4 odd, three | 462 | 885 | 712 | 690 | 558 |
+
+Then repeat baseline/final in ABBA order with nine measured passes per
+block. Medians over 18 passes per revision, not a pooled latency percentile:
+
+| Device / workload | Commands/s before → after | p95 ms before → after | Runs/pass before → after |
+|---|---:|---:|---:|
+| T4 mixed, three | 452 → 483 | 27.15 → 20.03 | 90 → 48 |
+| T4 mixed, one | 939 → 901 | 11.94 → 10.36 | 80.5 → 32 |
+| T4 uniform, three | 864 → 846 | 10.18 → 10.62 | 32 → 32 |
+| T4 odd, three | 416 → 499 | 27.59 → 19.03 | 138 → 48 |
+| L4 mixed, three | 663 → 691 | 18.41 → 13.94 | 92.5 → 48.5 |
+| L4 mixed, one | 916 → 1,372 | 12.08 → 7.28 | 79 → 32 |
+| L4 uniform, three | 1,548 → 1,196 | 6.73 → 7.76 | 32 → 32 |
+| L4 odd, three | 482 → 707 | 24.54 → 13.15 | 137.5 → 48 |
+
+T4 mixed throughput changed direction between runs; do not infer a general
+speedup. On L4, uniform work lost 23% throughput even with unchanged launch
+counts. The staged comparison isolates the cost of giving up TF32. This is
+a precision tradeoff, not throughput parity with the former TF32 build.
+
+Compare each result with **solo inference at the same precision**. In the
+extended run the L4 baseline exceeded `1e-4` in 234/23,040 vectors. Final
+T4 and L4 had zero violations each (worst absolute error `2.04e-7` or
+less). L4 solo outputs themselves changed by up to `2.14e-4` between
+precision modes. On L4 a control build retaining TF32 and using the wider
+probe reported `failed` and served single rows with zero effective batch
+timeout. Both production images passed `just bench-gpu-modal` and both
+guarded Go CUDA integration tests ran without skipping.
+
+A separate probe timer used five paired trials after warmup. Median time
+from session creation **completion** through probe cleanup rose from
+23.8 to 124.6 ms on T4 and 18.7 to 44.6 ms on L4, once per model load.
+
+On the Apple M5 Pro CPU, five alternating comparisons with a repeated
+baseline used 96 texts per pass. Final median paired throughput changes
+were +8.6% for three-text MiniLM commands, +0.3% for single-text MiniLM
+and −0.7% for short MiniLM/BGE pairs, all inside the respective same-build
+noise bands. Both models matched solo bytes in the 1,536-vector width sweep.
+
 ## Reproduce
 
 ```bash

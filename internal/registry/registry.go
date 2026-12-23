@@ -397,6 +397,11 @@ func (e *ModelEntry) Fingerprint() (string, error) {
 			e.cfg.OutputTensor, e.Dim, e.cfg.MaxLength, e.cfg.Pooling,
 			e.cfg.Normalize, e.cfg.PadOutput, e.Quantization,
 			configuredProvider, effectiveProvider, e.cfg.CUDADeviceID, effectiveTolerance, configuredTolerance)
+		// Do not restore CUDA vectors produced before TF32 was disabled.
+		// CPU snapshots remain compatible.
+		if effectiveProvider == string(onnx.ProviderCUDA) {
+			_, _ = h.Write([]byte("\x00use_tf32=0"))
+		}
 		// Image entries ride the same snapshot, so the resolved preprocessing and
 		// output layout belong here too: they decide the bytes an image entry
 		// holds, and a same-graph edit of image.* (or of preprocessor_config.json
@@ -913,9 +918,13 @@ func (e *ModelEntry) ensurePool() error {
 	// is off by config (nothing to gate). The verdict is computed at most
 	// once per model lifetime: ensurePool runs once (GetOrInit's once / the
 	// Preload path).
+	probe := pipeline.ProbeBatchDeterminism
+	if isCUDA {
+		probe = pipeline.ProbeCUDABatchDeterminism
+	}
 	if timeoutMS <= 0 {
 		e.BatchDeterminism, e.BatchDeterminismReason = "untested", "untested"
-	} else if err := pipeline.ProbeBatchDeterminism(sessionFactory, tok, cfg.Dim, cfg.MaxLength, cfg.Normalize, cfg.Pooling, e.BatchDeterminismTolerance()); err != nil {
+	} else if err := probe(sessionFactory, tok, cfg.Dim, cfg.MaxLength, cfg.Normalize, cfg.Pooling, e.BatchDeterminismTolerance()); err != nil {
 		reason := "probe_error"
 		if errors.Is(err, pipeline.ErrBatchDependence) {
 			reason = "dql_batch_dependence"
@@ -1017,7 +1026,7 @@ func (e *ModelEntry) ensurePool() error {
 		}
 		return sess, nil
 	}
-	pool, err := pipeline.NewPool(poolFactory, tok, numWorkers, cfg.Dim, cfg.MaxLength, cfg.Normalize, cfg.Pooling, timeoutMS, cfg.Batching.MaxBatch, maxBatchTokens, tokenizeWorkers)
+	pool, err := pipeline.NewPool(poolFactory, tok, numWorkers, cfg.Dim, cfg.MaxLength, cfg.Normalize, cfg.Pooling, timeoutMS, cfg.Batching.MaxBatch, maxBatchTokens, tokenizeWorkers, pipeline.WithProvider(providerCfg.Provider))
 	if err != nil {
 		return fmt.Errorf("creating pool for %q: %w", e.Name, err)
 	}

@@ -44,10 +44,13 @@ func tailLimit(width int) int {
 	return width | 3
 }
 
-func (s *batchShape) add(it *batchItem) {
+func (s *batchShape) add(it *batchItem, cuda bool) {
 	s.tokens += it.tokens
 	s.rows += len(it.encs)
 	s.width = max(s.width, it.width)
+	if cuda {
+		return
+	}
 	if bound := tailLimit(it.width); bound != 0 && (s.tailLimit == 0 || bound < s.tailLimit) {
 		s.tailLimit = bound
 	}
@@ -55,12 +58,17 @@ func (s *batchShape) add(it *batchItem) {
 
 // split reports whether the next whole request needs a new window. The
 // count bound is checked before draining another item.
-func (s batchShape) split(it *batchItem, limit int) bool {
+func (s batchShape) split(it *batchItem, limit int, cuda bool) bool {
 	if limit <= 0 {
 		return false
 	}
 	if s.tokens >= limit || it.tokens > limit-s.tokens {
 		return true
+	}
+	// On CUDA, consider launch cost only after the window closes. Neither
+	// the CPU reduction boundary nor incremental padding forces a launch.
+	if cuda {
+		return false
 	}
 
 	bound := tailLimit(it.width)
@@ -86,6 +94,7 @@ type Batcher struct {
 	reqChan         chan Request
 	workChan        chan tokResult
 	session         onnx.Session
+	cuda            bool
 	tokenizer       tokenizer.Tokenizer
 	dim             int
 	maxLen          int
@@ -117,12 +126,21 @@ type Batcher struct {
 	closeErr        error
 }
 
+// BatcherOption configures a batcher before its goroutines start.
+type BatcherOption func(*Batcher)
+
+// WithProvider selects scheduling for the session's resolved provider.
+// The default is CPU.
+func WithProvider(provider onnx.Provider) BatcherOption {
+	return func(b *Batcher) { b.cuda = provider == onnx.ProviderCUDA }
+}
+
 // NewBatcher creates a windowed batch collector. maxBatch bounds the window by
-// request count; maxBatchTokens > 0 additionally bounds real tokens and
-// avoidable padding (0 = count-only). A request belongs to one window even
-// when its rows need different inference widths. tokenizeWorkers > 0 spawns dedicated
-// tokenizer goroutines so tokenization overlaps inference.
-func NewBatcher(sess onnx.Session, tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, timeoutMS, maxBatch, maxBatchTokens, tokenizeWorkers int) *Batcher {
+// request count; maxBatchTokens > 0 additionally bounds real tokens and enables
+// provider-specific padding decisions (0 = count-only). A request belongs to one
+// window even when its rows need different inference widths. tokenizeWorkers > 0
+// spawns dedicated tokenizer goroutines so tokenization overlaps inference.
+func NewBatcher(sess onnx.Session, tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, timeoutMS, maxBatch, maxBatchTokens, tokenizeWorkers int, opts ...BatcherOption) *Batcher {
 	b := &Batcher{
 		reqChan:         make(chan Request, 128),
 		workChan:        make(chan tokResult, 256),
@@ -139,6 +157,9 @@ func NewBatcher(sess onnx.Session, tok tokenizer.Tokenizer, dim, maxLen int, nor
 		done:            make(chan struct{}),
 		runDone:         make(chan struct{}),
 		accepting:       true,
+	}
+	for _, opt := range opts {
+		opt(b)
 	}
 	for range tokenizeWorkers {
 		b.producerWG.Add(1)
@@ -263,9 +284,9 @@ func (b *Batcher) run() {
 		if len(live) > 0 && len(live) < len(batch) {
 			shape = batchShape{}
 			for i := range live {
-				shape.add(&live[i])
+				shape.add(&live[i], b.cuda)
 			}
-			if next != nil && !shape.split(next, b.maxBatchTokens) {
+			if next != nil && !shape.split(next, b.maxBatchTokens, b.cuda) {
 				clear(batch[len(live):])
 				batch = live
 				return
@@ -277,12 +298,8 @@ func (b *Batcher) run() {
 		if len(live) != 0 {
 			lastDispatch = time.Now()
 			b.requests.Add(int64(len(live)))
-			var split, bands bool
-			if b.maxBatchTokens > 0 && window.rows > len(live) {
-				split, bands = splitPlan(live, window.width)
-			}
-			if split {
-				b.runSplit(live, window, bands)
+			if plan := b.splitPlan(live, window); plan != noSplit {
+				b.runSplit(live, window, plan)
 			} else {
 				all = all[:0]
 				for i := range live {
@@ -314,7 +331,7 @@ func (b *Batcher) run() {
 		if dropCanceled(tr.req) {
 			return
 		}
-		if len(batch) > 0 && shape.split(&tr.batchItem, b.maxBatchTokens) {
+		if len(batch) > 0 && shape.split(&tr.batchItem, b.maxBatchTokens, b.cuda) {
 			flush(&tr.batchItem)
 			// The caller may have left while the preceding run was in flight.
 			if dropCanceled(tr.req) {
@@ -322,7 +339,7 @@ func (b *Batcher) run() {
 			}
 		}
 		batch = append(batch, tr.batchItem)
-		shape.add(&tr.batchItem)
+		shape.add(&tr.batchItem, b.cuda)
 	}
 
 	// With dedicated tokenizer producers, the run loop must never pull raw

@@ -46,6 +46,9 @@ changelog is [gems/emb/CHANGELOG.md](gems/emb/CHANGELOG.md).
 
 ### Changed
 
+- CUDA batches avoid CPU-specific width splits. CUDA sessions disable TF32,
+  invalidating older CUDA cache entries, and check wider batches for numerical
+  drift at load time. The default tolerance remains `1e-4`.
 - Small cached `EMB.MULTI` commands answer hits without scheduling workers.
   Misses still run concurrently within the configured limit, and slots stay in
   request order for both BLOB and VALUES.

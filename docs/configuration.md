@@ -216,8 +216,11 @@ probe, so `auto` falls back to CPU with that error and explicit `cuda` fails
 model load.
 
 The resolved provider applies to every session of the model (embedding,
-scripted named sessions, and image sessions). Boot logs a greppable line per
-model:
+scripted named sessions, and image sessions). CUDA sessions disable TensorFloat-32
+(TF32) to keep FP32 batch drift within tolerance. This may reduce throughput on
+GPUs with TF32 acceleration and change vectors compared with earlier CUDA builds.
+Previously saved CUDA cache entries are invalidated; CPU snapshots are unaffected.
+Boot logs a greppable line per model:
 
 ```text
 execution_provider=cuda configured=auto device=0 reason="cuda available on device 0 (arch sm_86)"
@@ -679,7 +682,7 @@ whole request would cross the limit, the current window closes first. A
 single request larger than the limit gets its own window. `0` keeps the
 count-only policy, without padding-aware dispatch.
 
-With a positive budget, the batcher also closes a window if joining would
+On CPU with a positive budget, the batcher also closes a window if joining would
 add at least 32 padded token slots **and** more than 25% of the separate
 cost. For example, 16 and 128 tokens run separately (144 slots instead of
 256); two 128-token rows can still share one run.
@@ -693,6 +696,12 @@ single-text requests, the batcher can also run short rows together instead
 of padding them to the longest row. For example, two commands with lengths
 12, 44 and 128 each can use three two-row runs rather than one six-row run
 at width 128. This does not extend the collection window.
+
+On CUDA, extra launches can cost more than the padding they save. Length
+differences do not close a window early. Single-text windows run together.
+For multi-text work with a positive token budget, CUDA uses at most two runs,
+and only splits when doing so saves at least 512 padded slots and at least
+25% of the unsplit work. The configured token and request limits still apply.
 
 The server returns one ordered reply per command. `EMB.STATS` counts the
 actual inference runs and successful token slots, not one run per reply.
@@ -714,13 +723,12 @@ Dynamic-quantized int8 exports do **not**: they derive activation scales from
 the whole batch tensor's min/max (`DynamicQuantizeLinear`), so each text's
 vector shifts slightly depending on batch composition.
 
-No extra flag is needed — determinism is enforced by construction at load time.
-Whenever a model loads with a batching window enabled, emb runs a one-shot probe
-(two canned texts, embedded once each alone and once co-batched; byte-compared
-on CPU, compared with the effective tolerance on CUDA; milliseconds, cached for
-the model's lifetime). The probe is a fast guard for the common dynamic-scale
-and reduction-order drift, not an exhaustive proof across every batch shape or
-precision: use `batch_determinism_tolerance` to bound CUDA elementwise drift,
+Whenever a model loads with a batching window enabled, emb compares two
+fixed texts embedded alone and together. CUDA also checks every row of
+eight-text batches with similar and mixed lengths against solo inference.
+The verdict is cached for the model's lifetime. The probe guards against
+dynamic-scale and reduction-order drift but cannot prove correctness for
+every batch shape. Use `batch_determinism_tolerance` to bound CUDA elementwise drift,
 and `0` only when byte-exactness is required (as on CPU):
 
 - **Probe passes** (fp32 / static-QDQ graphs): batching stays enabled.

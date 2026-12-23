@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/elcuervo/emb/internal/onnx"
 	"github.com/elcuervo/emb/internal/permit"
 )
 
@@ -41,8 +42,10 @@ func TestBatcherSplitRows(t *testing.T) {
 		runs      int
 		waitUS    int
 	}
+	cuda := []BatcherOption{WithProvider(onnx.ProviderCUDA)}
 	for _, tc := range []struct {
 		name    string
+		opts    []BatcherOption
 		budget  int
 		widths  [][]int
 		calls   []runCall
@@ -127,10 +130,42 @@ func TestBatcherSplitRows(t *testing.T) {
 			calls:   []runCall{{5, 128, 2}},
 			answers: []answer{{[]int{0, 1, 2, 3, 4}, 1, 2}},
 		},
+		{
+			name:    "CUDA saves 511 despite more total padding",
+			opts:    cuda,
+			budget:  16384,
+			widths:  [][]int{{13, 13, 13, 13, 13, 13, 54}, {127}},
+			calls:   []runCall{{8, 127, 2}},
+			answers: []answer{{[]int{0, 1, 2, 3, 4, 5, 6}, 1, 2}, {[]int{7}, 1, 2}},
+		},
+		{
+			name:    "CUDA saves exactly 512 and a quarter",
+			opts:    cuda,
+			budget:  16384,
+			widths:  [][]int{{128, 128, 128, 128, 128, 128, 128, 65}, {64, 64, 64, 64, 64, 64, 64, 64}},
+			calls:   []runCall{{8, 128, 2}, {8, 64, 2}},
+			answers: []answer{{[]int{0, 1, 2, 3, 4, 5, 6, 7}, 1, 2}, {[]int{0, 1, 2, 3, 4, 5, 6, 7}, 1, 3}},
+		},
+		{
+			name:    "CUDA saves 512 but less than a quarter",
+			opts:    cuda,
+			budget:  16384,
+			widths:  [][]int{{64, 64, 64, 64, 64, 64, 64, 64}, {128, 128, 128, 128, 128, 128, 128, 128, 128}},
+			calls:   []runCall{{17, 128, 2}},
+			answers: []answer{{[]int{0, 1, 2, 3, 4, 5, 6, 7}, 1, 2}, {[]int{8, 9, 10, 11, 12, 13, 14, 15, 16}, 1, 2}},
+		},
+		{
+			name:    "CUDA count-only ignores savings",
+			opts:    cuda,
+			budget:  0,
+			widths:  [][]int{{13, 13, 13, 13, 13}, {127}},
+			calls:   []runCall{{6, 127, 2}},
+			answers: []answer{{[]int{0, 1, 2, 3, 4}, 1, 2}, {[]int{5}, 1, 2}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inBatchModes(t, func(t *testing.T, workers int) {
-				b, s, first := startPaddingBatch(t, workers, 32, tc.budget)
+				b, s, first := startPaddingBatch(t, workers, 32, tc.budget, tc.opts...)
 				results := make([]chan Response, len(tc.widths))
 				tokens, slots := int64(1), int64(1) // include the gate
 				id := 'a'
@@ -175,27 +210,69 @@ func TestBatcherSplitRows(t *testing.T) {
 	}
 }
 
+func TestBatcherCUDAMixedCommands(t *testing.T) {
+	for _, widths := range [][3]int{{12, 44, 128}, {13, 45, 127}} {
+		short, mid, long := widths[0], widths[1], widths[2]
+		inBatchModes(t, func(t *testing.T, workers int) {
+			b, s, first := startPaddingBatch(t, workers, 7, 16384, WithProvider(onnx.ProviderCUDA))
+			var results [7]chan Response
+			for i := range results {
+				results[i] = queueTexts(b, nil, strings.Repeat("a", short), strings.Repeat("b", long), strings.Repeat("c", mid))
+			}
+			checkReady(t, b, len(results))
+			s.runRelease <- struct{}{}
+			<-first
+			for range 2 {
+				waitOn(t, s.runStarted)
+				releaseSplitRun(s)
+			}
+			for i, out := range results {
+				r := splitResponse(t, out, 2, 2+3)
+				if r.Err != nil || len(r.Embeddings) != 3 {
+					t.Fatalf("command %d = %+v", i, r)
+				}
+				for j, pos := range []int{2 * i, i, 2*i + 1} {
+					if !bytes.Equal(r.Embeddings[j], floatsToBytes(float32('a'+j), float32(pos))) {
+						t.Fatalf("command %d row %d = %v, want position %d", i, j, r.Embeddings[j], pos)
+					}
+				}
+			}
+			if want := []runCall{{14, mid, 2}, {7, long, 2}}; !slices.Equal(s.calls[1:], want) {
+				t.Fatalf("runs = %v, want %v", s.calls[1:], want)
+			}
+			checkBatchTotals(t, b, int64(1+7*(short+mid+long)), int64(1+14*mid+7*long), 8, 3, 0, 3)
+		})
+	}
+}
+
 func TestBatcherSplitFailureIsolation(t *testing.T) {
+	t.Run("CPU", func(t *testing.T) { testSplitFailure(t, onnx.ProviderCPU, 1) })
+	// Five short rows save enough padding for the extra CUDA launch.
+	t.Run("CUDA", func(t *testing.T) { testSplitFailure(t, onnx.ProviderCUDA, 5) })
+}
+
+func testSplitFailure(t *testing.T, provider onnx.Provider, shortRows int) {
 	for _, failure := range []error{errors.New("failed inference"), context.Canceled, permit.ErrBusy} {
 		t.Run(failure.Error(), func(t *testing.T) {
 			inBatchModes(t, func(t *testing.T, workers int) {
-				b, s, first := startPaddingBatch(t, workers, 32, 16384)
+				b, s, first := startPaddingBatch(t, workers, 32, 16384, WithProvider(provider))
 				ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 				defer cancel()
 				short, long := strings.Repeat("a", 13), strings.Repeat("b", 128)
-				texts := []string{short, long}
-				want := []runCall{{1, 13, 2}, {1, 128, 2}}
+				texts := slices.Repeat([]string{short}, shortRows+1)
+				texts[shortRows] = long
+				want := []runCall{{shortRows, 13, 2}, {1, 128, 2}}
 				badRuns, badWait, liveWait, livePos := 1, 2, 3, 0
 				// Gate, live command, and a fresh recovery command.
 				tokens, runs := int64(1+128+13), int64(4)
 				switch failure {
 				case context.Canceled:
-					tokens += 13 // the first run completes after cancellation
+					tokens += int64(shortRows * 13) // the first run completes after cancellation
 				case permit.ErrBusy:
 					// Reject the second run after both commands shared a
 					// successful run. Only the split command must fail.
-					texts[0], texts[1] = long, short
-					want = []runCall{{2, 128, 2}, {1, 13, 2}}
+					texts[0], texts[shortRows] = long, short
+					want = []runCall{{2, 128, 2}, {shortRows, 13, 2}}
 					s.failAt, s.failure = 3, failure
 					badRuns, badWait, liveWait, livePos = 2, 2+3, 2, 1
 					tokens += 128

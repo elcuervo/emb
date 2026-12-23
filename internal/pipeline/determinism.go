@@ -7,16 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/elcuervo/emb/internal/onnx"
 	"github.com/elcuervo/emb/internal/tokenizer"
 )
 
-// ErrBatchDependence is returned by ProbeBatchDeterminism when a graph's
-// output depends on which texts share its inference batch. Graphs with
-// dynamic activation quantization (e.g. DynamicQuantizeLinear scaling over
-// the whole [batch, seq, dim] tensor) fail; fp32 and static-quantized (QDQ)
-// graphs are batch-invariant and pass.
+// ErrBatchDependence signals that a graph's output depends on which texts
+// share its inference batch. This can happen with dynamic activation
+// quantization or when different batch shapes select different GPU kernels.
 var ErrBatchDependence = errors.New("model output depends on batch composition")
 
 // probeTexts are the canned probe inputs, chosen to move activation extrema
@@ -63,6 +62,17 @@ func EmbeddingsEqual(a, b []byte, tolerance float64) bool {
 // It returns nil for batch-invariant graphs and ErrBatchDependence otherwise.
 // Cost: one session + three small runs, intended to run once per model at load.
 func ProbeBatchDeterminism(sessionFactory func() (onnx.Session, error), tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, tolerance float64) error {
+	return probeBatchDeterminism(sessionFactory, tok, dim, maxLen, normalize, pooling, tolerance, false)
+}
+
+// ProbeCUDABatchDeterminism also checks larger uniform and mixed batches.
+// CUDA kernels can change with row count even when there is no padding.
+// Both probes share one session; at most 15 inferences run at load.
+func ProbeCUDABatchDeterminism(sessionFactory func() (onnx.Session, error), tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, tolerance float64) error {
+	return probeBatchDeterminism(sessionFactory, tok, dim, maxLen, normalize, pooling, tolerance, true)
+}
+
+func probeBatchDeterminism(sessionFactory func() (onnx.Session, error), tok tokenizer.Tokenizer, dim, maxLen int, normalize bool, pooling string, tolerance float64, cuda bool) error {
 	if dim <= 0 || maxLen <= 0 {
 		return fmt.Errorf("probe requires dim and max_length > 0 (got dim=%d max_length=%d)", dim, maxLen)
 	}
@@ -73,40 +83,81 @@ func ProbeBatchDeterminism(sessionFactory func() (onnx.Session, error), tok toke
 	}
 	defer func() { _ = sess.Close() }()
 
-	// Tokenize both probe texts and keep their natural lengths: the solo runs
-	// must use the exact shape a solo request uses, and the co-batched run lets
-	// PadEncodings pad the short row to the long row's width, which is exactly
-	// how a multi-text request is served. Pre-padding the solo runs would hide
-	// graphs whose output depends on the padded sequence length (dynamic
-	// quantization over the full [batch, seq, dim] tensor), letting a model that
-	// changes bytes beside a longer text pass the probe.
-	encs := make([][]Encoding, len(probeTexts))
-	for i, text := range probeTexts {
-		ids, mask, err := tok.Encode(text, maxLen)
+	run := func(rows []Encoding) ([][]byte, error) {
+		out, _, _, err := runEncodings(context.Background(), sess, rows, dim, normalize, pooling)
+		return out, err
+	}
+
+	// Keep the solo runs at natural lengths. Pre-padding them would hide
+	// graphs sensitive to the sequence length of a longer neighbour.
+	pair, _, _, err := encodeTexts(tok, probeTexts[:], maxLen)
+	if err != nil {
+		return fmt.Errorf("probe tokenization: %w", err)
+	}
+	if err := compareProbeBatches(run, pair, tolerance, []int{0, 1}); err != nil || !cuda {
+		return err
+	}
+
+	// Vary two common words while holding the rest of each row constant.
+	// With two special tokens this targets 44 tokens, plus short and long
+	// neighbours at 12 and 128. Keep fixed-width tokenizers at serving width.
+	fixed := len(pair[0].InputIDs) == maxLen && len(pair[1].InputIDs) == maxLen
+	samples := [...]struct {
+		prefix string
+		width  int
+	}{
+		{"house white", 44}, {"time green", 44}, {"green red", 44}, {"book white", 44},
+		{"light red", 44}, {"school small", 44}, {"city big", 44}, {"car old", 44},
+		{"blue sky", 12}, {"long road", 128},
+	}
+	var rows [len(samples)]Encoding
+	for i, sample := range samples {
+		limit := min(maxLen, sample.width)
+		if fixed {
+			limit = maxLen
+		}
+		ids, mask, err := tok.Encode(sample.prefix+strings.Repeat(" a", sample.width-4), limit)
 		if err != nil {
 			return fmt.Errorf("probe tokenization: %w", err)
 		}
-		if len(ids) == 0 {
+		rows[i] = Encoding{InputIDs: ids, AttentionMask: mask}
+	}
+	return compareProbeBatches(run, rows[:], tolerance,
+		[]int{0, 1, 2, 3, 4, 5, 6, 7},
+		[]int{8, 0, 1, 2, 3, 4, 5, 9},
+	)
+}
+
+// compareProbeBatches reuses each solo result across compositions and
+// compares every co-batched row with the solo result for that same input.
+func compareProbeBatches(run func([]Encoding) ([][]byte, error), rows []Encoding, tolerance float64, batches ...[]int) error {
+	for _, row := range rows {
+		if len(row.InputIDs) == 0 {
 			return errors.New("probe tokenization produced empty encodings")
 		}
-		encs[i] = []Encoding{{InputIDs: ids, AttentionMask: mask}}
 	}
-
-	aloneA, _, _, err := runEncodings(context.Background(), sess, encs[0], dim, normalize, pooling)
-	if err != nil {
-		return fmt.Errorf("probe solo run A: %w", err)
+	alone := make([][]byte, len(rows))
+	for i := range rows {
+		out, err := run(rows[i : i+1])
+		if err != nil {
+			return fmt.Errorf("probe solo run %c: %w", 'A'+i, err)
+		}
+		alone[i] = out[0]
 	}
-	aloneB, _, _, err := runEncodings(context.Background(), sess, encs[1], dim, normalize, pooling)
-	if err != nil {
-		return fmt.Errorf("probe solo run B: %w", err)
-	}
-	co, _, _, err := runEncodings(context.Background(), sess, []Encoding{encs[0][0], encs[1][0]}, dim, normalize, pooling)
-	if err != nil {
-		return fmt.Errorf("probe co-batched run: %w", err)
-	}
-
-	if !EmbeddingsEqual(aloneA[0], co[0], tolerance) || !EmbeddingsEqual(aloneB[0], co[1], tolerance) {
-		return ErrBatchDependence
+	for _, indices := range batches {
+		batch := make([]Encoding, len(indices))
+		for i, index := range indices {
+			batch[i] = rows[index]
+		}
+		co, err := run(batch)
+		if err != nil {
+			return fmt.Errorf("probe co-batched run: %w", err)
+		}
+		for i, index := range indices {
+			if !EmbeddingsEqual(alone[index], co[i], tolerance) {
+				return ErrBatchDependence
+			}
+		}
 	}
 	return nil
 }

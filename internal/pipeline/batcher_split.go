@@ -2,16 +2,30 @@ package pipeline
 
 import "time"
 
-// Displaced scalar tails always need their own reduction group (positive
-// keys). In shared multi-text windows, keep short rows out of the widest
-// run too: halve the band ceiling while the gap is at least 32 slots.
+type splitPlan uint8
+
+const (
+	noSplit splitPlan = iota
+	cpuTails
+	cpuBands
+	cudaHalves
+)
+
 // Zero denotes the widest run; negative keys are narrower padding bands.
-func rowGroup(n, width int, bands bool) int {
+// On CPU, displaced scalar tails need their own reduction groups (positive
+// keys). CUDA permits just one narrower band, regardless of scalar tails.
+func (p splitPlan) rowGroup(n, width int) int {
+	if p == cudaHalves {
+		if n <= width/2 {
+			return -1
+		}
+		return 0
+	}
 	if limit := tailLimit(n); limit != 0 && limit < width {
 		return limit
 	}
 	key := 0
-	if bands {
+	if p == cpuBands {
 		for n <= width/2 && width-n >= 32 {
 			key--
 			width /= 2
@@ -20,29 +34,64 @@ func rowGroup(n, width int, bands bool) int {
 	return key
 }
 
-// Keep lone commands and windows containing single-text requests on the
-// original path unless a row crosses a reduction boundary.
-func splitPlan(batch []batchItem, width int) (split, bands bool) {
-	bands = len(batch) > 1
-	for i := range batch {
-		if len(batch[i].encs) == 1 {
-			bands = false
-			break
+func (b *Batcher) splitPlan(batch []batchItem, window batchShape) splitPlan {
+	if b.maxBatchTokens <= 0 || window.rows <= len(batch) {
+		return noSplit
+	}
+	if b.cuda {
+		return cudaSplitPlan(batch, window)
+	}
+
+	// Keep lone CPU commands and windows containing single-text requests
+	// intact unless a row crosses a reduction boundary.
+	plan := cpuTails
+	if len(batch) > 1 {
+		plan = cpuBands
+		for i := range batch {
+			if len(batch[i].encs) == 1 {
+				plan = cpuTails
+				break
+			}
 		}
 	}
 	for i := range batch {
 		for _, enc := range batch[i].encs {
-			if rowGroup(len(enc.InputIDs), width, bands) != 0 {
-				return true, bands
+			if plan.rowGroup(len(enc.InputIDs), window.width) != 0 {
+				return plan
 			}
 		}
 	}
-	return false, false
+	return noSplit
+}
+
+// Pay for a second CUDA launch only when it saves at least 512 slots and
+// a quarter of the original padded work. Total padding is an upper bound
+// on savings, so efficient windows need no per-row scan or scratch space.
+func cudaSplitPlan(batch []batchItem, window batchShape) splitPlan {
+	padded := int64(window.rows) * int64(window.width)
+	minSaved := max(int64(512), (padded+3)/4)
+	if padded-int64(window.tokens) < minSaved {
+		return noSplit
+	}
+	shortRows, shortWidth := 0, 0
+	for i := range batch {
+		for _, enc := range batch[i].encs {
+			n := len(enc.InputIDs)
+			if n <= window.width/2 {
+				shortRows++
+				shortWidth = max(shortWidth, n)
+			}
+		}
+	}
+	if int64(shortRows)*int64(window.width-shortWidth) >= minSaved {
+		return cudaHalves
+	}
+	return noSplit
 }
 
 // runSplit partitions only an already closed window. First occurrence
 // fixes run order, never map iteration order.
-func (b *Batcher) runSplit(batch []batchItem, window batchShape, bands bool) {
+func (b *Batcher) runSplit(batch []batchItem, window batchShape, plan splitPlan) {
 	type row struct{ request, index int }
 	var groups [][]row
 	var largest int
@@ -54,7 +103,7 @@ func (b *Batcher) runSplit(batch []batchItem, window batchShape, bands bool) {
 		results[i].Embeddings = vectors[:len(encs):len(encs)]
 		vectors = vectors[len(encs):]
 		for j, enc := range encs {
-			key := rowGroup(len(enc.InputIDs), window.width, bands)
+			key := plan.rowGroup(len(enc.InputIDs), window.width)
 			g, ok := byWidth[key]
 			if !ok {
 				g = len(groups)

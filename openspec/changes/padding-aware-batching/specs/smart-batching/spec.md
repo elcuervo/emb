@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Bound avoidable padding across text requests
-For enabled text batching with a positive real-token budget, the server SHALL dispatch the current nonempty window before adding a request that would incur substantial extra padded slots compared with running the two groups separately or cross an incompatible reduction boundary. It SHALL use post-truncation lengths and keep compatible requests together when no other bound requires dispatch.
+For enabled CPU text batching with a positive real-token budget, the server SHALL dispatch the current nonempty window before adding a request that would incur substantial extra padded slots compared with running the two groups separately or cross an incompatible reduction boundary. It SHALL use post-truncation lengths and keep compatible requests together when no other bound requires dispatch.
 
 #### Scenario: Large length mismatch in either order
 - **GIVEN** room for both requests under the count and token limits and two ready single-row requests of lengths 16 and 128
@@ -38,6 +38,18 @@ For enabled text batching with a positive real-token budget, the server SHALL di
 - **WHEN** a later group fails or a command is abandoned between runs
 - **THEN** the affected command SHALL receive no partial vector list and consume no subsequent admissions
 - **AND** unaffected commands SHALL retain their own results, each charged only for the runs it shared
+
+### Requirement: Limit CUDA launches inside a collection window
+For models resolved to CUDA, padding SHALL NOT cause early dispatch or CPU reduction-boundary splits. In a positive-budget multi-text window, the batcher MAY split into two runs only if that saves at least 512 slots and at least a quarter of the unsplit slots. The existing count and real-token bounds SHALL still apply.
+
+#### Scenario: Concurrent GPU single-text requests
+- **WHEN** a CUDA window closes with single-row requests of lengths 13, 45 and 128
+- **THEN** all three rows SHALL run together without CPU-specific width splits
+
+#### Scenario: Large mixed multi-text CUDA window
+- **WHEN** seven three-text commands with lengths 12, 44 and 128 share a CUDA window
+- **THEN** they SHALL consume at most two physical launches
+- **AND** each command SHALL receive its three embeddings in input order
 
 ### Requirement: Preserve batching limits and request lifetimes
 Padding-aware dispatch SHALL NOT reorder ready requests, extend the waiting window, split a command across windows, override the existing hard bounds or change the semantics of disabled batching, zero token budgets or failed determinism probes. Both tokenization modes SHALL retain the same dispatch rules, error isolation, admission accounting and completion guarantees.
