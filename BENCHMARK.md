@@ -312,14 +312,16 @@ xan plot clients p50_ms -c config -L --y-scale log bench-compare.csv
 ## Twin EMB.MULTI (inference-performance change)
 
 The dominant production workload is `EMB.MULTI` with **two models and the same input text**
-(`EMB.MULTI siglip2 "<t>" minilm "<t>"`). Benchmarked on the same machine (Apple M4,
-16 clients, 3000 requests per run, **cache-miss unique texts** via `__rand_int__` so the
-numbers measure real inference, not cache hits). The `idle-flush` batcher change serves a
-lone request immediately once the run loop has been idle longer than the window; after a
-dispatch, arrivals are held for the remainder of the 1 ms window, and bursts still coalesce
-(64 concurrent requests → 4 ONNX runs, measured).
+(`EMB.MULTI siglip2 "<t>" minilm "<t>"`).
 
-### Before / after (twin EMB.MULTI, siglip2 int8 + minilm fp32)
+The historical Apple M4 run used 16 clients and 3,000 requests, with reply caching
+enabled. It passed `__rand_int__` literally because it did not enable
+`redis-benchmark` randomization. Neither the reported speedup nor the execution
+matrix below verified per-model cache misses. These numbers are historical
+only, not evidence of a cold inference speedup or a basis for choosing an ONNX
+layout.
+
+### Historical before / after (SigLIP2 int8 + MiniLM fp32)
 
 | Metric | HEAD baseline | With change (sequential, intra=cores−2) | Δ |
 |--------|---------------|------------------------------------------|-----|
@@ -328,17 +330,15 @@ dispatch, arrivals are held for the remainder of the 1 ms window, and bursts sti
 | p99 | 0.295 ms | 0.367 ms | ≈ same |
 | max tail | 330 ms | ~11 ms | **30× lower** |
 
-Baseline was measured from a clean worktree at `HEAD` (pre-change code, 1ms window
-behavior, parallel execution mode). The p50/p99 staying flat at 8× the throughput means
-more batches per second at the same latency, with the pathological 330 ms stall removed.
-Policy: the default `cpu_budget: auto` (the matrix below pins `intra_op_threads`
-explicitly, which the budget never replaces).
+The historical baseline used pre-change code, a 1 ms batching window and
+parallel execution. Throughput and latency alone do not identify inference
+runs.
 
-### Execution-mode × intra-thread matrix (post-change)
+### Historical execution-mode × intra-thread matrix (post-change)
 
-`execution_mode` defaults to `sequential` (A/B: sequential ≈ parallel; parallel's inter-op
-pool adds nothing for serial encoder graphs). `intra_op_threads` matters: 4 ≈ 1.5× over 1
-below; the configured default is `cores−2`.
+This sweep pinned `intra_op_threads` under the default `cpu_budget: auto`.
+Cache service was unverified, so it does not establish either setting's effect
+on cold inference.
 
 | execution_mode | intra_op_threads | Req/s |
 |----------------|------------------|-------|
@@ -374,23 +374,37 @@ PASS
 `siglip2` int8 (`text_model_int8.onnx`) retains 0.9992 mean cosine vs the fp32 model with
 identical top-10 ranking (nDCG 1.0) — comfortably inside the ≥ 0.99 / ≥ 0.95 gates.
 
-### Reproduce
+### Reproduce with fresh baselines
+
+Inside `nix develop`, with the SigLIP2 int8 export at
+`models/siglip2/text_model_int8.onnx`, its tokenizer, and MiniLM installed:
 
 ```bash
-# server config with two preloaded models (see models/siglip2 + models/minilm)
-./bin/emb -config /tmp/emb-ab1.yaml -listen :16382 &
-
-# before/after twin-MULTI benchmark (cache-miss texts)
-redis-benchmark -h 127.0.0.1 -p 16382 -c 16 -n 3000 \
-  EMB.MULTI siglip2 "text __rand_int__" minilm "text __rand_int__"
-
-# A/B matrix helper
-bash bench/tune-execution.sh
+just build
+ORT_LIB="${DYLD_LIBRARY_PATH:-${LD_LIBRARY_PATH:-}}" # use the ONNX Runtime directory
+ORT_LIB="${ORT_LIB%%:*}" bash bench/tune-execution.sh
 ```
 
-Caveat: the second model leg was measured with `minilm` (fp32, 3D) as an available
-stand-in; the operator's custom `e5` export should be substituted for the production twin.
-With the LRU cache enabled and repeated texts, cache hits dominate regardless.
+Each row reports a checked `cold`, `warm` or `fixed-no-cache` cell. Cold twins
+use fresh texts with identical bytes on both legs. Warm twins replay a corpus
+already populated for both models. The fixed control repeats one text with the
+reply cache disabled. The driver validates both blobs and checks each model's
+cache-hit, pool-request and run deltas before publishing a row. Setup is not
+timed. Invalid cells fail the sweep.
+
+For a small check with MiniLM/BGE, first run `just download-model` and
+`just download-model Xenova/bge-small-en-v1.5 ./models/bge`. Set `TUNE_MODELS` to
+a YAML file containing `models:` with two entries, each with explicit `onnx`,
+`tokenizer` and `dim: 384` (paths relative to repo root). For example:
+
+```bash
+TUNE_MODELS=/path/to/pair.yaml ORT_LIB="${ORT_LIB%%:*}" \
+  MODES=parallel INTRAS=4 N=17 C=3 PIPELINE=8 bash bench/tune-execution.sh
+```
+
+MiniLM/BGE are proxies, not the operator's exports. Compare revisions using the
+same corrected driver, models, host and workload settings; record fresh runs on
+both revisions instead of comparing against the historical tables.
 
 ## Scripted models: dispatch, thread budget and spinning (GLiNER2)
 
@@ -728,31 +742,164 @@ the command that produced it. Re-record the whole thing with
 
 ## Startup calibration and process budget
 
-With the default `cpu_budget: auto` and `calibrate: true`, each embedding model
-selects its session count and intra-op width at load from a bounded local trial
-(see [configuration](docs/configuration.md#startup-calibration)). The seeded
-local harness measures the resulting layouts end to end:
+The seeded local harness measures an in-process server end to end. It reports
+the registry's actual session and thread layout; it is not a test of the CLI's
+`cpu_budget: auto` and startup calibration. See
+[configuration](docs/configuration.md#startup-calibration) for those controls.
 
 ```bash
 just download-model
-just download-model repo=Xenova/bge-small-en-v1.5 dir=./models/bge
-just bench-inference            # 10 pairs/s for 2s per case
-just bench-inference 5 10       # positional: rate (pairs/s), seconds per case
+just download-model Xenova/bge-small-en-v1.5 ./models/bge
+just bench-inference                            # 10 pairs/s for 2s per case
+just bench-inference 10 2 both 1,4,8,16          # rate, seconds, load, in-flight ceilings
 ```
 
-It offers model-call pairs on a fixed open-loop schedule — independent of
-response completion, so a slower layout cannot look faster by doing less work —
-for single-model, paired-serial, and paired-parallel layouts under warm and cold
-cache (cold uses texts kept unique across passes), and writes a self-contained
-JSON report to `bench-out/inference/inference.json`. The report records the
-seeded configuration, Go/OS/CPU metadata, offered/completed/dropped pairs and ORT
-rows, per-leg and whole-pair p50/p95/p99, CPU seconds per pair and per ORT row,
-RSS, cache hits/misses, errors, and the selected per-model layout plus the
-resolved process allowance/capacity/budget.
+The four modes are one MiniLM `EMB`, serial `EMB` pairs, parallel `EMB` pairs,
+and one real same-text `EMB.MULTI`. All use the same seeded short/typical/long
+mix. Models are exercised and the warm corpus is fully primed before timing
+and sampling counters; the cold inputs use fresh identifiers. Fixed-rate load
+is open-loop and records drops when the in-flight ceiling is full. That
+ceiling is not achieved concurrency. Use the separate closed-loop saturation
+mode to investigate capacity; a successful fixed-rate pass does not establish
+capacity above its offered rate.
 
-The harness reports measurements only; it does not assert optimality, change a
-baseline, or claim a production performance win. ARM64/Graviton and
-production-shaped routing runs remain optional deployment evidence.
+The JSON report is `bench-out/inference/inference.json` (set `EMB_BENCH_OUT` to
+preserve separate samples). It reports completed pairs/s, successful command
+and pair p50/p95/p99, offered/completed/dropped/errored work, cache probes,
+inferred rows, runs, and effective model layouts. A pair only completes after
+every command returns a complete, correctly sized embedding. In a valid pass,
+per-model pool requests count inferred rows, not cache misses or ONNX runs.
+One run can serve multiple rows, and a miss can be probed more than once.
+Invalid passes retain diagnostics but cannot substantiate a speedup. A warm
+pass must have zero rows and runs; a cold pass must have zero hits. CPU per
+inferred row is unavailable on a zero-row or unattributable pass.
+
+CPU includes user and system time for both client and server, including native
+work. Go allocation deltas cover both and omit native allocations. RSS
+includes native memory and is sampled before offers and after drain, not at
+peak. Use separate-process measurements to substantiate server-only savings.
+MiniLM/BGE are reproducible proxies; unqualified-host results are exploratory,
+not production baselines or absolute regression gates.
+
+### Exploratory inference baseline
+
+The unchanged runtime at `b6ff71d753176824f8e5a55141251ce4a4f949ef` was run
+with `isolated-single-text-pairs-v1` on Darwin ARM64. `just bench-host-check`
+reported 18 scheduler/affinity CPUs, a budget of 18 and 51,539,607,552 bytes of
+host memory; steal and throttling were unmeasured. The host is **unqualified**.
+The in-process harness did not enable the CLI CPU budget: both models selected
+one session with 16 intra-op threads and spinning enabled. Batching was
+1 ms / 32 rows / 16,384 tokens; maximum sequence length was 128. The reply
+cache budget was 1 GB. The driver used seed `20261012`, cycling 8/40/160 words
+before adding the input identifier.
+
+| Proxy input | SHA-256 |
+|---|---|
+| `models/minilm/model.onnx` | `759c3cd2b7fe7e93933ad23c4c9181b7396442a2ed746ec7c1d46192c469c46e` |
+| `models/minilm/tokenizer.json` | `da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0` |
+| `models/bge/model.onnx` | `828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35` |
+| `models/bge/tokenizer.json` | `d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66` |
+
+For same-build A/A, run the same build once per arm in separate output directories:
+
+```bash
+EMB_BENCH_OUT="$PWD/bench-out/inference/aa-1a" just bench-inference \
+  10 2 both 1,4,8,16 '^BenchmarkInferencePairs$/(single-minilm|paired-multi)/(warm|cold)$'
+```
+
+For each cell and metric, the largest absolute paired delta is the estimated
+noise band. At 10 offers/s the fixed-rate cells describe that load only; the
+two-second window is too short to establish an inference p99 improvement.
+
+Five same-build pairs each covered 32 cells, for 9,663,658 completions, 170
+separately counted drops and zero errors. At eight clients, cold twin
+saturation completed 9–25 commands per run, with median 8.01 commands/s and a
+paired A/A band of 7.78 commands/s. Median in-process CPU was 919 ms/completion
+with a 649 ms band. As a control, warm twin saturation at eight clients had a
+55,910 commands/s median with a 4,650 commands/s band. These are noise and
+workload diagnostics, not portable capacity figures.
+
+Separate cold twin saturation profiles at eight clients:
+
+- CPU: 48.77/52.60 sampled CPU seconds were native ONNX Runtime frames;
+  another 3.51 seconds were on the Go-to-ORT `Run` stack. Samples covered 52.60
+  of 74.57 measured process CPU seconds. Unsampled CPU was not assigned to
+  ORT. Other sampled stacks totaled 0.32 seconds, including the driver.
+- After drain, `MONITOR` covered all 32 legs of 16 commands. MiniLM/BGE ran
+  5/4 batches, had zero cache hits, and ended at 0.659/0.588 padding efficiency.
+  `EMB.STATS` agreed on 32 requests and counted no admission refusals or
+  throttling. Per-leg unattributed wall time was 7.8%/23.9%; neither summing
+  overlapping legs nor treating `run_us` as pure native time measures client
+  latency.
+- Separate phase instrumentation saw 49 output shape changes in 50 runs.
+  Of scoped phase time, 99.67% was inside the native invocation, 0.27% in
+  tokenization, 0.05% in pooling, 0.01% in tensor setup, and <0.01% in padding.
+  These are sums of overlapping phase durations, not CPU or latency shares
+  of the whole request. Native compute and spinning were not separated.
+- Output tensor construction was 85.7% of sampled Go allocation bytes.
+  Tensor inputs, pooling and padding each accounted for about 1–1.5%;
+  cache-key construction accounted for 0.85%. The allocation capture includes
+  profiler overhead and does not measure native allocations.
+
+```bash
+go test ./internal/onnx -run='^$' \
+  -bench='^BenchmarkRuntimeSessionRun$/^mixed-shapes$' -benchtime=32x -benchmem
+```
+
+On unchanged production code, alternating the common shapes allocated
+693,109 B/run and 26 allocs/run. The same shapes in isolation used 184–185
+B/run and 10 allocs/run. Before testing output storage reuse, the primary
+end-to-end metric was set to CPU per cold twin completion at eight saturated
+clients. Guards: fixed-rate cold twins at four clients, saturated warm twins
+at eight, and single-model cold saturation at eight. Throughput, tail
+latency, drops, exact replies and memory are all guard metrics.
+
+#### Candidate result: rejected
+
+The isolated candidate reattached each exact output shape to session-local
+storage capped at 2 MiB. Alternating shapes fell to 12,139 B/run and 25
+allocs/run; stable-shape allocations stayed at 184–185 B/run. Reprofiling
+confirmed that the allocation fell at tensor construction rather than
+reappearing in another Go allocation phase. Native invocation still
+dominated. Alternating shapes (including explicit mask zeros) produced
+identical float bits on both builds, and an injected construction failure
+left the next run able to recreate the tensor. Targeted ONNX, pipeline and
+server race tests passed.
+
+Five interleaved pairs used the same corrected driver and unchanged settings.
+Cold twins at eight saturated clients completed 109 → 125 commands in total
+with zero drops and errors. A is unchanged; B is the candidate. Ranges are
+across the five samples per arm. Paired deltas are B−A, not differences of arm
+medians.
+
+| Primary cell metric | A median [range] | B median [range] | Median paired delta | A/A band |
+|---|---:|---:|---:|---:|
+| Completions/s | 9.85 [7.27–10.07] | 9.40 [7.27–12.72] | +1.39 | 7.78 |
+| Pair p50, ms | 863 [793–962] | 866 [713–1,200] | −97 | 1,495 |
+| Pair p95, ms | 948 [885–1,370] | 1,094 [744–1,608] | −141 | 1,473 |
+| Pair p99, ms | 1,109 [926–1,370] | 1,094 [752–1,608] | −276 | 1,421 |
+| Process CPU/completion, ms | 851 [836–970] | 827 [672–963] | −37 | 649 |
+| Process CPU/inferred row, ms | 425 [418–485] | 413 [336–482] | −19 | 324 |
+| Go KiB allocated/completion | 355 [354–370] | 68 [56–126] | −287 | 45 |
+| Go allocations/completion | 54 [32–87] | 7 [7–9] | −47 | 48 |
+| End RSS, MiB | 671 [650–708] | 663 [644–680] | +2.3 | 38.8 |
+
+The primary CPU deltas were −107, −178, −24, +128 and −37 ms/completion:
+four of five improved, but the median benefit did not clear the noise band.
+The byte-allocation benefit did clear its band in the primary cell; it did not
+establish an end-to-end improvement. No guard showed a repeatable throughput,
+tail or RSS regression beyond its A/A band. Guard completions were 817 → 775
+(single cold saturation), 585,495 → 600,472 (warm twin saturation) and 84 → 93
+(fixed cold twin at 100 offers per arm, with 16 → 7 drops). All three had zero
+errors. The short windows and unqualified host preclude a p99 or production
+capacity claim.
+
+No runtime change was retained. The combined tooling was rechecked against
+the same unchanged runtime, with valid results in all four primary/guard
+cells. The plain-EMB gate passed 12/12 assertions, and the two-model verifier
+passed 5/5 byte comparisons. Qualified-host gates were not run, and the proxy
+models do not validate the production SigLIP2/export pair.
+
 
 ### Measured effect of the budget and the tuner
 
@@ -794,7 +941,7 @@ every performance proposal in this roadmap:
 
 1. **Build** the server image for `--platform linux/arm64` (Docker; the Dockerfile already maps `TARGETARCH=arm64` → ORT `aarch64` + libtokenizers `linux-aarch64`).
 2. **Run** the server in a container bounded by `docker run --cpus N --memory M` at the Fargate vCPU tiers (1/2/4/8) — Docker's cpuset quota models the Fargate CPU quota.
-3. **Drive** the workload matrix `{vCPU tier} × {clients 1/8/16} × {pipeline 1/8} × {fixed-length, mixed-length, unique-text, cache-hit}` with `redis-benchmark` and a pure-Ruby mixed-length RESP driver (`bench/fargate/load.rb`), all from the `nix develop` shell.
+3. **Drive** fixed-length and prewarmed cache-hit controls with `redis-benchmark`. The Ruby RESP driver (`bench/fargate/load.rb`) drives cache-disabled `unique-text` at each requested pipeline depth and the unchanged mixed-length corpus at depth 1. Cells run at each tier and client count inside `nix develop`.
 4. **Emit** a versioned baseline (`bench/fargate/baseline.<sha>.json`) with per-cell req/s, p50/p90/p99, and **padding efficiency** (real tokens / processed token-slots, computed with the real tokenizer over a `max_batch` window).
 5. **Diff** any two results with `just bench-fargate-diff <a> <b>` for per-cell PASS/FAIL.
 
@@ -805,9 +952,9 @@ just bench-fargate-diff <sha1> <sha2>
 ```
 
 **Gold reference** is an ARM64 Linux host (real Graviton, or an ARM64 CI runner).
-Apple Silicon (darwin/arm64) runs the `linux/arm64` image natively (no emulation)
-and is a close approximation for iteration — the harness tags results with
-`host.gold: false` and warns when the host is not the gold reference.
+Apple Silicon can run the `linux/arm64` image without CPU emulation, but
+Darwin-host results are exploratory. The harness tags them `host.gold: false`;
+they cannot become baselines.
 
 All harness tooling (Go build, redis-benchmark, redis-cli, ruby) runs inside
 `nix develop`; Docker is the only host-level dependency (used solely to emulate

@@ -571,6 +571,47 @@ func TestDiffAcceptsMatchingFingerprints(t *testing.T) {
 	}
 }
 
+func TestDiffRequiresMatchingUniqueTextMethod(t *testing.T) {
+	for _, tc := range []struct {
+		name, before, after string
+		reqs                float64
+		wantErr, wantPass   bool
+	}{
+		{"missing baseline method", "", uniqueTextMethod, 100, true, false},
+		{"missing candidate method", uniqueTextMethod, "", 100, true, false},
+		{"both missing", "", "", 100, true, false},
+		{"different method", "literal-marker", uniqueTextMethod, 100, true, false},
+		{"matching methods pass", uniqueTextMethod, uniqueTextMethod, 96, false, true},
+		{"matching methods over tolerance", uniqueTextMethod, uniqueTextMethod, 94, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			control := testCell(100, 1)
+			unique := control
+			unique.Workload = "unique-text"
+			before := testBundle(testHost(), unique, control)
+			unique.Reqs = tc.reqs
+			after := testBundle(testHost(), unique, control)
+			before.Config.UniqueTextMethod = tc.before
+			after.Config.UniqueTextMethod = tc.after
+			dir := t.TempDir()
+			b := writeBundleFile(t, dir, "before.json", before)
+			a := writeBundleFile(t, dir, "after.json", after)
+			var err error
+			var pass bool
+			out := captureStdout(t, func() { pass, err = diffBundles(b, a, 0.05, 0.1) })
+			if tc.wantErr {
+				if pass || err == nil || !strings.Contains(err.Error(), "fresh baselines") || strings.Contains(out, "verdict") {
+					t.Fatalf("incompatible methods: pass=%t err=%v output=%q", pass, err, out)
+				}
+				return
+			}
+			if err != nil || pass != tc.wantPass {
+				t.Fatalf("matching methods: pass=%t err=%v output=%q", pass, err, out)
+			}
+		})
+	}
+}
+
 // ---- diff tolerances ----
 
 func TestDiffTolerancesPerCell(t *testing.T) {

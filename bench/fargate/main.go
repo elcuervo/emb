@@ -24,6 +24,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -35,6 +36,7 @@ import (
 	"time"
 
 	"github.com/elcuervo/emb/bench/hostcheck"
+	"github.com/elcuervo/emb/internal/resp"
 	"github.com/elcuervo/emb/internal/tokenizer"
 )
 
@@ -72,7 +74,7 @@ func parseFlags() (*options, error) {
 	flag.StringVar(&clients, "clients", "1,8,16", "comma-separated client counts")
 	flag.StringVar(&pipelines, "pipeline", "1,8", "comma-separated pipeline depths")
 	flag.StringVar(&o.platform, "platform", "linux/arm64", "docker platform for the Fargate replica")
-	flag.IntVar(&o.count, "count", 500, "requests per redis-benchmark cell")
+	flag.IntVar(&o.count, "count", 500, "requests per workload repetition (cache-hit minimum: 5000)")
 	flag.StringVar(&o.modelDir, "model-dir", "./models/minilm", "model directory (onnx + tokenizer.json)")
 	flag.StringVar(&o.model, "model", "minilm", "model name used in EMB commands and config")
 	flag.IntVar(&o.maxLen, "max-length", 512, "max_length for the harness server config")
@@ -185,18 +187,21 @@ type modelInputs struct {
 	Tokenizer fileDigest `json:"tokenizer"`
 }
 
+const uniqueTextMethod = "corpus-index-v1"
+
 // harnessConfig is the run's own configuration, recorded so any cell can be
 // reproduced from the bundle alone.
 type harnessConfig struct {
-	Platform     string  `json:"platform"`
-	Model        string  `json:"model"`
-	MaxLength    int     `json:"max_length"`
-	CPUs         []int   `json:"cpus"`
-	Clients      []int   `json:"clients"`
-	Pipelines    []int   `json:"pipelines"`
-	CountPerCell int     `json:"count_per_cell"`
-	ReqGate      float64 `json:"req_gate"`
-	P50Gate      float64 `json:"p50_gate"`
+	Platform         string  `json:"platform"`
+	Model            string  `json:"model"`
+	MaxLength        int     `json:"max_length"`
+	CPUs             []int   `json:"cpus"`
+	Clients          []int   `json:"clients"`
+	Pipelines        []int   `json:"pipelines"`
+	CountPerCell     int     `json:"count_per_cell"`
+	UniqueTextMethod string  `json:"unique_text_method,omitempty"`
+	ReqGate          float64 `json:"req_gate"`
+	P50Gate          float64 `json:"p50_gate"`
 }
 
 type benchCell struct {
@@ -382,7 +387,7 @@ func checkAssertions(as []assertion) error {
 }
 
 // expectedCells is the matrix the flags request: per tier, every pipeline ×
-// client pair yields the two redis-benchmark workloads and a cache-hit cell, and
+// client pair yields fixed-length, unique-text and cache-hit cells, and
 // every client count yields one mixed-length cell.
 func expectedCells(o *options) int {
 	perTier := 3*len(o.pipelines)*len(o.clients) + len(o.clients)
@@ -392,15 +397,16 @@ func expectedCells(o *options) int {
 // configFrom records the run's own knobs.
 func configFrom(o *options) harnessConfig {
 	return harnessConfig{
-		Platform:     o.platform,
-		Model:        o.model,
-		MaxLength:    o.maxLen,
-		CPUs:         o.cpus,
-		Clients:      o.clients,
-		Pipelines:    o.pipelines,
-		CountPerCell: o.count,
-		ReqGate:      o.reqGate,
-		P50Gate:      o.p50Gate,
+		Platform:         o.platform,
+		Model:            o.model,
+		MaxLength:        o.maxLen,
+		CPUs:             o.cpus,
+		Clients:          o.clients,
+		Pipelines:        o.pipelines,
+		CountPerCell:     o.count,
+		UniqueTextMethod: uniqueTextMethod,
+		ReqGate:          o.reqGate,
+		P50Gate:          o.p50Gate,
 	}
 }
 
@@ -544,6 +550,7 @@ func serverConfigYaml(o *options) string {
 		batching = "    batching:\n      timeout: 0\n"
 	}
 	return fmt.Sprintf(`listen: ":6379"
+cache: ""
 
 models:
   %s:
@@ -619,7 +626,7 @@ func waitReady(port int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		out, err := runCmd("redis-cli", "-h", "127.0.0.1", "-p", strconv.Itoa(port), "EMB.READY")
-		if err == nil && strings.Contains(out, "OK") {
+		if err == nil && strings.TrimSpace(out) == "OK" {
 			return nil
 		}
 		time.Sleep(500 * time.Millisecond)
@@ -729,20 +736,102 @@ func median64(vals []float64) float64 {
 	return sorted[len(sorted)/2]
 }
 
-func readLatencies(path string) ([]float64, error) {
+func readLatencies(path string, count int) ([]float64, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	lines := strings.Fields(string(data))
-	out := make([]float64, 0, len(lines))
+	if len(lines) != count {
+		return nil, fmt.Errorf("got %d latency samples, want %d", len(lines), count)
+	}
+	out := make([]float64, 0, count)
 	for _, l := range lines {
-		if v, err := strconv.ParseFloat(l, 64); err == nil {
-			out = append(out, v)
+		v, err := strconv.ParseFloat(l, 64)
+		if err != nil || !(v > 0) || math.IsInf(v, 0) {
+			return nil, fmt.Errorf("invalid latency %q", l)
 		}
+		out = append(out, v)
 	}
 	sort.Float64s(out)
 	return out, nil
+}
+
+func replayCorpus(o *options, port, dim, clients, pipeline int, texts []string, path string) ([]float64, float64, error) {
+	root, err := findRepoRoot()
+	if err != nil {
+		return nil, 0, err
+	}
+	corpusPath, latsPath := path+".txt", path+".lats"
+	if err := os.WriteFile(corpusPath, []byte(strings.Join(texts, "\n")+"\n"), 0o600); err != nil {
+		return nil, 0, err
+	}
+	out, err := runCmd("ruby", filepath.Join(root, "bench", "fargate", "load.rb"),
+		"--port", strconv.Itoa(port), "--clients", strconv.Itoa(clients), "--count", strconv.Itoa(len(texts)),
+		"--pipeline", strconv.Itoa(pipeline), "--model", o.model, "--dim", strconv.Itoa(dim),
+		"--corpus", corpusPath, "--latencies", latsPath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("load.rb: %w\n%s", err, out)
+	}
+	var summary struct {
+		Count    int     `json:"count"`
+		Clients  int     `json:"clients"`
+		Pipeline int     `json:"pipeline"`
+		Wall     float64 `json:"wall_seconds"`
+	}
+	if err := json.Unmarshal([]byte(out), &summary); err != nil {
+		return nil, 0, fmt.Errorf("decode load.rb summary: %w (%q)", err, out)
+	}
+	if summary.Count != len(texts) || summary.Clients != clients || summary.Pipeline != pipeline || !(summary.Wall > 0) {
+		return nil, 0, fmt.Errorf("load.rb summary does not match requested workload: %s", out)
+	}
+	lats, err := readLatencies(latsPath, len(texts))
+	return lats, summary.Wall, err
+}
+
+func corpusBench(lats []float64, wallSeconds float64) *bench {
+	return &bench{rps: float64(len(lats)) / wallSeconds, p50: pct(lats, 50), p90: pct(lats, 90), p99: pct(lats, 99)}
+}
+
+func benchModelInfo(port int, model string, wantCache bool) (dim int, hits int64, err error) {
+	client := resp.NewClient(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), "", false)
+	if err := client.Dial(); err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = client.Close() }()
+	if err := client.WriteArgv("EMB.INFO", model); err != nil {
+		return 0, 0, err
+	}
+	if err := client.Flush(); err != nil {
+		return 0, 0, err
+	}
+	reply, err := client.ReadReply()
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := reply.Err(); err != nil {
+		return 0, 0, err
+	}
+	if reply.Type != '*' || reply.Nil || len(reply.Elems)%2 != 0 {
+		return 0, 0, fmt.Errorf("EMB.INFO %s: expected a field/value array", model)
+	}
+	var cache bool
+	for i := 0; i+1 < len(reply.Elems); i += 2 {
+		key, value := reply.Elems[i], reply.Elems[i+1]
+		if value.Type != ':' {
+			continue
+		}
+		switch key.String() {
+		case "dim":
+			dim = int(value.Int)
+		case "cache_hits":
+			cache, hits = true, value.Int
+		}
+	}
+	if dim <= 0 || cache != wantCache {
+		return 0, 0, fmt.Errorf("EMB.INFO %s: dim=%d cache=%t, want positive dimension and cache=%t", model, dim, cache, wantCache)
+	}
+	return dim, hits, nil
 }
 
 // corpus builds the deterministic mixed-length text set (80/20 short/long by
@@ -875,19 +964,24 @@ func runMatrix(o *options, res *result) error {
 			stopServer(name, o.keep)
 			return err
 		}
+		dim, _, err := benchModelInfo(port, o.model, false)
+		if err != nil {
+			stopServer(name, o.keep)
+			return err
+		}
 		for _, pipe := range o.pipelines {
 			for _, n := range o.clients {
-				if err := collectRedisCells(o, res, tier, port, "fixed-length", n, pipe); err != nil {
+				if err := collectFixedCell(o, res, tier, port, "fixed-length", n, pipe); err != nil {
 					stopServer(name, o.keep)
 					return err
 				}
-				if err := collectRedisCells(o, res, tier, port, "unique-text", n, pipe); err != nil {
+				if err := collectUniqueCell(o, res, tier, port, dim, n, pipe); err != nil {
 					stopServer(name, o.keep)
 					return err
 				}
 			}
 		}
-		if err := collectMixedCell(o, res, tier, port); err != nil {
+		if err := collectMixedCell(o, res, tier, port, dim); err != nil {
 			stopServer(name, o.keep)
 			return err
 		}
@@ -902,14 +996,13 @@ func runMatrix(o *options, res *result) error {
 			stopServer(cname, o.keep)
 			return err
 		}
-		// warm the cache so the cell measures cache hits, not the first inference
-		if _, err := runCmd("redis-cli", "-h", "127.0.0.1", "-p", strconv.Itoa(cport), "EMB", o.model, "hello world"); err != nil {
+		if err := warmCache(o, tier, cport); err != nil {
 			stopServer(cname, o.keep)
 			return err
 		}
 		for _, pipe := range o.pipelines {
 			for _, n := range o.clients {
-				if err := collectRedisCells(o, res, tier, cport, "cache-hit", n, pipe); err != nil {
+				if err := collectFixedCell(o, res, tier, cport, "cache-hit", n, pipe); err != nil {
 					stopServer(cname, o.keep)
 					return err
 				}
@@ -920,16 +1013,25 @@ func runMatrix(o *options, res *result) error {
 	return nil
 }
 
-func collectRedisCells(o *options, res *result, tier, port int, workload string, clients, pipeline int) error {
-	var text string
-	switch workload {
-	case "fixed-length", "cache-hit":
-		text = "hello world"
-	case "unique-text":
-		text = "benchmark text __rand_int__"
-	default:
-		return fmt.Errorf("unknown redis workload %q", workload)
+const fixedText = "hello world"
+
+func warmCache(o *options, tier, port int) error {
+	dim, before, err := benchModelInfo(port, o.model, true)
+	if err != nil {
+		return err
 	}
+	path := filepath.Join(o.outDir, fmt.Sprintf("warmup-%d", tier))
+	if _, _, err := replayCorpus(o, port, dim, 1, 1, []string{fixedText, fixedText}, path); err != nil {
+		return err
+	}
+	_, after, err := benchModelInfo(port, o.model, true)
+	if err == nil && after <= before {
+		return fmt.Errorf("warmup did not register a cache hit for %s", o.model)
+	}
+	return err
+}
+
+func collectFixedCell(o *options, res *result, tier, port int, workload string, clients, pipeline int) error {
 	count := o.count
 	if workload == "cache-hit" {
 		// cache cells finish in milliseconds; use a count floor so the wall
@@ -938,10 +1040,30 @@ func collectRedisCells(o *options, res *result, tier, port int, workload string,
 			count = 5000
 		}
 	}
+	return collectCell(res, tier, workload, clients, pipeline, nil, func(_ int) (*bench, error) {
+		return redisBench(port, clients, pipeline, count, "EMB", o.model, fixedText)
+	})
+}
+
+func collectUniqueCell(o *options, res *result, tier, port, dim, clients, pipeline int) error {
+	texts := make([]string, o.count)
+	path := filepath.Join(o.outDir, fmt.Sprintf("unique-%d-%d-%d", tier, clients, pipeline))
+	return collectCell(res, tier, "unique-text", clients, pipeline, nil, func(rep int) (*bench, error) {
+		for i := range texts {
+			texts[i] = fmt.Sprintf("benchmark text %016d", rep*len(texts)+i)
+		}
+		lats, wall, err := replayCorpus(o, port, dim, clients, pipeline, texts, path)
+		if err != nil {
+			return nil, err
+		}
+		return corpusBench(lats, wall), nil
+	})
+}
+
+func collectCell(res *result, tier int, workload string, clients, pipeline int, eff *float64, measure func(rep int) (*bench, error)) error {
 	var rps, p50, p90, p99 []float64
-	reps := 3 // median-of-3 per the harness noise gate
-	for i := 0; i < reps; i++ {
-		b, err := redisBench(port, clients, pipeline, count, "EMB", o.model, text)
+	for i := range 3 { // median-of-3 per the harness noise gate
+		b, err := measure(i)
 		if err != nil {
 			return fmt.Errorf("%s tier=%d clients=%d pipe=%d: %w", workload, tier, clients, pipeline, err)
 		}
@@ -950,72 +1072,43 @@ func collectRedisCells(o *options, res *result, tier, port int, workload string,
 		p90 = append(p90, b.p90)
 		p99 = append(p99, b.p99)
 	}
-	res.Cells = append(res.Cells, benchCell{
+	cell := benchCell{
 		Tier: tier, Workload: workload, Clients: clients, Pipeline: pipeline,
-		Reqs: median64(rps), P50: median64(p50), P90: median64(p90), P99: median64(p99),
-	})
-	fmt.Printf("  %-12s tier=%d clients=%d pipe=%d req/s=%.0f p50=%.2f p90=%.2f p99=%.2f (median-of-3)\n",
-		workload, tier, clients, pipeline, median64(rps), median64(p50), median64(p90), median64(p99))
+		Reqs: median64(rps), P50: median64(p50), P90: median64(p90), P99: median64(p99), PadEff: eff,
+	}
+	res.Cells = append(res.Cells, cell)
+	fmt.Printf("  %-12s tier=%d clients=%d pipe=%d req/s=%.0f p50=%.2f p90=%.2f p99=%.2f",
+		workload, tier, clients, pipeline, cell.Reqs, cell.P50, cell.P90, cell.P99)
+	if eff != nil {
+		fmt.Printf(" pad_eff=%.2f", *eff)
+	}
+	fmt.Println(" (median-of-3)")
 	return nil
 }
 
-func collectMixedCell(o *options, res *result, tier, port int) error {
+func collectMixedCell(o *options, res *result, tier, port, dim int) error {
 	count := o.count
 	if o.mixedCount > 0 {
 		count = o.mixedCount
 	}
 	texts := corpus(o, count)
-	corpusPath := filepath.Join(o.outDir, fmt.Sprintf("mixed-%d.txt", tier))
-	if err := os.WriteFile(corpusPath, []byte(strings.Join(texts, "\n")+"\n"), 0o600); err != nil {
-		return err
-	}
-
+	eff := paddingEfficiency(o, texts)
 	for _, n := range o.clients {
-		latsPath := filepath.Join(o.outDir, fmt.Sprintf("mixed-%d-%d.lats", tier, n))
-		reps := 3 // median-of-3 per the harness noise gate
-		var rps, p50s, p90s, p99s, effs []float64
-		for i := 0; i < reps; i++ {
-			// #nosec G204 -- corpus/count/model from flags; harness control plane trusted.
-			cmd := exec.Command("ruby", filepath.Join("bench", "fargate", "load.rb"),
-				"--port", strconv.Itoa(port), "--clients", strconv.Itoa(n), "--count", strconv.Itoa(count),
-				"--model", o.model, "--corpus", corpusPath, "--latencies", latsPath)
-			out, err := cmd.CombinedOutput()
+		path := filepath.Join(o.outDir, fmt.Sprintf("mixed-%d-%d", tier, n))
+		if err := collectCell(res, tier, "mixed-length", n, 1, eff, func(_ int) (*bench, error) {
+			lats, _, err := replayCorpus(o, port, dim, n, 1, texts, path)
 			if err != nil {
-				return fmt.Errorf("mixed workload tier=%d clients=%d: %w\n%s", tier, n, err, out)
+				return nil, err
 			}
-			lats, err := readLatencies(latsPath)
-			if err != nil {
-				return err
-			}
-			wall := 0.0
+			// Keep the mixed control's historical service-rate denominator.
+			var serviceMS float64
 			for _, l := range lats {
-				wall += l
+				serviceMS += l
 			}
-			rps = append(rps, float64(len(lats))/(wall/1000.0))
-			p50s = append(p50s, pct(lats, 50))
-			p90s = append(p90s, pct(lats, 90))
-			p99s = append(p99s, pct(lats, 99))
-			eff := paddingEfficiency(o, texts)
-			if eff != nil {
-				effs = append(effs, *eff)
-			}
+			return corpusBench(lats, serviceMS/1000), nil
+		}); err != nil {
+			return err
 		}
-		var effPtr *float64
-		if len(effs) > 0 {
-			v := median64(effs)
-			effPtr = &v
-		}
-		res.Cells = append(res.Cells, benchCell{
-			Tier: tier, Workload: "mixed-length", Clients: n, Pipeline: 1,
-			Reqs: median64(rps), P50: median64(p50s), P90: median64(p90s), P99: median64(p99s),
-			PadEff: effPtr,
-		})
-		ev := 0.0
-		if effPtr != nil {
-			ev = *effPtr
-		}
-		fmt.Printf("  %-12s tier=%d clients=%d req/s=%.0f p50=%.2f p90=%.2f p99=%.2f pad_eff=%.2f (median-of-3)\n",
-			"mixed-length", tier, n, median64(rps), median64(p50s), median64(p90s), median64(p99s), ev)
 	}
 	return nil
 }
@@ -1074,7 +1167,20 @@ func diffBundles(beforePath, afterPath string, reqGate, p50Gate float64) (bool, 
 		fmt.Print(detail)
 		return false, err
 	}
+	b, a := before.Config.UniqueTextMethod, after.Config.UniqueTextMethod
+	if (b == "" || a == "" || b != a) && (hasUniqueCell(before) || hasUniqueCell(after)) {
+		return false, fmt.Errorf("refusing to compare unique-text workload methods %q and %q; capture fresh baselines with the same method", b, a)
+	}
 	return diffRun(before, after, reqGate, p50Gate), nil
+}
+
+func hasUniqueCell(bundle *result) bool {
+	for _, c := range bundle.Cells {
+		if c.Workload == "unique-text" {
+			return true
+		}
+	}
+	return false
 }
 
 // compareHosts decides whether two bundles may be compared. It refuses a pair
