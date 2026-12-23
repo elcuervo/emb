@@ -84,6 +84,31 @@
           '';
         };
 
+        # The pinned nixpkgs Modal 1.4.2 rejects image builder 2026.10.
+        # Pin only the CLI and its async bridge, not the server toolchain.
+        modal = let
+          py = pkgs.python3Packages;
+          wheel = pname: version: hash: dependencies: py.buildPythonPackage {
+            inherit pname version dependencies;
+            format = "wheel";
+            src = pkgs.fetchPypi {
+              inherit pname version hash;
+              format = "wheel";
+              dist = "py3";
+              python = "py3";
+            };
+            pythonImportsCheck = [ pname ];
+          };
+          synchronicity = wheel "synchronicity" "0.12.7"
+            "sha256-dfGk6Rpq8ktldsJC2V6fG88GH6uQ/rjR06b6VLNJp30="
+            [ py.typing-extensions ];
+        in wheel "modal" "1.7.1"
+          "sha256-EuWCfod1NyK66L2Koh8Hyh45ytwH4Gw3zxi6rfjuL8Y="
+          (with py; [
+            aiohttp cbor2 certifi click grpclib protobuf rich synchronicity
+            types-certifi watchfiles typing-extensions
+          ]);
+
         # ── dependency lists ───────────────────────────────────────────
         # The repository has two halves that share almost nothing: a Go
         # server with a CGo ONNX runtime, and a static site with no build
@@ -99,7 +124,7 @@
           golangci-lint
           just
           python3             # generator + bench scripts
-          python3Packages.modal # `modal run` for the remote GPU smoke tests
+          modal               # `modal run` for the remote GPU smoke tests
           redis               # integration tests and the bench harness
           ruby_3_4
           bundler             # gems/emb and gems/emb-server
