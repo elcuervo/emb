@@ -292,6 +292,7 @@ func (p *Pool) Stats() Stats {
 			BatchingTimeout:   int(p.batcher.timeout.Milliseconds()),
 			BatchingMaxBatch:  p.batcher.maxBatch,
 			BatchingMaxTokens: p.batcher.maxBatchTokens,
+			ProcessedSlots:    p.batcher.processedSlots.Load(),
 			PaddingEfficiency: p.batcher.paddingEfficiency(),
 			DispatchWaitUs:    p.batcher.dispatchWaitUs.Load(),
 			AdmissionWaitUs:   p.batcher.admissionWaitUs.Load(),

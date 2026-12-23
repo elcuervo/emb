@@ -1,0 +1,247 @@
+package pipeline
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/elcuervo/emb/internal/permit"
+)
+
+// Each physical run takes one virtual millisecond, including paddingSession's
+// admission wait. This makes it possible to check both phases per command.
+func releaseSplitRun(s *paddingSession) {
+	time.Sleep(time.Millisecond)
+	s.runRelease <- struct{}{}
+}
+
+func splitResponse(t *testing.T, out <-chan Response, runs, waitUS int) Response {
+	t.Helper()
+	synctest.Wait()
+	if len(out) != 1 {
+		t.Fatalf("got %d responses, want exactly one", len(out))
+	}
+	r := <-out
+	wait := time.Duration(waitUS) * time.Microsecond
+	run := time.Duration(runs)*time.Millisecond - wait
+	if r.AdmissionWait != wait || r.Run != run {
+		t.Fatalf("admission/run = %s/%s, want %s/%s", r.AdmissionWait, r.Run, wait, run)
+	}
+	return r
+}
+
+func TestBatcherSplitRows(t *testing.T) {
+	type answer struct {
+		positions []int // physical row indices, in original command order
+		runs      int
+		waitUS    int
+	}
+	for _, tc := range []struct {
+		name    string
+		budget  int
+		widths  [][]int
+		calls   []runCall
+		answers []answer
+	}{
+		{
+			name:   "shared commands group short rows despite matching maxima",
+			budget: 16384,
+			widths: [][]int{{12, 44, 128}, {128, 12, 44}},
+			calls:  []runCall{{2, 12, 2}, {2, 44, 2}, {2, 128, 2}},
+			answers: []answer{
+				{[]int{0, 0, 0}, 3, 2 + 3 + 4},
+				{[]int{1, 1, 1}, 3, 2 + 3 + 4},
+			},
+		},
+		{
+			name:   "halving and gap bounds with mandatory tails",
+			budget: 16384,
+			widths: [][]int{{64, 32, 128, 36}, {68, 28, 13, 128}},
+			calls:  []runCall{{2, 64, 2}, {2, 32, 2}, {3, 128, 2}, {1, 13, 2}},
+			answers: []answer{
+				{[]int{0, 0, 0, 1}, 3, 2 + 3 + 4},
+				{[]int{1, 1, 0, 2}, 3, 3 + 4 + 5},
+			},
+		},
+		{
+			name:   "do not add an optional run below the gap floor",
+			budget: 16384,
+			widths: [][]int{{12, 44}, {16, 44}},
+			calls:  []runCall{{1, 12, 2}, {3, 44, 2}},
+			answers: []answer{
+				{[]int{0, 0}, 2, 2 + 3},
+				{[]int{1, 2}, 1, 3},
+			},
+		},
+		{
+			name:    "lone compatible command",
+			budget:  16384,
+			widths:  [][]int{{12, 44, 128}},
+			calls:   []runCall{{3, 128, 2}},
+			answers: []answer{{[]int{0, 1, 2}, 1, 2}},
+		},
+		{
+			name:    "count-only does not group compatible rows",
+			budget:  0,
+			widths:  [][]int{{12, 128}, {128, 12}},
+			calls:   []runCall{{4, 128, 2}},
+			answers: []answer{{[]int{0, 1}, 1, 2}, {[]int{2, 3}, 1, 2}},
+		},
+		{
+			name:    "noncontiguous tails in oversized command",
+			budget:  64,
+			widths:  [][]int{{13, 45, 15, 128, 13}},
+			calls:   []runCall{{3, 15, 2}, {1, 45, 2}, {1, 128, 2}},
+			answers: []answer{{[]int{0, 0, 1, 0, 2}, 3, 2 + 3 + 4}},
+		},
+		{
+			// The first row belongs with the eventual maximum, as do
+			// aligned rows and rows shorter than a vector. Only the first
+			// two commands participate in the shared width-13 run.
+			name:   "maximum cohort first across commands",
+			budget: 16384,
+			widths: [][]int{{45, 4, 13, 3, 44, 46}, {47, 13}, {47}},
+			calls:  []runCall{{7, 47, 2}, {2, 13, 2}},
+			answers: []answer{
+				{[]int{0, 1, 0, 2, 3, 4}, 2, 2 + 3},
+				{[]int{5, 1}, 2, 2 + 3},
+				{[]int{6}, 1, 2},
+			},
+		},
+		{
+			name:    "matching tails cannot cross request maximum guard",
+			budget:  16384,
+			widths:  [][]int{{13, 45}, {13, 48}},
+			calls:   []runCall{{1, 13, 2}, {1, 45, 2}, {1, 13, 2}, {1, 48, 2}},
+			answers: []answer{{[]int{0, 0}, 2, 2 + 3}, {[]int{0, 0}, 2, 4 + 5}},
+		},
+		{
+			name:    "count only keeps mixed command intact",
+			budget:  0,
+			widths:  [][]int{{13, 45, 15, 128, 13}},
+			calls:   []runCall{{5, 128, 2}},
+			answers: []answer{{[]int{0, 1, 2, 3, 4}, 1, 2}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inBatchModes(t, func(t *testing.T, workers int) {
+				b, s, first := startPaddingBatch(t, workers, 32, tc.budget)
+				results := make([]chan Response, len(tc.widths))
+				tokens, slots := int64(1), int64(1) // include the gate
+				id := 'a'
+				for i, widths := range tc.widths {
+					texts := make([]string, len(widths))
+					for j, width := range widths {
+						texts[j] = strings.Repeat(string(id), width)
+						id++
+						tokens += int64(width)
+					}
+					results[i] = queueTexts(b, nil, texts...)
+				}
+				checkReady(t, b, len(results))
+				s.runRelease <- struct{}{}
+				<-first
+				for _, call := range tc.calls {
+					waitOn(t, s.runStarted)
+					releaseSplitRun(s)
+					slots += int64(call.batchSize * call.seqLen)
+				}
+
+				id = 'a'
+				for i, want := range tc.answers {
+					r := splitResponse(t, results[i], want.runs, want.waitUS)
+					if r.Err != nil || len(r.Embeddings) != len(want.positions) {
+						t.Fatalf("command %d = %+v", i, r)
+					}
+					for j, pos := range want.positions {
+						if !bytes.Equal(r.Embeddings[j], floatsToBytes(float32(id), float32(pos))) {
+							t.Fatalf("command %d row %d = %v, want [%c, %d]", i, j, r.Embeddings[j], id, pos)
+						}
+						id++
+					}
+				}
+				if !slices.Equal(s.calls[1:], tc.calls) {
+					t.Fatalf("runs = %v, want %v", s.calls[1:], tc.calls)
+				}
+				runs := int64(len(tc.calls) + 1)
+				checkBatchTotals(t, b, tokens, slots, int64(len(results)+1), runs, 0, runs)
+			})
+		})
+	}
+}
+
+func TestBatcherSplitFailureIsolation(t *testing.T) {
+	for _, failure := range []error{errors.New("failed inference"), context.Canceled, permit.ErrBusy} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			inBatchModes(t, func(t *testing.T, workers int) {
+				b, s, first := startPaddingBatch(t, workers, 32, 16384)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+				defer cancel()
+				short, long := strings.Repeat("a", 13), strings.Repeat("b", 128)
+				texts := []string{short, long}
+				want := []runCall{{1, 13, 2}, {1, 128, 2}}
+				badRuns, badWait, liveWait, livePos := 1, 2, 3, 0
+				// Gate, live command, and a fresh recovery command.
+				tokens, runs := int64(1+128+13), int64(4)
+				switch failure {
+				case context.Canceled:
+					tokens += 13 // the first run completes after cancellation
+				case permit.ErrBusy:
+					// Reject the second run after both commands shared a
+					// successful run. Only the split command must fail.
+					texts[0], texts[1] = long, short
+					want = []runCall{{2, 128, 2}, {1, 13, 2}}
+					s.failAt, s.failure = 3, failure
+					badRuns, badWait, liveWait, livePos = 2, 2+3, 2, 1
+					tokens += 128
+					runs-- // rejected before inference
+				default:
+					s.failAt, s.failure = 2, failure
+				}
+				bad := queueTexts(b, ctx, texts...)
+				live := queueTexts(b, nil, strings.Repeat("c", 128))
+				checkReady(t, b, 2)
+				s.runRelease <- struct{}{}
+				<-first
+				waitOn(t, s.runStarted)
+				if failure == context.Canceled {
+					cancel()
+				}
+				releaseSplitRun(s)
+				waitOn(t, s.runStarted)
+				if failure == permit.ErrBusy && len(bad) != 0 {
+					t.Fatal("split command answered before its final run")
+				}
+				releaseSplitRun(s)
+				if r := splitResponse(t, bad, badRuns, badWait); !errors.Is(r.Err, failure) || len(r.Embeddings) != 0 {
+					t.Fatalf("failed command = %+v", r)
+				}
+				if r := splitResponse(t, live, 1, liveWait); r.Err != nil || len(r.Embeddings) != 1 ||
+					!bytes.Equal(r.Embeddings[0], floatsToBytes('c', float32(livePos))) {
+					t.Fatalf("unaffected command = %+v", r)
+				}
+				if failure != permit.ErrBusy && !s.deadlines[2].IsZero() {
+					t.Fatalf("failed command's deadline leaked to survivor: %v", s.deadlines[2])
+				}
+
+				recovery := queueTexts(b, nil, short)
+				waitOn(t, s.runStarted)
+				releaseSplitRun(s)
+				if r := splitResponse(t, recovery, 1, 4); r.Err != nil || len(r.Embeddings) != 1 ||
+					!bytes.Equal(r.Embeddings[0], floatsToBytes('a', 0)) {
+					t.Fatalf("recovery = %+v", r)
+				}
+				want = append(want, runCall{1, 13, 2})
+				if len(bad)+len(live) != 0 || !slices.Equal(s.calls[1:], want) {
+					t.Fatalf("duplicate response or wrong runs: %v, want %v", s.calls[1:], want)
+				}
+				checkBatchTotals(t, b, tokens, tokens, 4, runs, 1, 4)
+			})
+		})
+	}
+}

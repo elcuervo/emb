@@ -675,10 +675,27 @@ immediately rather than waiting it out.
 | `tokenize_workers` | `min(4, cores)` with batching on | Tokenizer goroutines |
 
 `max_batch_tokens` is a hard bound for combined requests: if adding the next
-whole request would cross the limit, the current batch runs first and the
-request carries into the next run without being split. A single request larger
-than the limit runs alone; `0` disables the token bound and leaves only
-`max_batch` in force.
+whole request would cross the limit, the current window closes first. A
+single request larger than the limit gets its own window. `0` keeps the
+count-only policy, without padding-aware dispatch.
+
+With a positive budget, the batcher also closes a window if joining would
+add at least 32 padded token slots **and** more than 25% of the separate
+cost. For example, 16 and 128 tokens run separately (144 slots instead of
+256); two 128-token rows can still share one run.
+
+To avoid changing the CPU softmax reduction order, the batcher keeps rows
+with a partial four-token group after a full group from crossing the next
+multiple of four. A 13-token row can share width 15 but not 16. A multi-text
+`EMB` still counts as one request, but incompatible rows may run separately
+inside its window. When several multi-text commands share a window with no
+single-text requests, the batcher can also run short rows together instead
+of padding them to the longest row. For example, two commands with lengths
+12, 44 and 128 each can use three two-row runs rather than one six-row run
+at width 128. This does not extend the collection window.
+
+The server returns one ordered reply per command. `EMB.STATS` counts the
+actual inference runs and successful token slots, not one run per reply.
 
 `EMB.MULTI` processes pairs with bounded concurrency (≤ the machine's `GOMAXPROCS`),
 so request storms can't spawn unbounded goroutines that starve inference.

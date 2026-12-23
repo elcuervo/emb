@@ -88,6 +88,7 @@ type Server struct {
 	tlsCert   string
 	tlsKey    string
 	cache     *Cache
+	fills     textFills
 	// cacheConfig is the live cache size string (boot value, then each
 	// CONFIG SET), reported by CONFIG GET.
 	cacheConfig atomic.Value // string
@@ -1078,36 +1079,27 @@ func (s *Server) embedTexts(ctx context.Context, entry *registry.ModelEntry, mod
 	// fingerprint is verified, before the first cache lookup, so every embedding
 	// path (EMB and scripted emb.embed) sees the recovered entries.
 	s.admitQuarantine(model, entry)
-	var missIdxs []int
+	var misses []textMiss
 	for i, text := range texts {
-		if emb, ok := s.cache.Get(textCacheKey(model, text)); ok {
+		key := textCacheKey(model, text)
+		if emb, ok := s.cache.Get(key); ok {
 			results[i] = emb
 		} else {
-			missIdxs = append(missIdxs, i)
+			misses = append(misses, textMiss{index: i, key: key})
 		}
 	}
-	cached := len(texts) - len(missIdxs)
-	if len(missIdxs) == 0 {
-		// Every text was cache-answered: an attributed request with no phases.
-		return results, requestAttribution{cachedTexts: cached, attributed: true}, nil
+	if len(misses) == 0 {
+		return results, requestAttribution{cachedTexts: len(texts), attributed: true}, nil
 	}
-
-	missTexts := make([]string, len(missIdxs))
-	for j, idx := range missIdxs {
-		missTexts[j] = texts[idx]
+	batch := textBatch{texts: texts, results: results, misses: misses}
+	batch.attr.cachedTexts = len(texts) - len(misses)
+	for i := range misses {
+		batch.claim(s, entry, i)
 	}
-	resp, err := entry.Pool.EmbedContext(ctx, missTexts)
-	if err != nil {
+	if err := batch.complete(ctx, s, entry, true); err != nil {
 		return nil, requestAttribution{}, err
 	}
-	if resp.Err != nil {
-		return nil, requestAttribution{}, resp.Err
-	}
-	for j, idx := range missIdxs {
-		results[idx] = resp.Embeddings[j]
-		s.cache.Set(textCacheKey(model, texts[idx]), resp.Embeddings[j])
-	}
-	return results, fromResponse(cached, resp), nil
+	return results, batch.attr, nil
 }
 
 // admissionContext bounds how long an inference command may wait for CPU
@@ -1904,34 +1896,60 @@ func (s *Server) handleEMBMULTI(conn redcon.Conn, cmd redcon.Command) {
 	}
 	results := make([][]byte, n)
 
-	// Bound pair fan-out: at most `fanOut` goroutines process pairs concurrently,
-	// each pulling the next pair from jobs — so N pairs spawn O(fanOut) goroutines,
-	// not O(N), preserving MGET semantics and result ordering (results written by
-	// index).
-	fanOut := s.multiPairFanOut(n)
 	// Bound the whole command's admission like EMB does: one deadline shared by
 	// every pair, so a pair that cannot be admitted in time fails its slot
 	// instead of waiting without limit at the CPU gate.
 	ctx, cancel := s.admissionContext()
 	defer cancel()
+	s.dispatchMultiPairs(ctx, pairs, results)
+	writeMultiResult(conn, s, format, pairs, results, n, total)
+}
+
+func (s *Server) dispatchMultiPairs(ctx context.Context, pairs, results [][]byte) {
+	n := len(results)
+	fanOut := s.multiPairFanOut(n)
+	if s.cache != nil && (fanOut == n || fanOut == 1) {
+		// When every pair fits, answer hits inline and launch only misses.
+		// The caller takes the last slot (or all slots with serial dispatch).
+		var pending *sync.WaitGroup
+		for i := range n {
+			p, hit := s.probeMultiPair(pairs, results, i)
+			if hit {
+				continue
+			}
+			if fanOut == 1 || i == n-1 {
+				results[i] = s.resolveMultiPair(ctx, p)
+				continue
+			}
+			if pending == nil {
+				pending = new(sync.WaitGroup)
+			}
+			pending.Go(func() { results[i] = s.resolveMultiPair(ctx, p) })
+		}
+		if pending != nil {
+			pending.Wait()
+		}
+		return
+	}
+
+	// Keep the same scheduling for cacheless inference and large commands.
+	// Each slot has one writer, regardless of completion order.
 	jobs := make(chan int)
 	var wg sync.WaitGroup
-	for w := 0; w < fanOut; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				s.processMultiPair(ctx, pairs, results, idx)
+	for range fanOut {
+		wg.Go(func() {
+			for i := range jobs {
+				if p, hit := s.probeMultiPair(pairs, results, i); !hit {
+					results[i] = s.resolveMultiPair(ctx, p)
+				}
 			}
-		}()
+		})
 	}
 	for i := range n {
 		jobs <- i
 	}
 	close(jobs)
 	wg.Wait()
-
-	writeMultiResult(conn, s, format, pairs, results, n, total)
 }
 
 // writeMultiResult writes the EMB.MULTI reply: an ordered array with one slot
@@ -1996,66 +2014,62 @@ func (s *Server) multiPairFanOut(n int) int {
 	return cap
 }
 
-func (s *Server) processMultiPair(ctx context.Context, pairs [][]byte, results [][]byte, idx int) {
-	model := string(pairs[idx*2])
-	text := string(pairs[idx*2+1])
+type multiPair struct {
+	model, text, key string
+	started          time.Time
+}
 
-	started := time.Now()
-	failed := false
-	var attribution requestAttribution
-	defer func() {
-		s.recordRequest(MonitorEvent{
-			AtUs:      started.UnixMicro(),
-			Model:     model,
-			Texts:     1,
-			LatencyUs: time.Since(started).Microseconds(),
-			Err:       failed,
-		}.attributed(attribution))
-	}()
+func (s *Server) recordMultiPair(p multiPair, attribution requestAttribution, failed bool) {
+	s.recordRequest(MonitorEvent{
+		AtUs:      p.started.UnixMicro(),
+		Model:     p.model,
+		Texts:     1,
+		LatencyUs: time.Since(p.started).Microseconds(),
+		Err:       failed,
+	}.attributed(attribution))
+}
 
+// A miss carries its key and start time through dispatch: don't repeat the
+// first probe or lose its latency when a worker takes over.
+func (s *Server) probeMultiPair(pairs, results [][]byte, i int) (multiPair, bool) {
+	p := multiPair{model: string(pairs[i*2]), text: string(pairs[i*2+1]), started: time.Now()}
 	if s.cache != nil {
-		key := textCacheKey(model, text)
-		if emb, ok := s.cache.Get(key); ok {
-			results[idx] = emb
-			// A pair answered from the cache is attributed to the cache: no
-			// phases, and the hit is counted.
-			attribution = requestAttribution{cachedTexts: 1, attributed: true}
-			return
+		p.key = textCacheKey(p.model, p.text)
+		if emb, ok := s.cache.Get(p.key); ok {
+			results[i] = emb
+			s.recordMultiPair(p, requestAttribution{cachedTexts: 1, attributed: true}, false)
+			return p, true
 		}
 	}
+	return p, false
+}
 
-	entry, err := s.reg.ResolveReady(model)
+func (s *Server) resolveMultiPair(ctx context.Context, p multiPair) []byte {
+	entry, err := s.reg.ResolveReady(p.model)
 	if err != nil {
-		failed = true
-		return
+		s.recordMultiPair(p, requestAttribution{}, true)
+		return nil
 	}
-	s.admitQuarantine(model, entry)
+	s.admitQuarantine(p.model, entry)
 	// Admission may have published a restored entry for this exact text, so
 	// re-check before paying for inference.
 	if s.cache != nil {
-		key := textCacheKey(model, text)
-		if emb, ok := s.cache.Get(key); ok {
-			results[idx] = emb
-			attribution = requestAttribution{cachedTexts: 1, attributed: true}
-			return
+		if emb, ok := s.cache.Get(p.key); ok {
+			s.recordMultiPair(p, requestAttribution{cachedTexts: 1, attributed: true}, false)
+			return emb
 		}
+		emb, attribution, err := s.resolveTextMiss(ctx, entry, p.text, p.key, true)
+		s.recordMultiPair(p, attribution, err != nil)
+		return emb
 	}
 
-	// One admission deadline for the whole command, shared by every pair: the
-	// same bound EMB carries, so an EMB.MULTI pair waits at the CPU gate for no
-	// longer than admission_timeout instead of blocking on context.Background.
-	resp, err := entry.Pool.EmbedContext(ctx, []string{text})
+	resp, err := entry.Pool.EmbedContext(ctx, []string{p.text})
 	if err != nil || resp.Err != nil {
-		failed = true
-		return
+		s.recordMultiPair(p, requestAttribution{}, true)
+		return nil
 	}
-	attribution = fromResponse(0, resp)
-
-	if s.cache != nil {
-		s.cache.Set(textCacheKey(model, text), resp.Embeddings[0])
-	}
-
-	results[idx] = resp.Embeddings[0]
+	s.recordMultiPair(p, fromResponse(0, resp), false)
+	return resp.Embeddings[0]
 }
 
 func (s *Server) handleHELP(conn redcon.Conn, cmd redcon.Command) {

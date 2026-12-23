@@ -78,21 +78,15 @@ module Emb
         return slice.sum { |item| item[3].size } == 1 ? [reply] : Array(reply)
       end
 
-      Array(client.send_command(*embed_slice_args(slice)))
+      Array(dispatch_text(client, slice))
     end
 
-    def embed_slice_args(slice)
-      models = slice.map { |_, model, _, _| model }.uniq
-      models.size == 1 ? same_model_args(slice, models.first) : mixed_model_args(slice)
-    end
+    def dispatch_text(client, slice)
+      model = slice.first[1]
+      return client.send_command(*mixed_model_args(slice)) unless slice.all? { |item| item[1] == model }
 
-    def same_model_args(slice, model)
-      texts = slice.flat_map { |_, _, text, _| Array(text) }
-      if slice_format(slice) == :values
-        ['EMB', model.to_s, 'VALUES', *texts]
-      else
-        ['EMB', model.to_s, *texts]
-      end
+      texts = slice.flat_map { |item| Array(item[2]) }
+      TextPacking.embed(client, model, texts, slice_format(slice))
     end
 
     def mixed_model_args(slice)
@@ -268,12 +262,22 @@ module Emb
       end
     end
 
+    def pack_slices(items, chunk)
+      slices = chunk_items(items, chunk)
+      return slices if slices.size < 2
+
+      client = items.first[0]
+      return slices unless client.respond_to?(:text_packing) && client.text_packing
+
+      client.text_packing.repack(items, slices, chunk) { |ordered| chunk_items(ordered, chunk) }
+    end
+
     # Packs items into shares by accumulated text count so one command stays
     # within `chunk` texts. An item larger than the chunk goes alone; the
     # server truncates it with null reply slots, as in the eager path. `used`
     # carries the running text count of the current slice instead of
     # re-summing it for every item (O(n) per item would be O(n²)).
-    def pack_slices(items, chunk)
+    def chunk_items(items, chunk)
       slices = []
       used = 0
       items.each do |item|

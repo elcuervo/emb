@@ -1,11 +1,18 @@
 package pipeline
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/elcuervo/emb/internal/onnx"
+	"github.com/elcuervo/emb/internal/permit"
 	"github.com/elcuervo/emb/internal/tokenizer"
 )
 
@@ -540,6 +547,475 @@ func TestBatcherWindowFlushesAtMaxBatch(t *testing.T) {
 	for range 2 {
 		if resp := <-out; resp.Err != nil {
 			t.Fatalf("embed failed: %v", resp.Err)
+		}
+	}
+}
+
+// Run each case with a virtual clock and one producer in async mode so ready
+// order is deterministic. A blocked first inference lets both queues fill.
+func inBatchModes(t *testing.T, run func(*testing.T, int)) {
+	t.Helper()
+	for workers, name := range []string{"serial", "async"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { run(t, workers) })
+		})
+	}
+}
+
+// Make each text identifiable even across runs. All but the first token are
+// masked: treating the mask sum as the encoded length would hide every split.
+type paddingTok struct {
+	fakeTok
+	calls int
+}
+
+var errPaddingText = errors.New("bad padding test text")
+
+func (tok *paddingTok) Encode(text string, maxLen int) ([]int64, []int64, error) {
+	tok.calls++
+	if text == "bad" {
+		return nil, nil, errPaddingText
+	}
+	ids, mask, err := tok.fakeTok.Encode(text, maxLen)
+	ids[0] = int64(text[0])
+	clear(mask[1:])
+	return ids, mask, err
+}
+
+type paddingSession struct {
+	gatedSession
+	deadlines []time.Time
+	failAt    int
+	failure   error
+}
+
+// A distinct wait per run makes incorrect attribution visible even when two
+// runs have the same shape. CLS returns [text ID, position within this run].
+func (s *paddingSession) RunContextAdmitted(ctx context.Context, ids, mask []int64, rows, width, dim int) ([]float32, time.Duration, error) {
+	s.deadlines = append(s.deadlines, DeadlineOf(ctx))
+	hidden, err := s.gatedSession.Run(ids, mask, rows, width, dim)
+	wait := time.Duration(len(s.calls)) * time.Microsecond
+	if len(s.calls) == s.failAt {
+		return nil, wait, s.failure
+	}
+	for i := range rows {
+		hidden[i*width*dim] = float32(ids[i*width])
+		hidden[i*width*dim+1] = float32(i)
+	}
+	return hidden, wait, err
+}
+
+func queueTexts(b *Batcher, ctx context.Context, texts ...string) chan Response {
+	// Leave room for an erroneous second answer so we can detect it at close.
+	out := make(chan Response, 2)
+	b.reqChan <- Request{Texts: texts, Result: out, Ctx: ctx, Deadline: DeadlineOf(ctx)}
+	return out
+}
+
+func checkReady(t *testing.T, b *Batcher, want int) {
+	t.Helper()
+	synctest.Wait()
+	got := len(b.reqChan)
+	if b.tokenizeWorkers > 0 {
+		got = len(b.workChan)
+	}
+	if got != want {
+		t.Fatalf("ready queue = %d, want %d", got, want)
+	}
+}
+
+func startPaddingBatch(t *testing.T, workers, maxBatch, budget int) (*Batcher, *paddingSession, chan Response) {
+	t.Helper()
+	s := &paddingSession{gatedSession: gatedSession{
+		runStarted: make(chan struct{}, 16),
+		runRelease: make(chan struct{}),
+	}}
+	b := NewBatcher(s, &paddingTok{}, 2, 128, false, "cls", 10, maxBatch, budget, workers)
+	t.Cleanup(func() {
+		close(s.runRelease)
+		_ = b.Close()
+	})
+	start := time.Now()
+	first := queueTexts(b, nil, "x")
+	waitOn(t, s.runStarted)
+	if !time.Now().Equal(start) {
+		t.Fatal("idle request waited for a batching window")
+	}
+	return b, s, first
+}
+
+func checkBatchTotals(t *testing.T, b *Batcher, tokens, slots, requests, runs, failures, admissions int64) {
+	t.Helper()
+	if b.Tokens() != tokens || b.realTokens.Load() != tokens || b.processedSlots.Load() != slots ||
+		b.paddingEfficiency() != float64(tokens)/float64(slots) {
+		t.Fatalf("tokens/real/slots/efficiency = %d/%d/%d/%g, want %d/%d/%d/%g",
+			b.Tokens(), b.realTokens.Load(), b.processedSlots.Load(), b.paddingEfficiency(),
+			tokens, tokens, slots, float64(tokens)/float64(slots))
+	}
+	if b.Requests() != requests || b.runs.Load() != runs || b.Errors() != failures || b.busy.Load() != 0 ||
+		b.admissionWaitUs.Load() != admissions*(admissions+1)/2 {
+		t.Fatalf("requests/runs/errors/busy/wait = %d/%d/%d/%d/%d, want %d/%d/%d/0/%d",
+			b.Requests(), b.runs.Load(), b.Errors(), b.busy.Load(), b.admissionWaitUs.Load(),
+			requests, runs, failures, admissions*(admissions+1)/2)
+	}
+}
+
+func TestBatcherPaddingBoundaries(t *testing.T) {
+	const budget = 16384
+	for _, tc := range []struct {
+		name     string
+		maxBatch int
+		budget   int
+		requests [][]int
+		want     []runCall
+	}{
+		{"below floor", 32, budget, [][]int{{16}, {47}}, []runCall{{2, 47, 2}}},
+		{"at floor", 32, budget, [][]int{{16}, {48}}, []runCall{{1, 16, 2}, {1, 48, 2}}},
+		{"above floor", 32, budget, [][]int{{16}, {49}}, []runCall{{1, 16, 2}, {1, 49, 2}}},
+		{"below quarter", 32, budget, [][]int{{60}, {99}}, []runCall{{2, 99, 2}}},
+		{"at quarter", 32, budget, [][]int{{60}, {100}}, []runCall{{2, 100, 2}}},
+		{"above quarter", 32, budget, [][]int{{60}, {101}}, []runCall{{1, 60, 2}, {1, 101, 2}}},
+		{"short long", 32, budget, [][]int{{16}, {128}}, []runCall{{1, 16, 2}, {1, 128, 2}}},
+		{"long short", 32, budget, [][]int{{128}, {16}}, []runCall{{1, 128, 2}, {1, 16, 2}}},
+		{"equal", 32, budget, [][]int{{128}, {128}}, []runCall{{2, 128, 2}}},
+		{"truncated", 32, budget, [][]int{{128}, {256}}, []runCall{{2, 128, 2}}},
+		{"internal padding", 32, budget, [][]int{{16, 128}, {128}}, []runCall{{3, 128, 2}}},
+		{"multi row prefix", 32, budget, [][]int{{16, 16}, {32}}, []runCall{{2, 16, 2}, {1, 32, 2}}},
+		{"multi row candidate", 32, budget, [][]int{{32}, {16, 16}}, []runCall{{1, 32, 2}, {2, 16, 2}}},
+		{"accumulated prefix", 32, budget, [][]int{{16}, {16}, {32}}, []runCall{{2, 16, 2}, {1, 32, 2}}},
+		{"repeated carry", 32, budget, [][]int{{128}, {16}, {16}, {128}}, []runCall{{1, 128, 2}, {2, 16, 2}, {1, 128, 2}}},
+		{"seven tokens", 32, 7, [][]int{{1}, {1}, {5}}, []runCall{{3, 5, 2}}},
+		{"no complete vector", 32, budget, [][]int{{3}, {8}}, []runCall{{2, 8, 2}}},
+		{"no complete vector reversed", 32, budget, [][]int{{8}, {3}}, []runCall{{2, 8, 2}}},
+		{"first vector and tail", 32, budget, [][]int{{5}, {8}}, []runCall{{1, 5, 2}, {1, 8, 2}}},
+		{"same tail", 32, budget, [][]int{{13}, {15}}, []runCall{{2, 15, 2}}},
+		{"same tail reversed", 32, budget, [][]int{{15}, {13}}, []runCall{{2, 15, 2}}},
+		{"cross tail", 32, budget, [][]int{{13}, {16}}, []runCall{{1, 13, 2}, {1, 16, 2}}},
+		{"cross tail reversed", 32, budget, [][]int{{16}, {13}}, []runCall{{1, 16, 2}, {1, 13, 2}}},
+		{"skip vector", 32, budget, [][]int{{45}, {52}}, []runCall{{1, 45, 2}, {1, 52, 2}}},
+		{"skip vector reversed", 32, budget, [][]int{{52}, {45}}, []runCall{{1, 52, 2}, {1, 45, 2}}},
+		{"overwidth", 32, budget, [][]int{{63}, {256}}, []runCall{{1, 63, 2}, {1, 128, 2}}},
+		{"overwidth reversed", 32, budget, [][]int{{256}, {63}}, []runCall{{1, 128, 2}, {1, 63, 2}}},
+		{"tail below quarter", 32, budget, [][]int{{63}, {128, 128}}, []runCall{{1, 63, 2}, {2, 128, 2}}},
+		{"tail below quarter reversed", 32, budget, [][]int{{128}, {128}, {63}}, []runCall{{2, 128, 2}, {1, 63, 2}}},
+		{"retain and reset tail", 32, budget, [][]int{{13}, {14}, {15}, {12}, {16}, {20}}, []runCall{{4, 15, 2}, {2, 20, 2}}},
+		{"compatible request maximum", 32, budget, [][]int{{12, 16}, {20}}, []runCall{{3, 20, 2}}},
+		{"whole request tail", 32, budget, [][]int{{13, 15}, {16}}, []runCall{{2, 15, 2}, {1, 16, 2}}},
+		{"count only ignores tail", 32, 0, [][]int{{13}, {16}}, []runCall{{2, 16, 2}}},
+		{"count only", 32, 0, [][]int{{16}, {128}}, []runCall{{2, 128, 2}}},
+		{"max batch one", 1, budget, [][]int{{16, 16}, {16}}, []runCall{{2, 16, 2}, {1, 16, 2}}},
+		{"oversized alone", 32, 31, [][]int{{16, 16}}, []runCall{{2, 16, 2}}},
+		{"strict overflow", 32, 31, [][]int{{16}, {16}, {12, 3}}, []runCall{{1, 16, 2}, {3, 16, 2}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inBatchModes(t, func(t *testing.T, workers int) {
+				b, s, first := startPaddingBatch(t, workers, tc.maxBatch, tc.budget)
+				results := make([]chan Response, len(tc.requests))
+				tokens, slots, calls := int64(1), int64(1), 1 // include the gate run
+				for i, lengths := range tc.requests {
+					texts := make([]string, len(lengths))
+					for j, n := range lengths {
+						texts[j] = strings.Repeat(string(rune('a'+calls)), n)
+						calls++
+						tokens += int64(min(n, 128))
+					}
+					results[i] = queueTexts(b, nil, texts...)
+				}
+				checkReady(t, b, len(results))
+				s.runRelease <- struct{}{}
+				if r := <-first; r.Err != nil || r.AdmissionWait != time.Microsecond {
+					t.Fatalf("gate response = %+v", r)
+				}
+
+				request, id := 0, 1
+				for k, run := range tc.want {
+					waitOn(t, s.runStarted)
+					if b.busy.Load() != 1 {
+						t.Fatal("in-flight run not counted busy")
+					}
+					s.runRelease <- struct{}{}
+					slots += int64(run.batchSize * run.seqLen)
+					for pos := 0; pos < run.batchSize; request++ {
+						r := <-results[request]
+						if r.Err != nil || len(r.Embeddings) != len(tc.requests[request]) || r.AdmissionWait != time.Duration(k+2)*time.Microsecond {
+							t.Fatalf("run %d request %d = %+v", k, request, r)
+						}
+						for _, v := range r.Embeddings {
+							if !bytes.Equal(v, floatsToBytes(float32('a'+id), float32(pos))) {
+								t.Fatalf("run %d request %d slot %d: wrong embedding %v", k, request, pos, v)
+							}
+							id++
+							pos++
+						}
+					}
+				}
+				if err := b.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(s.calls[1:], tc.want) || request != len(results) || b.tokenizer.(*paddingTok).calls != calls {
+					t.Fatalf("runs %v, requests %d, encodes %d; want %v, %d, %d", s.calls[1:], request,
+						b.tokenizer.(*paddingTok).calls, tc.want, len(results), calls)
+				}
+				for i, out := range results {
+					if len(out) != 0 {
+						t.Fatalf("duplicate answer for request %d", i)
+					}
+				}
+				runs := int64(len(tc.want) + 1)
+				checkBatchTotals(t, b, tokens, slots, int64(len(results)+1), runs, 0, runs)
+			})
+		})
+	}
+}
+
+func TestBatcherPaddingTimer(t *testing.T) {
+	inBatchModes(t, func(t *testing.T, workers int) {
+		b, s, first := startPaddingBatch(t, workers, 32, 64)
+		start := time.Now()
+		s.runRelease <- struct{}{}
+		<-first
+		<-time.After(3 * time.Millisecond)
+		one := queueTexts(b, nil, "a")
+		synctest.Wait()
+		<-time.After(3 * time.Millisecond)
+		two := queueTexts(b, nil, "bb")
+		waitOn(t, s.runStarted)
+		if elapsed := time.Since(start); elapsed != b.timeout {
+			t.Fatalf("dispatch after %s, want original window %s", elapsed, b.timeout)
+		}
+		s.runRelease <- struct{}{}
+		if a, c := <-one, <-two; a.Err != nil || c.Err != nil {
+			t.Fatalf("responses: %+v, %+v", a, c)
+		}
+		checkBatchTotals(t, b, 4, 5, 3, 2, 0, 2)
+
+		start = time.Now()
+		large := queueTexts(b, nil, strings.Repeat("a", 32), strings.Repeat("b", 33))
+		waitOn(t, s.runStarted)
+		if !time.Now().Equal(start) {
+			t.Fatal("oversized command waited for the window to expire")
+		}
+		s.runRelease <- struct{}{}
+		if r := <-large; r.Err != nil || len(r.Embeddings) != 2 {
+			t.Fatalf("oversized response: %+v", r)
+		}
+		checkBatchTotals(t, b, 69, 71, 4, 3, 0, 3)
+	})
+}
+
+func TestBatcherPaddingCancellation(t *testing.T) {
+	for _, phase := range []string{"before append", "during prefix", "inside window", "only item"} {
+		t.Run(phase, func(t *testing.T) {
+			inBatchModes(t, func(t *testing.T, workers int) {
+				b, s, first := startPaddingBatch(t, workers, 32, 16384)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+				defer cancel()
+				long, short := strings.Repeat("l", 128), strings.Repeat("s", 16)
+				var prefix chan Response
+				if phase != "only item" {
+					prefix = queueTexts(b, nil, short)
+				}
+				if phase == "inside window" {
+					long = long[:47] // joins 16, but not a subsequent 4
+				}
+				gone := queueTexts(b, ctx, long)
+				if phase == "before append" {
+					cancel()
+				}
+				if phase == "only item" {
+					checkReady(t, b, 1)
+				} else {
+					checkReady(t, b, 2)
+				}
+				s.runRelease <- struct{}{}
+				<-first
+				switch phase {
+				case "during prefix":
+					waitOn(t, s.runStarted)
+					cancel()
+					s.runRelease <- struct{}{}
+					if r := <-prefix; r.Err != nil {
+						t.Fatal(r.Err)
+					}
+					prefix = nil
+				case "inside window", "only item":
+					synctest.Wait() // the item was appended and the timer armed
+					cancel()
+				}
+				if phase == "only item" {
+					<-time.After(b.timeout)
+					synctest.Wait()
+					if len(gone) != 1 || len(s.runStarted) != 0 {
+						t.Fatal("canceled-only window did not flush without inference")
+					}
+					// Start another cycle to exercise the next nonempty window.
+					idle := queueTexts(b, nil, "x")
+					waitOn(t, s.runStarted)
+					s.runRelease <- struct{}{}
+					<-idle
+				}
+				if prefix == nil {
+					prefix = queueTexts(b, nil, short)
+				}
+				tail := queueTexts(b, nil, short[:4])
+				waitOn(t, s.runStarted)
+				s.runRelease <- struct{}{}
+				if r := <-gone; !errors.Is(r.Err, context.Canceled) || len(r.Embeddings) != 0 || r.AdmissionWait != 0 {
+					t.Fatalf("cancellation = %+v", r)
+				}
+				if a, c := <-prefix, <-tail; a.Err != nil || c.Err != nil || a.AdmissionWait != c.AdmissionWait {
+					t.Fatalf("live responses = %+v, %+v", a, c)
+				}
+				if err := b.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if len(gone)+len(prefix)+len(tail) != 0 || s.calls[len(s.calls)-1] != (runCall{2, 16, 2}) {
+					t.Fatalf("duplicate response or stale shape: %v", s.calls)
+				}
+				for _, d := range s.deadlines {
+					if !d.IsZero() {
+						t.Fatalf("canceled deadline leaked to admission: %v", d)
+					}
+				}
+				switch phase {
+				case "during prefix":
+					checkBatchTotals(t, b, 37, 49, 4, 3, 1, 3)
+				case "only item":
+					checkBatchTotals(t, b, 22, 34, 4, 3, 1, 3)
+				default:
+					checkBatchTotals(t, b, 21, 33, 3, 2, 1, 2)
+				}
+			})
+		})
+	}
+}
+
+func TestBatcherPaddingCanceledAfterAdmission(t *testing.T) {
+	inBatchModes(t, func(t *testing.T, workers int) {
+		b, s, first := startPaddingBatch(t, workers, 32, 16384)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		caller := make(chan error, 1)
+		go func() {
+			_, err := b.EmbedContext(ctx, []string{strings.Repeat("a", 16)})
+			caller <- err
+		}()
+		checkReady(t, b, 1)
+		carried := queueTexts(b, nil, strings.Repeat("b", 128))
+		checkReady(t, b, 2)
+		s.runRelease <- struct{}{}
+		<-first
+		waitOn(t, s.runStarted)
+		cancel()
+		if err := <-caller; !errors.Is(err, context.Canceled) {
+			t.Fatalf("abandoned caller = %v", err)
+		}
+		s.runRelease <- struct{}{}
+		waitOn(t, s.runStarted)
+		s.runRelease <- struct{}{}
+		if r := <-carried; r.Err != nil || len(r.Embeddings) != 1 || r.AdmissionWait != 3*time.Microsecond {
+			t.Fatalf("carried response = %+v", r)
+		}
+		// Unlike cancellation before admission, the abandoned run executed.
+		checkBatchTotals(t, b, 145, 145, 3, 3, 0, 3)
+	})
+}
+
+func TestBatcherPaddingFailureRecovery(t *testing.T) {
+	for _, failure := range []error{errors.New("failed inference"), permit.ErrBusy} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			inBatchModes(t, func(t *testing.T, workers int) {
+				b, s, first := startPaddingBatch(t, workers, 32, 16384)
+				s.failAt, s.failure = 2, failure
+				long := strings.Repeat("x", 128)
+				a := queueTexts(b, nil, long)
+				bad := queueTexts(b, nil, "a", "bad")
+				c := queueTexts(b, nil, long)
+				d := queueTexts(b, nil, "abc")
+				e := queueTexts(b, nil, "de")
+				checkReady(t, b, 5)
+				s.runRelease <- struct{}{}
+				<-first
+				waitOn(t, s.runStarted)
+				s.runRelease <- struct{}{}
+				for _, ch := range []chan Response{a, c} {
+					if r := <-ch; !errors.Is(r.Err, failure) || len(r.Embeddings) != 0 || r.AdmissionWait != 2*time.Microsecond {
+						t.Fatalf("failed run response = %+v", r)
+					}
+				}
+				if r := <-bad; !errors.Is(r.Err, errPaddingText) || r.AdmissionWait != 0 {
+					t.Fatalf("tokenization failure = %+v", r)
+				}
+				waitOn(t, s.runStarted)
+				s.runRelease <- struct{}{}
+				for _, ch := range []chan Response{d, e} {
+					if r := <-ch; r.Err != nil || len(r.Embeddings) != 1 || r.AdmissionWait != 3*time.Microsecond {
+						t.Fatalf("recovery response = %+v", r)
+					}
+				}
+				if err := b.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if len(a)+len(bad)+len(c)+len(d)+len(e) != 0 || !slices.Equal(s.calls[1:], []runCall{{2, 128, 2}, {2, 3, 2}}) {
+					t.Fatalf("duplicate response or wrong calls: %v", s.calls)
+				}
+				runs := int64(3)
+				if failure == permit.ErrBusy {
+					runs--
+				}
+				checkBatchTotals(t, b, 6, 7, 5, runs, 2, 3)
+			})
+		})
+	}
+}
+
+func TestBatcherPaddingCloseDrainsCarry(t *testing.T) {
+	inBatchModes(t, func(t *testing.T, workers int) {
+		b, s, first := startPaddingBatch(t, workers, 32, 16384)
+		a, c := make(chan Response, 1), make(chan Response, 1)
+		go embedAsync(b, []string{strings.Repeat("a", 16)}, a)
+		checkReady(t, b, 1)
+		go embedAsync(b, []string{strings.Repeat("c", 128)}, c)
+		checkReady(t, b, 2)
+		s.runRelease <- struct{}{}
+		<-first
+		waitOn(t, s.runStarted)
+		closed := make(chan error, 1)
+		go func() { closed <- b.Close() }()
+		synctest.Wait()
+		if _, err := b.Embed([]string{"late"}); !errors.Is(err, ErrClosed) {
+			t.Fatalf("late submission = %v", err)
+		}
+		s.runRelease <- struct{}{}
+		waitOn(t, s.runStarted)
+		if len(closed) != 0 {
+			t.Fatal("closed before the carried request finished")
+		}
+		s.runRelease <- struct{}{}
+		if err := <-closed; err != nil {
+			t.Fatal(err)
+		}
+		if x, y := <-a, <-c; x.Err != nil || y.Err != nil || len(x.Embeddings) != 1 || len(y.Embeddings) != 1 ||
+			!bytes.Equal(x.Embeddings[0], floatsToBytes('a', 0)) || !bytes.Equal(y.Embeddings[0], floatsToBytes('c', 0)) {
+			t.Fatalf("prefix and carry responses: %+v, %+v", x, y)
+		}
+		checkBatchTotals(t, b, 145, 145, 3, 3, 0, 3)
+	})
+}
+
+func TestDisabledBatchingKeepsSingleRowRuns(t *testing.T) {
+	for _, workers := range []int{0, 1} {
+		s := &recordingSession{}
+		p, err := NewPool(func() (onnx.Session, error) { return s, nil }, fakeTok{}, 1, 2, 128, false, "cls", 0, 32, 16384, workers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := p.Embed([]string{strings.Repeat("s", 16), strings.Repeat("l", 128), strings.Repeat("x", 128)})
+		if closeErr := p.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if err != nil || r.Err != nil || len(r.Embeddings) != 3 || !slices.Equal(s.calls, []runCall{{1, 16, 2}, {1, 128, 2}, {1, 128, 2}}) {
+			t.Fatalf("workers=%d: runs=%v, response=%+v, err=%v", workers, s.calls, r, err)
 		}
 	}
 }

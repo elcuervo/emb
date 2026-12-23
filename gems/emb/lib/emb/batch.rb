@@ -86,15 +86,10 @@ module Emb
       # Items carry [client, model, text, format] so the dispatch knows how to
       # shape and parse the reply.
       item = [client, model, text, format]
-      loader = BatchLoader.for(item).batch(default_value: [], key: BATCH_KEY, &BATCH_BLOCK)
-      # Telemetry keys its deferral clock by this item (the batch-loader dedupe
-      # key); it must never be stored inside the tuple, which would make every
-      # call unique and defeat coalescing. Recorded once the item is pending, so
-      # a coalesced duplicate records against the instance the block resolves.
-      Telemetry::Deferred.record(
-        item, Telemetry.entry_for(client, operation: 'embed', model: model, texts: Array(text).size, format: format)
-      )
-      loader
+      texts = text.is_a?(String) ? 1 : Array(text).size
+      Telemetry::Deferred.record(item, operation: 'embed', model: model, texts: texts, format: format) do
+        BatchLoader.for(item).batch(default_value: [], key: BATCH_KEY, &BATCH_BLOCK)
+      end
     end
 
     # Deferred image calls join the same batch scope as embeds and scripts, so
@@ -111,11 +106,9 @@ module Emb
     # normalized decode for resolve_slice.
     def build_script_loader(client, argv, decode)
       item = [client, SCRIPT_ITEM, argv, decode]
-      loader = BatchLoader.for(item).batch(default_value: nil, key: BATCH_KEY, &BATCH_BLOCK)
-      Telemetry::Deferred.record(
-        item, Telemetry.entry_for(client, operation: 'script', model: argv[1], texts: argv[3].to_i, format: nil)
-      )
-      loader
+      Telemetry::Deferred.record(item, operation: 'script', model: argv[1], texts: argv[3].to_i, format: nil) do
+        BatchLoader.for(item).batch(default_value: nil, key: BATCH_KEY, &BATCH_BLOCK)
+      end
     end
 
     # Forced batch: one emitting wrapper around either dispatch path, so the

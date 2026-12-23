@@ -23,11 +23,9 @@ module Emb
     def build(client, model, images, format:, names:)
       item = [client, ITEM, model, images, format, names]
       check_limits!(client, images) unless pending_items&.include?(item)
-      loader = BatchLoader.for(item).batch(default_value: [], key: Emb::BATCH_KEY, &Emb::BATCH_BLOCK)
-      Telemetry::Deferred.record(
-        item, Telemetry.entry_for(client, operation: 'image', model: model, texts: images.size, format: format)
-      )
-      loader
+      Telemetry::Deferred.record(item, operation: 'image', model: model, texts: images.size, format: format) do
+        BatchLoader.for(item).batch(default_value: [], key: Emb::BATCH_KEY, &Emb::BATCH_BLOCK)
+      end
     end
 
     # Groups only compatible calls (model, format, projection). The scope bound

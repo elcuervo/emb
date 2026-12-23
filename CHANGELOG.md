@@ -46,6 +46,9 @@ changelog is [gems/emb/CHANGELOG.md](gems/emb/CHANGELOG.md).
 
 ### Changed
 
+- Small cached `EMB.MULTI` commands answer hits without scheduling workers.
+  Misses still run concurrently within the configured limit, and slots stay in
+  request order for both BLOB and VALUES.
 - Model fingerprints include `execution_provider`, `cuda_device_id`, effective
   `batch_determinism_tolerance`, `image.onnx` path/content identity, and the
   resolved image preprocessing/output plan (including metadata beside the image

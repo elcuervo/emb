@@ -78,6 +78,7 @@ type Stats struct {
 	BatchingTimeout   int
 	BatchingMaxBatch  int
 	BatchingMaxTokens int
+	ProcessedSlots    int64 // successful batched rows × padded sequence length, before rounding efficiency
 	PaddingEfficiency float64
 	// Dispatch/run observability (EMB.STATS/EMB.INFO): cumulative time waiting
 	// for a free worker or queue slot, cumulative time waiting at the process
@@ -114,19 +115,21 @@ func runAdmitted(ctx context.Context, sess onnx.Session, inputIDs, attnMask []in
 	return hidden, 0, err
 }
 
-// encodeTexts tokenizes texts into encodings and returns the real token total.
-func encodeTexts(tok tokenizer.Tokenizer, texts []string, maxLen int) ([]Encoding, int, error) {
+// encodeTexts returns one row per text, the real token total and the width
+// PadEncodings will use, including masked positions after truncation.
+func encodeTexts(tok tokenizer.Tokenizer, texts []string, maxLen int) ([]Encoding, int, int, error) {
 	encs := make([]Encoding, len(texts))
-	var totalTokens int
+	var totalTokens, width int
 	for i, text := range texts {
 		ids, mask, err := tok.Encode(text, maxLen)
 		if err != nil {
-			return nil, 0, fmt.Errorf("tokenizing text %d: %w", i, err)
+			return nil, 0, 0, fmt.Errorf("tokenizing text %d: %w", i, err)
 		}
 		totalTokens += len(ids)
+		width = max(width, len(ids))
 		encs[i] = Encoding{InputIDs: ids, AttentionMask: mask}
 	}
-	return encs, totalTokens, nil
+	return encs, totalTokens, width, nil
 }
 
 // runEncodings pads the encodings, runs one batched inference, pools/normalizes,
@@ -155,7 +158,7 @@ func runEncodings(ctx context.Context, sess onnx.Session, encs []Encoding, dim i
 }
 
 func processBatch(ctx context.Context, sess onnx.Session, tok tokenizer.Tokenizer, texts []string, dim, maxLen int, normalize bool, pooling string) ([][]byte, int, time.Duration, error) {
-	encs, totalTokens, err := encodeTexts(tok, texts, maxLen)
+	encs, totalTokens, _, err := encodeTexts(tok, texts, maxLen)
 	if err != nil {
 		return nil, 0, 0, err
 	}

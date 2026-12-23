@@ -5,7 +5,17 @@ All notable changes to the `emb` gem are documented here. The format follows
 
 ## [0.5.0.pre2] - unreleased
 
+### Added
+
+- Opt-in `text_packing` can group similar-length deferred calls and remove
+  repeated texts within one `EMB` command. Enable each separately only for
+  models verified to return the same vectors across different batch shapes.
+  Both options are off by default.
+
 ### Changed
+
+- Large deferred scopes no longer scan all pending items on each registration.
+  Calls skip telemetry work when the OpenTelemetry API is absent.
 
 - `lazy: :batch` now splits a resolving scope into one plain `EMB <model> <text>...`
   share per model and dispatches every share concurrently; it never sends

@@ -34,6 +34,25 @@ of a lazy model are refusals, and they succeed once `EMB.MODELS` reports
 `ready`. Configure `preload: true` for a model on a serving path if you would
 rather pay that cost at boot.
 
+## Concurrent text cache misses
+
+With the reply cache enabled, `EMB`, `EMB.MULTI` and scripted `emb.embed`
+can wait for the same cold text on the same loaded model. A command with
+multiple missing texts participates only if the model passed the batch
+determinism probe. The server tracks up to 4,096 outstanding keys. At
+capacity, new keys use ordinary inference admission; callers for existing
+keys can still wait. Disabling the reply cache disables sharing.
+
+Each caller keeps its admission deadline. A waiter timing out does not stop
+the run: plain `EMB` reports busy and `EMB.MULTI` returns null for that leg.
+A shared response is neither a cache hit nor another inference run. Cache
+miss probes therefore do not measure the number of rows sent to the model.
+
+A global or model-scoped flush removes stored results, not work in flight.
+A run finishing after the flush can populate the cache again. If a result
+is evicted, flushed or too large to retain, callers already waiting can
+still receive it. Those callers never put it back into the cache.
+
 ## Connection lifecycle
 
 Three knobs bound the server's connection and request surface. `idle_timeout`

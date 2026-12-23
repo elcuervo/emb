@@ -29,7 +29,7 @@ const (
 	inferenceBenchDuration = 2 * time.Second
 	inferenceBenchClients  = 8
 	inferenceBenchTimeout  = 30 * time.Second
-	inferenceWarmCorpus    = 9 // an even mix of all three text classes
+	inferenceWarmCorpus    = 9    // an even mix of all three text classes
 	inferenceColdPerSecond = 4096 // frame preparation budget, not an offered rate
 )
 
@@ -61,6 +61,10 @@ type inferenceModelCounters struct {
 	Errors        int64 `json:"pool_errors"`
 	Hits          int64 `json:"cache_hit_probes"`
 	Misses        int64 `json:"cache_miss_probes"`
+	Entries       int64 `json:"entry_delta"`
+	Evictions     int64 `json:"evictions"`
+	Tokens        int64 `json:"tokens"`
+	Joined        int64 `json:"joined"`
 }
 
 type inferenceBenchCounters struct {
@@ -69,43 +73,43 @@ type inferenceBenchCounters struct {
 }
 
 type inferenceBenchResult struct {
-	Name             string                            `json:"name"`
-	Sample           int                               `json:"sample"`
-	Dispatch         string                            `json:"dispatch"`
-	Cache            string                            `json:"cache"`
-	Load             string                            `json:"load"`
-	MaxInFlight      int                               `json:"max_in_flight"`
-	Rate             *float64                          `json:"offered_pairs_per_second"`
-	OfferSeconds     float64                           `json:"offer_window_seconds"`
-	Seconds          float64                           `json:"seconds"`
-	ColdCorpusSize   int                               `json:"cold_corpus_size,omitempty"`
-	Offered          int64                             `json:"offered"`
-	Completed        int64                             `json:"completed"`
-	CompletedPerSec  *float64                          `json:"completed_pairs_per_second"`
-	Dropped          int64                             `json:"dropped"`
-	Errors           int64                             `json:"errors"`
-	FirstError       string                            `json:"first_error,omitempty"`
-	Valid            bool                              `json:"valid"`
-	InvalidReasons   []string                          `json:"invalid_reasons,omitempty"`
-	Rows             *int64                            `json:"ort_rows"`
-	Runs             *int64                            `json:"ort_runs"`
-	CachedLegs       *int64                            `json:"cached_legs"`
-	Commands         map[string]inferenceBenchLatency `json:"command_latency"`
-	Pair             inferenceBenchLatency            `json:"pair_latency"`
-	CPUSeconds       *float64                          `json:"cpu_seconds"`
-	CPUSecondsPair   *float64                          `json:"cpu_seconds_per_pair"`
-	CPUSecondsRow    *float64                          `json:"cpu_seconds_per_ort_row"`
-	RSSBeforeBytes   *uint64                           `json:"rss_before_bytes"`
-	RSSBytes         *uint64                           `json:"rss_bytes"`
-	AllocatedBytes   uint64                            `json:"go_allocated_bytes"`
-	Allocations      uint64                            `json:"go_allocations"`
-	CacheHits        int64                             `json:"cache_hits"`
-	CacheMisses      int64                             `json:"cache_misses"`
-	ModelDeltas      map[string]inferenceModelCounters `json:"model_deltas"`
-	SelectedLayout   []inferenceModelLayout            `json:"selected_layout"`
-	ProcessBudget    int                               `json:"process_budget"`
-	ProcessCapacity  int                               `json:"process_capacity"`
-	CPUAllowance     float64                           `json:"cpu_allowance"`
+	Name            string                            `json:"name"`
+	Sample          int                               `json:"sample"`
+	Dispatch        string                            `json:"dispatch"`
+	Cache           string                            `json:"cache"`
+	Load            string                            `json:"load"`
+	MaxInFlight     int                               `json:"max_in_flight"`
+	Rate            *float64                          `json:"offered_pairs_per_second"`
+	OfferSeconds    float64                           `json:"offer_window_seconds"`
+	Seconds         float64                           `json:"seconds"`
+	ColdCorpusSize  int                               `json:"cold_corpus_size,omitempty"`
+	Offered         int64                             `json:"offered"`
+	Completed       int64                             `json:"completed"`
+	CompletedPerSec *float64                          `json:"completed_pairs_per_second"`
+	Dropped         int64                             `json:"dropped"`
+	Errors          int64                             `json:"errors"`
+	FirstError      string                            `json:"first_error,omitempty"`
+	Valid           bool                              `json:"valid"`
+	InvalidReasons  []string                          `json:"invalid_reasons,omitempty"`
+	Rows            *int64                            `json:"ort_rows"`
+	Runs            *int64                            `json:"ort_runs"`
+	CachedLegs      *int64                            `json:"cached_legs"`
+	Commands        map[string]inferenceBenchLatency  `json:"command_latency"`
+	Pair            inferenceBenchLatency             `json:"pair_latency"`
+	CPUSeconds      *float64                          `json:"cpu_seconds"`
+	CPUSecondsPair  *float64                          `json:"cpu_seconds_per_pair"`
+	CPUSecondsRow   *float64                          `json:"cpu_seconds_per_ort_row"`
+	RSSBeforeBytes  *uint64                           `json:"rss_before_bytes"`
+	RSSBytes        *uint64                           `json:"rss_bytes"`
+	AllocatedBytes  uint64                            `json:"go_allocated_bytes"`
+	Allocations     uint64                            `json:"go_allocations"`
+	CacheHits       int64                             `json:"cache_hits"`
+	CacheMisses     int64                             `json:"cache_misses"`
+	ModelDeltas     map[string]inferenceModelCounters `json:"model_deltas"`
+	SelectedLayout  []inferenceModelLayout            `json:"selected_layout"`
+	ProcessBudget   int                               `json:"process_budget"`
+	ProcessCapacity int                               `json:"process_capacity"`
+	CPUAllowance    float64                           `json:"cpu_allowance"`
 }
 
 type inferenceBenchReport struct {
@@ -157,17 +161,12 @@ type inferenceBenchOptions struct {
 	coldCapacity int
 }
 
-// BenchmarkInferencePairs compares single EMB, serial and parallel EMB pairs,
-// and actual EMB.MULTI twins. Fixed-rate load is open-loop; saturation keeps
-// one pair in flight per client until the distinct saturation window ends.
-func BenchmarkInferencePairs(b *testing.B) {
-	rate, duration, loads, ceilings, coldCapacity := inferenceBenchSettings(b)
-	addr, srv, models := serveInferencePairBench(b)
-	report := inferenceBenchReport{
+func newInferenceReport(srv *Server, method string, lengths [3]int) inferenceBenchReport {
+	return inferenceBenchReport{
 		Generated:     time.Now().UTC(),
-		Method:        "isolated-single-text-pairs-v1",
+		Method:        method,
 		Seed:          inferenceBenchSeed,
-		TextWordMix:   inferenceBenchLengths,
+		TextWordMix:   lengths,
 		GoVersion:     runtime.Version(),
 		GOOS:          runtime.GOOS,
 		GOARCH:        runtime.GOARCH,
@@ -178,6 +177,15 @@ func BenchmarkInferencePairs(b *testing.B) {
 		RSSScope:      "process resident bytes, server and driver including native memory, sampled before offers and after drain (not peak)",
 		AllocScope:    "process Go allocator only, server and driver, around the offer and drain window",
 	}
+}
+
+// BenchmarkInferencePairs compares single EMB, serial and parallel EMB pairs,
+// and actual EMB.MULTI twins. Fixed-rate load is open-loop; saturation keeps
+// one pair in flight per client until the distinct saturation window ends.
+func BenchmarkInferencePairs(b *testing.B) {
+	rate, duration, loads, ceilings, coldCapacity := inferenceBenchSettings(b)
+	addr, srv, models := serveInferencePairBench(b, "1GB", config.ModelConfig{})
+	report := newInferenceReport(srv, "isolated-single-text-pairs-v1", inferenceBenchLengths)
 	cases := []inferenceBenchCase{
 		{"single-minilm", "single", models[:1]},
 		{"paired-serial", "serial", models},
@@ -267,7 +275,7 @@ func inferenceBenchSettings(b *testing.B) (float64, time.Duration, []string, []i
 	return rate, duration, loads, ceilings, coldCapacity
 }
 
-func serveInferencePairBench(b *testing.B) (string, *Server, []inferenceBenchModel) {
+func serveInferencePairBench(b *testing.B, cache string, cfg config.ModelConfig) (string, *Server, []inferenceBenchModel) {
 	b.Helper()
 	if !ortOK {
 		b.Skip("onnx runtime unavailable (run inside nix develop)")
@@ -284,10 +292,9 @@ func serveInferencePairBench(b *testing.B) (string, *Server, []inferenceBenchMod
 				b.Fatal(err)
 			}
 		}
-		entry, err := registry.LoadModel(config.ModelConfig{
-			ONNX: dir + "model.onnx", Tokenizer: dir + "tokenizer.json",
-			Dim: model.dim, MaxLength: 128, Pooling: "mean", Normalize: false,
-		}, model.name)
+		cfg.ONNX, cfg.Tokenizer = dir+"model.onnx", dir+"tokenizer.json"
+		cfg.Dim, cfg.MaxLength, cfg.Pooling = model.dim, 128, "mean"
+		entry, err := registry.LoadModel(cfg, model.name)
 		if err != nil {
 			b.Fatalf("registering benchmark model %s: %v", model.name, err)
 		}
@@ -298,7 +305,7 @@ func serveInferencePairBench(b *testing.B) (string, *Server, []inferenceBenchMod
 			b.Fatalf("initializing benchmark model %s: %v", model.name, err)
 		}
 	}
-	srv := New("127.0.0.1:0", reg, "", "1GB", nil)
+	srv := New("127.0.0.1:0", reg, "", cache, nil)
 	srv.SetReady()
 	return startTestServer(b, srv), srv, models
 }
@@ -390,11 +397,11 @@ func readInferenceBenchLength(r *bufio.Reader, kind byte, expected int) error {
 }
 
 type inferenceBenchClient struct {
-	conns       [2]inferenceBenchConn
-	pairs       []time.Duration
-	commands    [2][]time.Duration
-	firstError  error
-	offered     int64
+	conns      [2]inferenceBenchConn
+	pairs      []time.Duration
+	commands   [2][]time.Duration
+	firstError error
+	offered    int64
 }
 
 func (c *inferenceBenchClient) close() {
@@ -464,7 +471,9 @@ func runInferenceBenchPass(tb testing.TB, addr string, srv *Server, models []inf
 	}
 	// Every pass starts from the same cache state. Readiness inference exercises
 	// every model with all three lengths, even for a one-model measurement.
-	srv.cache.Flush()
+	if srv.cache != nil {
+		srv.cache.Flush()
+	}
 	firstConn := clients[0].conns[0]
 	preflight := inferenceBenchCase{dispatch: "serial", models: models}
 	for _, frame := range inferenceBenchCorpus(preflight, len(inferenceBenchLengths), "ready") {
@@ -495,7 +504,12 @@ func runInferenceBenchPass(tb testing.TB, addr string, srv *Server, models []inf
 		}
 		res.ColdCorpusSize = corpusSize
 	}
-	frames := inferenceBenchCorpus(tc, corpusSize, opts.cache)
+	var frames []inferenceBenchFrame
+	if opts.load == "replay" {
+		frames = collisionCorpus(tc, opts.cache, inferenceBenchUnique.Add(1))
+	} else {
+		frames = inferenceBenchCorpus(tc, corpusSize, opts.cache)
+	}
 	if opts.cache == "warm" {
 		for i, frame := range frames {
 			if tc.dispatch == "multi" {
@@ -523,7 +537,18 @@ func runInferenceBenchPass(tb testing.TB, addr string, srv *Server, models []inf
 	deadline := started.Add(opts.duration)
 	var wg sync.WaitGroup
 	var exhausted atomic.Bool
-	if opts.load == "fixed" {
+	if opts.load == "replay" {
+		res.Offered = int64(len(frames))
+		for i := range clients {
+			wg.Go(func() {
+				for _, frame := range frames[i*len(frames)/len(clients) : (i+1)*len(frames)/len(clients)] {
+					if !clients[i].run(tc, frame) {
+						return
+					}
+				}
+			})
+		}
+	} else if opts.load == "fixed" {
 		res.Offered = fixedCount
 		for i := int64(0); i < fixedCount; i++ {
 			offset := time.Duration(float64(i) * float64(time.Second) / opts.rate)
@@ -622,15 +647,21 @@ func runInferenceBenchPass(tb testing.TB, addr string, srv *Server, models []inf
 }
 
 func inferenceCounterSnapshot(srv *Server) inferenceBenchCounters {
-	cache := srv.cache.Stats()
+	var cache CacheStats
+	if srv.cache != nil {
+		cache = srv.cache.Stats()
+	}
 	entries := srv.reg.List()
 	out := inferenceBenchCounters{cache.Hits, cache.Misses, make(map[string]inferenceModelCounters, len(entries))}
 	for _, entry := range entries {
 		cacheModel := cache.ByModel[entry.Name]
-		m := inferenceModelCounters{Hits: cacheModel.Hits, Misses: cacheModel.Misses}
+		m := inferenceModelCounters{Hits: cacheModel.Hits, Misses: cacheModel.Misses, Entries: cacheModel.Entries, Evictions: cacheModel.Evictions}
+		if srv.cache != nil {
+			m.Joined = srv.cache.perModel(entry.Name).joined.Load()
+		}
 		if pool := entry.LoadedPool(); pool != nil {
 			st := pool.Stats()
-			m.PoolAvailable, m.Requests, m.Runs, m.Errors = true, st.Requests, st.Runs, st.Errors
+			m.PoolAvailable, m.Requests, m.Runs, m.Errors, m.Tokens = true, st.Requests, st.Runs, st.Errors, st.Tokens
 		}
 		out.models[entry.Name] = m
 	}
@@ -653,14 +684,20 @@ func (res *inferenceBenchResult) attribute(before, after inferenceBenchCounters,
 		start, present := before.models[name]
 		delta := inferenceModelCounters{
 			PoolAvailable: start.PoolAvailable && end.PoolAvailable,
-			Requests: end.Requests - start.Requests, Runs: end.Runs - start.Runs, Errors: end.Errors - start.Errors,
+			Requests:      end.Requests - start.Requests, Runs: end.Runs - start.Runs, Errors: end.Errors - start.Errors,
 			Hits: end.Hits - start.Hits, Misses: end.Misses - start.Misses,
+			Entries: end.Entries - start.Entries, Evictions: end.Evictions - start.Evictions, Tokens: end.Tokens - start.Tokens,
+			Joined: end.Joined - start.Joined,
 		}
 		res.ModelDeltas[name] = delta
 		if !present || !delta.PoolAvailable || delta.Requests < 0 || delta.Runs < 0 || delta.Hits < 0 || delta.Misses < 0 ||
 			delta.Errors != 0 || delta.Runs > delta.Requests || (delta.Requests == 0) != (delta.Runs == 0) ||
-			delta.Requests+delta.Hits != expected[name] {
+			delta.Joined < 0 || (res.Load != "replay" && delta.Joined != 0) ||
+			delta.Requests+delta.Hits+delta.Joined != expected[name] {
 			consistent = false
+		}
+		if res.Load == "replay" && !validCollisionDelta(res.Cache, delta) {
+			res.InvalidReasons = append(res.InvalidReasons, "unexpected collision counts for "+name)
 		}
 		delete(expected, name)
 		rows, runs, hits, misses = rows+delta.Requests, runs+delta.Runs, hits+delta.Hits, misses+delta.Misses
@@ -680,7 +717,7 @@ func (res *inferenceBenchResult) attribute(before, after inferenceBenchCounters,
 	case res.Completed == 0:
 		res.InvalidReasons = append(res.InvalidReasons, "no successful pairs")
 	case !consistent:
-		res.InvalidReasons = append(res.InvalidReasons, "pool requests, runs and cache hits do not reconcile per model")
+		res.InvalidReasons = append(res.InvalidReasons, "pool requests, runs, shared replies and cache hits do not reconcile per model")
 	default:
 		res.Rows, res.Runs, res.CachedLegs = &rows, &runs, &hits
 		if rows > 0 && res.CPUSeconds != nil {

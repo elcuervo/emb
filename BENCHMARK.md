@@ -781,6 +781,438 @@ peak. Use separate-process measurements to substantiate server-only savings.
 MiniLM/BGE are reproducible proxies; unqualified-host results are exploratory,
 not production baselines or absolute regression gates.
 
+### Cached `EMB.MULTI` dispatch
+
+For one or two hot models, use the default BLOB format unless the consumer
+needs decimals. The comparison below used the same 384-dimensional MiniLM/BGE
+pair with a 64 MB cache and 16 prewarmed keys. Each of five pairs on Darwin
+ARM64 sent 4,096 commands per arm over loopback, alternating order and repeating
+the original immediately beside itself to estimate noise. Every measured pass
+had 8,192 cache hits, zero misses or errors and identical replies. The driver
+was `CorpusReplay.run` from `bench/fargate/load.rb`. CPU is server user plus
+system time, not Ruby time. These are exploratory figures, not a baseline.
+
+| Clients / pipeline | Original → new commands/s (median) | Paired rate change / A/A band | Server µs/command (median) | Paired CPU change / A/A band |
+|---|---:|---:|---:|---:|
+| 1 / 1 | 32,806 → 36,002 | +9.7% / 1.8% | 24.93 → 21.59 | −13.4% / 1.8% |
+| 8 / 1 | 63,528 → 67,546 | +6.7% / 3.4% | 28.50 → 21.51 | −26.5% / 1.4% |
+| 8 / 8 | 178,219 → 199,367 | +17.5% / 26.7% | 11.38 → 5.60 | −47.9% / 18.2% |
+
+CPU improved in every pair. Pipelined throughput did not clear noise.
+`go test ./internal/server -run '^$' -bench '^BenchmarkMultiDispatchCached$' -benchmem`
+isolates the handler and BLOB encoder without TCP. In three 150 ms samples,
+two cached pairs fell from 2,466 to 916 ns/command and 16 to 11 allocations.
+
+With caching disabled the same dispatch comparison stayed inside the unchanged
+CPU bands for shuffled (+1.0%), short (+0.4%) and serial (−1.2%) traffic.
+In a separate ONNX experiment, retaining at most 2 MiB of output backing
+reduced shuffled Go allocation bytes by 92%, but CPU fell only 0.4% and rate
+rose 1.3%, both inside noise. The server does not retain this extra memory.
+
+### Ruby text packing and telemetry
+
+Run `cd gems/emb && bundle exec ruby bench/text_packing.rb` against a dedicated
+cacheless MiniLM fp32 server on `127.0.0.1:27531`, preloaded with `max_length: 128`,
+one eight-thread worker and a 1 ms / 32-request window. The benchmark measures
+two full scopes per sample, including output reconstruction, with five alternating
+pairs and adjacent unchanged controls. Every row matched the unpacked baseline
+in its original position, including repeated rows. Darwin ARM64 exploratory data:
+
+| Work per scope | Wall ms (medians) | Server CPU ms (medians) | Paired CPU reduction / A/A band |
+|---|---:|---:|---:|
+| Group 20/128-token calls, two commands | 58.15 → 34.67 | 331.88 → 214.34 | 41.4% / 2.8% |
+| Same client grouping on experimental server splitter | 53.61 → 34.58 | 354.38 → 211.51 | 41.0% / 3.2% |
+| Deduplicate two deferred calls | 23.02 → 9.27 | 146.71 → 41.23 | 72.0% / 11.8% |
+| Deduplicate one eager call | 26.77 → 9.03 | 149.74 → 40.43 | 73.0% / 3.7% |
+
+Compare **within** rows. The server splitter cannot divide either four-text
+command. Client grouping held real work at 592 tokens; both duplicate cases
+sent two distinct texts instead of eight (416 → 104 tokens) in one command.
+These fixtures are not a guarantee for other token lengths: only opt in after
+checking the model against representative batch compositions.
+
+Separately, registering 512 distinct deferred texts without forcing the scope
+took 12.17 → 0.63 ms without the OpenTelemetry API, 12.03 → 0.98 ms with the
+API but no SDK (Ruby 3.4.9, five-sample medians). With the API absent, the
+eager telemetry wrapper alone fell from six allocated objects per call to zero.
+
+### Choosing a short-text worker layout
+
+For sustained parallel traffic, compare `batching.timeout: 0`, `workers: 4`,
+`intra_op_threads: 2` with batching at 1 ms and one eight-thread session.
+Keep `cpu_budget: 8` and spinning off in both. These MiniLM fp32 medians are
+from five alternating, cache-disabled passes on Darwin ARM64 with the same
+verified bytes, 96 short or 24 long requests per pass, pipeline depth one.
+Worker pools also require memory for more sessions. Do not infer that a
+parallel short-text setting wins for serial or variable-length clients.
+
+| Tokens | Clients | Batched → worker requests/s | Batched → worker p95 ms |
+|---:|---:|---:|---:|
+| 12 | 1 | 668 → 606 | 1.62 → 1.71 |
+| 12 | 8 | 1,073 → 1,746 | 7.72 → 4.82 |
+| 128 | 1 | 118 → 60 | 8.60 → 16.96 |
+| 128 | 8 | 138 → 152 | 58.59 → 52.85 |
+
+### Mixed-length padding replay
+
+Build the same server test fixture on each revision (including the replay
+driver and raw slot counters). Run from the repository root inside `nix develop`
+with the local MiniLM and BGE files. Use distinct output names:
+
+```bash
+just bench-host-check -json
+shasum -a 256 models/{minilm,bge}/{model.onnx,tokenizer.json}
+go test -c -o /tmp/base.test ./internal/server
+ruby bench/padding.rb /tmp/base.test control > /tmp/control.jsonl
+# After changing the dispatch policy:
+go test -c -o /tmp/policy.test ./internal/server
+ruby bench/padding.rb /tmp/base.test /tmp/policy.test > /tmp/policy.jsonl
+ruby bench/padding_report.rb /tmp/control.jsonl /tmp/policy.jsonl
+```
+
+`control` runs adjacent unchanged pairs followed by the same binary with a
+128-token cap. The policy comparison alternates order for five pairs. `COUNT`
+(default 24, a multiple of 24), `PAIRS` (at least five) and `CELLS` (comma-separated)
+select the replay. Use `COUNT=96` or more for longer samples. The driver prints
+the actual layouts, corpus digest and per-client length counts to stderr.
+Eight clients each own a contiguous slice. Aligned clients cycle through
+8/40/160 words plus two identifier words, staggered clients start at different
+phases and shuffled clients share a seeded global permutation. Short and long
+are uniform controls. Serial uses one connection, single uses MiniLM only and
+multi-text sends three rows per MiniLM command. Other cells send
+the same text to both models in `EMB.MULTI`, pipeline depth one.
+
+The driver compares every timed pass, including the unchanged arm, against
+untimed one-text-at-a-time replies from the baseline. This also checks each
+row of multi-text commands. It checks complete replies, model requests and
+real token totals. Startup requires cache disabled, CPU execution,
+passed determinism, one eight-thread session per model, spinning off, a shared
+budget of 16 and 1 ms / 32-request windows. Warmup is excluded. The control
+socket samples cumulative model counters and Go allocator totals outside each
+timed pass; allocation deltas include snapshot overhead, not native allocations.
+Slots are exact, not derived from rounded padding efficiency. Rates are completed
+commands/s, CPU is server ms/command, latency is client ms, RSS is end-of-pass
+MiB. Compare corresponding pairs, using the largest absolute unchanged paired
+delta for each metric and cell as its noise band.
+
+Keep the odd-length correctness control separate. The original CPU server
+passed its startup probe but changed bytes for 13- and 45-token rows padded
+to 128. A timed comparison rejects that baseline before reaching the
+candidate. Instead, use the original server only for single-text references:
+
+```bash
+ITERATIONS=5 ruby bench/padding.rb --verify /tmp/base.test /tmp/policy.test
+```
+
+This checks both models, forward and reversed multi-text commands, repeated
+and varied tokens, truncation, concurrent twins, and a six-run command with
+no permissible padding. The default 12/44/128-token performance cells alone
+cannot establish correctness on those shapes.
+
+#### Extra-slot policy decision: not retained
+
+On Apple M5 Pro, Darwin ARM64, Go 1.26.4, using the two fp32 model/tokenizer
+pairs recorded above, the extra-slot rule reduced padding but **failed both
+the CPU noise gate and the odd-length byte check**. These are exploratory
+results, not a Linux reference baseline. Both arms used the same original
+`EMB.MULTI` implementation. Go build IDs (base, policy):
+
+```text
+Avw2QBQUpOy4N9ul7hku/2BrPV-eX7KxjrB6b6iKt/bUOiY3euNSe2wDhEPK__/Wbcp_6Nhc6Q6l2wnWgj8
+Oxzgo-Ydq9CzL4H6O47M/QFO0bEEzHa0KWHDIn8xq/yWXmThiMOXHkvbY00qNU/pflMaAo4GxRBRRJ7N6R-
+```
+
+Five pairs at `COUNT=48`, then a separate `COUNT=96 CELLS=shuffled` replay
+with its own controls. Zero errors or hits in timed cells. The sorted mixed
+corpus at 48 hashed to `bacd8af2365ed2011d76cb554f00758a1971b24fa073f1717bb803e1d4086459`.
+Slots and runs are combined medians; paired changes use the median of ratios,
+not the ratio of medians. The [full per-cell report](bench/padding-results.jsonl)
+includes `[median, minimum, maximum]` for each arm, paired percent changes,
+A/A bands and win counts for all metrics, including p50/p95/p99, RSS and
+Go allocations per command. `a` is unchanged and `b` is the candidate.
+
+| Cell | Rows / tokens | Slots | Runs | Commands/s change / noise | CPU change / noise |
+|---|---:|---:|---:|---:|---:|
+| Shuffled | 96 / 5,888 | 10,404 → 5,920 | 28 → 68 | +33.9% / 29.4% | −40.1% / 46.6% |
+| Staggered | 96 / 5,888 | 10,784 → 6,088 | 28 → 60 | +57.5% / 11.2% | −39.1% / 3.8% |
+| Aligned | 96 / 5,888 | 5,984 → 5,888 | 28 → 29 | −5.6% / 19.7% | −1.1% / 5.8% |
+| Short | 96 / 1,152 | 1,152 → 1,152 | 28 → 29 | −0.2% / 6.2% | −1.6% / 6.0% |
+| Long | 96 / 12,288 | 12,288 → 12,288 | 29 → 29 | +16.0% / 17.1% | −1.4% / 4.0% |
+| Serial | 96 / 5,888 | 5,888 → 5,888 | 96 → 96 | −2.7% / 2.1% | +4.7% / 2.4% |
+| Single | 48 / 2,944 | 5,596 → 3,060 | 12 → 25 | +50.7% / 21.0% | −38.2% / 22.6% |
+| Multi-text | 48 / 2,944 | 5,892 → 4,884 | 4 → 8 | +24.1% / 28.7% | −9.8% / 13.4% |
+| Shuffled, doubled | 192 / 11,776 | 19,748 → 12,260 | 57 → 137 | +33.6% / 29.7% | −32.6% / 44.6% |
+
+Shuffled CPU improved in all five pairs at each size, but neither median
+cleared its A/A band. At 48, more runs also meant 41% more Go allocations
+despite 42% fewer allocated bytes. The separate fixed 128-token control lost
+31% of aligned throughput (19.7% noise); it is not a substitute for the policy.
+
+#### Width and runtime checks
+
+Inside `nix develop`, `go run ./bench/width > /tmp/width.jsonl` sweeps both
+models at lengths 1–128 (1 is synthetic CLS only). `hidden` and `pooled` count
+unequal float32 bit patterns on real tokens and in the final embedding.
+`solo` hashes the original solo vector. `same` moves the row to second place
+at its own width; `tail` widens within the same group of four. `masked` pads
+one row to 128; `mixed` and `last` do so in a pair in either order. `rounded`
+compares rounding up to four against original solo, while `canonical` compares
+the mixed result against that rounded reference.
+
+Use `-ort-lib /absolute/path/to/library` for the sweep. For a version A/B,
+set `EMB_TEST_ORT_LIB` and `CANDIDATE_ORT_LIB` to the two library paths and
+pass the same test binary twice to `bench/padding.rb`. Check the reported
+runtime versions. Compare builds from the same distribution: even Nix and
+upstream 1.26.0 disagreed on all 256 solo hashes on this Darwin ARM64 host.
+
+On MiniLM and BGE, padding changed **93 of 128** solo vectors per model on
+each of Nix 1.26.0 and upstream 1.26.0, 1.27.1 and 1.32.0. The first observed
+difference for 13 → 16 was in the first attention softmax, after identical
+masked logits. Neither the equal-width nor within-tail comparison drifted.
+Rounding removed composition drift in the sweep but changed those same 93
+historical vectors. These are fixture results, not a portable SIMD guarantee.
+
+Five alternating pairs with `COUNT=96 CELLS=shuffled`, 192 model rows and
+11,776 real tokens per pass, gave these median paired changes on the M5 Pro.
+Maximum absolute A/A changes were 15.2% for throughput and 4.4% for CPU.
+
+| Isolated policy | Commands/s | CPU ms/command | Processed slots |
+|---|---:|---:|---:|
+| Equal request widths | +49.3% | −40.0% | −42.0% |
+| Extra-slot rule with four-lane tail guard | +52.1% | −37.7% | −39.6% |
+| Round all widths up to four | +53.8% | −37.8% | −41.2% |
+
+None passed the compatibility gate. The first two preserved solo bytes on
+the 13/45/128 single-text shuffle but failed all five mixed-length multi-text
+passes, as did the unchanged server. A guard between commands cannot fix
+padding inside a command. Rounding failed even in serial against historical
+bytes. A startup probe crossing 13 → 21 detected both models, but switching
+to unbatched workers lost 35% of short-text throughput.
+
+Upstream 1.27.1 → 1.32.0 matched all 256 solo hashes but did not fix width
+drift. Five pairs at 48 commands gave +1.4% shuffled throughput (12.9% noise),
++10.9% short-text CPU and +14.9% serial CPU. The runtime was not upgraded.
+These local CPU comparisons are not Linux or CUDA evidence.
+
+#### Candidate B with ordered multi-text splitting
+
+On the same Darwin ARM64 fixtures, guard-only dispatch still failed the first
+mixed-width command in `--verify`. Separating incompatible rows **inside**
+the window passed all 50 checks, with zero cache hits or request errors.
+An additional 1,536 vectors matched baseline solo bytes across ascending,
+descending and shuffled lengths 3–130, with one and eight clients. CUDA
+was unavailable; the host does not qualify for Linux reference measurements.
+Explicit count-only windows (`max_batch_tokens: 0`) keep the prior behavior
+and do not get the width guard.
+
+Five pairs alternated baseline, baseline repeat, guard, full implementation
+and the reverse order. For the 96-command shuffle the full implementation
+gained 44.1% throughput, inside the 46.1% A/A band, so the shuffle was
+extended to 192 commands with fresh controls. Staggered used 96 commands;
+other cells used 48 input texts. Go build IDs, in stage order:
+
+```text
+llj6tzFE3-deYLjeEWRH/ZtoWdJZ5y8FY8iGFRhaG/MdW0mzyGju4FvXjwgkBm/cAlP9Ib7ACre-pURzCI1
+MtFtBSmOVoEuBsDOPPOK/KTdGZtOKnuJoVZbeSOcH/9DjAnsUm_P3BY-spKdau/r5UimrTavTC6g8ZFCDOs
+RPS3Y7SXU4pCThCEwOTv/hlqlIEieKwJraQ8_p4EH/wMz2YXpirg5pMZ7HiFn-/C9bMqC3bn7qCspJ_EdQx
+```
+
+| Cell | Rows / real tokens | Slots | Runs | Commands/s change / noise | CPU change / noise |
+|---|---:|---:|---:|---:|---:|
+| Shuffled | 384 / 23,552 | 39,824 → 24,900 | 115 → 254 | +50.9% / 5.0% | −33.0% / 4.0% |
+| Staggered | 192 / 11,776 | 21,064 → 11,808 | 56 → 140 | +44.8% / 15.9% | −42.9% / 28.5% |
+| Aligned | 96 / 5,888 | 5,984 → 5,888 | 28 → 29 | −3.7% / 34.7% | −0.5% / 10.6% |
+| Short | 96 / 1,152 | 1,152 → 1,152 | 28 → 29 | +3.5% / 11.6% | −0.4% / 7.8% |
+| Long | 96 / 12,288 | 12,288 → 12,288 | 29 → 30 | +4.9% / 6.7% | +1.9% / 3.3% |
+| Serial | 96 / 5,888 | 5,888 → 5,888 | 96 → 96 | −7.6% / 18.8% | +1.5% / 13.8% |
+| Single | 48 / 2,944 | 5,860 → 3,060 | 12 → 24 | +45.1% / 15.6% | −46.6% / 7.0% |
+| Multi-text | 48 / 2,944 | 5,892 → 5,136 | 4 → 8 | +8.7% / 27.2% | −12.9% / 4.8% |
+
+The [full report](bench/padding-split-results.jsonl) includes medians, ranges,
+noise and win counts. Shuffled CPU and throughput improved in all five pairs.
+Go allocation count per command rose 36.6% with more runs, while allocated
+bytes fell 37.9%. On the separate 13/45/128 multi-text diagnostic, only the
+full implementation matched solo in all five passes. Versus guard-only,
+ordered splitting increased throughput 31.3% and reduced CPU 35.0% on that
+cell. Neither incorrect arm serves as a byte reference.
+
+The serial and multi-text latency signals warrant monitoring. At 96 input
+texts, serial rate was −5.0% (25.5% noise) and multi-text CPU was −19.7%
+(4.3% noise). Multi-text p95 was higher in all five pairs at both sizes:
++20.6% at 48 and +25.7% at 96, within A/A bands of 36.6% and 106.1%.
+The gate passed, but these measurements do not establish latency parity.
+
+#### Multi-text p95 follow-up
+
+The previous 48- and 96-text cells measured **16 and 32 commands**, not
+48 and 96 latency samples. Their nearest-rank p95 is the slowest and
+second-slowest command, respectively. In two separate diagnostic replays
+with 192 texts, the slowest four commands per pass all shared 21-row runs
+at width 128. Only 48% of those slots held real tokens (weighted by tail
+commands). About 37% of their combined server time was queueing, with no
+CPU admission wait. There were no mandatory tail splits in those windows:
+the 12/44/128 lengths are all aligned.
+
+The batcher now groups short rows inside shared multi-text windows without
+changing when the window closes. The earlier tables refer to the original
+candidate B. To compare against it, build the two server test binaries as
+above and run `CELLS=multi-text COUNT=384 ruby bench/padding.rb /tmp/base.test /tmp/policy.test`.
+Use the same count and cell for the `control` replay.
+
+Five alternating pairs on the M5 Pro, MiniLM, eight clients, pipeline one.
+Values are median per-pass p95 in ms; changes are median **paired** ratios.
+Noise is the largest absolute change between adjacent original-B passes.
+
+| Commands per pass | Pre-B | Original B | Grouped | p95 vs B / noise | CPU vs B |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 188.09 | 190.58 | 186.31 | −3.6% / 43.9% | −32.4% |
+| 32 | 173.91 | 220.58 | 171.73 | −40.8% / 57.5% | −39.9% |
+| 128 | 308.17 | 291.16 | 179.91 | −29.5% / 28.7% | −40.7% |
+
+Only the longer comparison cleared the noise band. P95 improved in all five
+long pairs against both baselines. Pooling all 640 command latencies per arm
+gave 284.36 → 179.91 ms vs B. Throughput increased 52.5%, processed slots
+fell 37.5%, and median runs rose from 51 to 86. Per-command Go allocations
+increased 24.4% by count but decreased 37.0% by bytes. No byte mismatch,
+cache hit or failed request occurred. These are local CPU results only.
+
+In a separate 32-command control with 18 different aligned widths from
+8 to 124 tokens, paired p95 dropped 28.7% (28.2% noise) and CPU dropped
+29.5%. With uniform 44-token rows or similar widths of 60–72, median run
+counts stayed at eight. P95 changes of +0.8% and +13.3% were inside the
+respective 37.1% and 80.7% noise bands; no gain is established there.
+
+### Cold-key collisions
+
+Inside `nix develop`, install the MiniLM/BGE fixtures above. Build a test
+binary per revision with the **same** replay driver. Run from `internal/server`
+so model paths resolve. Use a new output directory for every sample:
+
+```bash
+just bench-host-check -json
+shasum -a 256 models/{minilm,bge}/{model.onnx,tokenizer.json}
+go test -c -o /tmp/emb-cache-a.test ./internal/server
+(cd internal/server && EMB_BENCH_OUT="$PWD/../../bench-out/cache/1a" \
+  /tmp/emb-cache-a.test -test.run='^$' -test.bench='^BenchmarkCacheCollisions$' -test.benchtime=1x)
+```
+
+`inference.json` records one pass per cell. Each sends 128 validated RESP2
+`EMB.MULTI` twins, eight clients at pipeline depth one, one eight-thread
+session per model, spinning off. The two legs have identical 40-word texts
+with fixed-width identifiers. The server flushes the 64 MB reply cache and
+warms the models with disjoint inputs before each pass. `eight` synchronizes
+eight readers on 16 cold keys; `two` aligns pairs on 64 keys; `shuffled`
+randomizes those pairs and `partitioned` keeps copies on one connection.
+`unique` uses 128 cold keys; `warm` primes every key before timing; `disabled`
+uses a cacheless endpoint on the same pools. CPU, RSS and Go allocations
+include the in-process driver. Check per-model entry changes, zero evictions,
+equal tokens per inferred row, actual layouts and completed replies.
+
+For each model, `pool_requests + cache_hit_probes + joined` must equal
+completed twins. `joined` counts successful consumers of an outstanding
+result independently of the cache and pool. A waiter pays elapsed time but
+does not inherit another request's execution phases. Miss probes include
+the post-resolution lookup, so never use them to infer rows or joins.
+`pool_runs` counts actual batches. Warm, unique, partitioned and disabled
+controls must report zero joins; the ordinary inference benchmark rejects
+joins too.
+
+Compare identical cell orders on one host. First run five adjacent pairs of A
+against itself: noise is the largest absolute paired delta per metric and
+cell. Then alternate A/B and B/A for five pairs. Compare paired deltas,
+not the difference between independent medians. Redundant rows are physical
+rows minus distinct cold model/text keys, not cache miss probes. A failed
+host check makes results exploratory only.
+
+#### Local collision results
+
+A was `868964d4b96948520f6119cd527830176d2eaa5b` with the replay driver
+(no join counter; use zero on that runtime). B added concurrent miss
+sharing and join accounting. Both used Go 1.26.4 on the **unqualified**
+Darwin ARM64 host below, with the same four verified file digests. The
+in-process models used 1 × 8 threads each, spinning off, batching at
+1 ms / 32 requests / 16,384 tokens, maximum length 128, no CLI budget.
+Every inferred row had 52 tokens. All 140 cells (five A/A pairs, then
+five alternating build pairs, seven orders) completed all 128 twins:
+17,920 commands, no drops, errors, timeouts or evictions.
+
+Median counts per 128 commands, A → B. Hits count legs, not commands.
+The last column is the median paired change in rows.
+
+| Order | Rows | Runs | Hits | Successful joins | Δ rows |
+|---|---:|---:|---:|---:|---:|
+| Eight | 151 → 32 | 49 → 32 | 105 → 0 | 0 → 224 | −119 |
+| Two | 241 → 128 | 76 → 79 | 15 → 0 | 0 → 128 | −113 |
+| Shuffled | 134 → 128 | 46 → 43 | 122 → 122 | 0 → 6 | −6 |
+| Partitioned | 128 → 128 | 38 → 38 | 128 → 128 | 0 → 0 | 0 |
+| Unique | 256 → 256 | 71 → 73 | 0 → 0 | 0 → 0 | 0 |
+| Warm | 0 → 0 | 0 → 0 | 256 → 256 | 0 → 0 | 0 |
+| Disabled | 256 → 256 | 72 → 71 | 0 → 0 | 0 → 0 | 0 |
+
+Median paired changes (B minus A). CPU and Go allocation deltas are per
+completed twin. Latencies are whole-command milliseconds; RSS is the
+post-drain process sample, not a peak.
+
+| Order | Twins/s | CPU ms | p50 | p95 | p99 | RSS MiB | Go bytes | Go allocs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Eight | +717.74 | −23.969 | −32.727 | −37.914 | −37.932 | −11.27 | −96,682 | −44.98 |
+| Two | +112.87 | −18.101 | −17.488 | −17.891 | −17.902 | −8.77 | −76,769 | −18.25 |
+| Shuffled | +29.11 | −1.013 | −12.591 | −1.322 | −1.652 | +0.44 | −4,251 | +1.44 |
+| Partitioned | +5.66 | −0.479 | −0.005 | −0.118 | −0.092 | +0.41 | +581 | −2.27 |
+| Unique | +1.97 | −0.632 | −0.660 | +2.676 | +2.675 | +0.23 | +4,047 | −8.50 |
+| Warm | −1,824.06 | <0.001 | +0.007 | +0.018 | +0.025 | +0.16 | +169 | +0.98 |
+| Disabled | −0.20 | −0.147 | +0.003 | +0.104 | +0.116 | +0.23 | −8,588 | −0.35 |
+
+Largest absolute A/A paired deltas, in the same units:
+
+| Order | Twins/s | CPU ms | p50 | p95 | p99 | RSS MiB | Go bytes | Go allocs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Eight | 25.63 | 8.030 | 9.939 | 18.925 | 17.320 | 12.83 | 74,097 | 14.48 |
+| Two | 24.94 | 10.553 | 9.315 | 37.484 | 37.538 | 15.78 | 103,633 | 9.84 |
+| Shuffled | 45.43 | 7.140 | 8.570 | 24.327 | 24.338 | 19.41 | 6,830 | 14.59 |
+| Partitioned | 51.45 | 4.982 | 0.641 | 24.232 | 24.144 | 19.44 | 5,404 | 9.30 |
+| Unique | 10.93 | 6.939 | 19.551 | 16.252 | 15.242 | 19.38 | 7,720 | 5.21 |
+| Warm | 7,002.04 | 0.009 | 0.037 | 0.045 | 0.054 | 19.34 | 520 | 1.90 |
+| Disabled | 11.09 | 13.053 | 5.780 | 26.341 | 26.287 | 19.44 | 7,179 | 4.22 |
+
+**Accept for overlapping misses.** Eight-way sharing eliminated 119 of
+119 redundant rows in every pair (gate: at least 75%). CPU fell by
+23.37–25.03 ms/twin, beyond noise in 5/5 pairs. Median CPU was 30.39 →
+6.27 ms/twin; throughput was 188 → 902 twins/s. The two-reader CPU drop
+also exceeded noise in 5/5 pairs. Shuffled and disjoint control changes
+do not establish a benefit. No repeatable regression exceeded both noise
+and the 5% throughput/CPU or 10% p95/RSS guard. These short runs do not
+establish a tail improvement or predict production traffic.
+
+Warm throughput and p95 each crossed a guard in one pair. Ten additional
+warm-only pairs had median changes of −1,175 twins/s and −0.009 ms p95,
+within noise. The short process-wide allocation samples rose by 3.00
+allocations/twin in that extension. To separate this from the cost of a
+hit, five alternating 300 ms `-benchmem` pairs measured the same primed
+40-word keys without loading models. Both builds used 6 allocations
+(792 bytes) per `processMultiPair` hit and 24 allocations (median 3,774
+bytes) per complete two-model TCP command, with identical counts in
+every pair.
+
+Ten alternating `-benchmem -benchtime=350ms` pairs per cache benchmark:
+
+| Benchmark | Median ns/op A → B | Median allocs/op A → B |
+|---|---:|---:|
+| `BenchmarkCacheGet` | 24.64 → 24.53 | 0 → 0 |
+| `BenchmarkCacheSet` | 268.8 → 271.2 | 2 → 2 |
+| `BenchmarkServerEMBCached` | 18,338.5 → 18,325.5 | 23 → 23 |
+| `BenchmarkServerEMBUncached` | 25,350.5 → 25,740.0 | 49 → 49 |
+
+Get/Set median throughput changed +0.43%/−0.88%, within the 2% limit.
+A separate eight-client replay compared all 256 real-model legs to
+sequential BLOB replies byte for byte, including 224 joined legs.
+`just bench-plain-emb` passed 12/12 pinned-workload assertions and
+`just verify-emb-multi` passed 5/5 byte comparisons. Server/script race
+checks covered restored entries, partial errors, RESP2/3 and BLOB/VALUES.
+Separate optional GLiNER, DINOv3 and fused-vision fixtures were absent;
+the opt-in Laya int8, script budgets, autotune and Redis shutdown parity
+checks were not part of this comparison.
+
 ### Exploratory inference baseline
 
 The unchanged runtime at `b6ff71d753176824f8e5a55141251ce4a4f949ef` was run

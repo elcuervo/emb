@@ -1,0 +1,34 @@
+# Design
+
+## Context
+
+`Server.embedTexts` handles `EMB` and `emb.embed` by collecting misses into one pool request. `processMultiPair` tries the cache before resolving the model, admits quarantined entries, then probes again before submitting one row. Neither path can see a concurrent fill until `Cache.Set`. Miss probes therefore do not count inference rows. `Pool.EmbedContext` bounds admission, not an already admitted run. Cache flush permits a later insertion from work already in progress.
+
+## Goals / Non-Goals
+
+**Goals:** Eliminate duplicate cold work without serializing unrelated keys, detaching background inference or making callers inherit another command's deadline. Preserve per-request output, model lifecycle and cache ownership.
+
+**Non-Goals:** No negative caching, expiry policy, distributed coordination, batching changes, shared script evaluation or sharing of image results. Do not infer a production traffic distribution from synthetic collisions.
+
+## Decisions
+
+1. **Reserve only unresolved text keys.** Keep existing hit, resolution, quarantine and truncation order. Coordinate by loaded model identity and the existing content-addressed text key, not text alone or formatted response. Use server-local, lock-protected outstanding entries with a completion signal and immutable outcome. Recheck for a published result under the reservation protocol so a caller paused between miss and claim cannot start a second fill. A resolution hit must be counted once; an internal unsuccessful race check must not add a synthetic miss. Never hold a coordinator lock during pool calls, blocking waits, output formatting or callbacks. Cache code must not call back into the coordinator. Prefer a bounded table (initial ceiling 4,096 distinct outstanding keys per server) over an unbounded map; existing keys remain joinable at capacity, while new keys use ordinary admission without registration. Allocate no table with caching disabled. Release completed entries immediately, including oversize results the LRU declines to retain.
+
+2. **Preserve grouped submissions.** For a single-row miss or a model that passed the batch determinism probe, classify all misses into owned rows, local duplicates and external waits. Submit owned rows together and publish their outcomes before waiting for external results. This prevents `[A,B]` and `[B,A]` from waiting on each other. Map results back to original positions before formatting. Leave multi-row miss sets intact on failed or untested models: removing one row could change its neighbors. Never join a different model generation. A callback per key that runs inference separately would destroy multi-text batching.
+
+3. **Callers keep their own deadlines.** The owner uses its normal context and publishes once on every exit. A follower may stop waiting on its own cancellation or admission deadline; it cannot cancel someone else's computation. Never interrupt an admitted owner. If the owner fails before admission due to its own deadline, a still-live follower can compete afresh within its original deadline. For grouped failures, isolate unrelated callers from bad sibling inputs: allow a live follower one ordinary retry on its own input after the failed group retires. Do not automatically retry queue-full, shutdown or definitive single-row inference failures. Never retain failed results. Reuse the existing error mapping, command lifetime and shutdown drain rather than creating one goroutine per waiter.
+
+4. **Publish before notification.** The owner alone attempts the normal cache write for each successful key, then retires the registration and wakes followers. A flush is not a cancellation fence: an insertion after flush is a new insertion. Neither a late waiter nor a delayed cleanup may reinsert an evicted or flushed value or remove a newer registration. Shared bytes must outlive the pool's scratch buffers and remain immutable, including through the script bridge. Keep the LRU's owned-copy, eviction, mutation and snapshot rules unchanged.
+
+5. **Measure work, not lookups.** Retain logical command/leg accounting and real cache probes. A follower is not a cache hit or a second pool submission; do not assign another caller's execution phases to it. Use an isolated benchmark counter for successful joined legs, not a new wire field. For a drained, successful single-text replay reconcile each model's expected legs with cache-served legs + shared legs + submitted rows. Require independent deltas for runs and errors. Do not infer joins from unexplained discrepancies or relax the existing unique/warm benchmark checks.
+
+## Risks / Trade-offs
+
+- **Contention or retained payloads** → enforce the active-key ceiling, release results when callers leave, and check race, heap and allocation behavior on disjoint misses and oversized replies. Do not add a lock on the warm path.
+- **Misleading performance comparisons** → the original concentration control changed arrival order, not server code. In five two-reader bursts 535/1,175 inferred rows repeated a key; shuffled pairs repeated 72/712. These are opportunity estimates only. Compare builds with the *same* ordering and cache state, not against a partitioned control.
+
+## Acceptance and rollout
+
+Use `nix develop`, `just bench-host-check` and the corrected RESP driver. On a fresh 64 MB cache, exercise eight clients, pipeline 1, 128 same-text MiniLM/BGE twins per repetition, 40-word texts with equal-length identifiers, max length 128, one eight-thread session per model, spinning off. Repeat each of 16 cold texts across all eight clients in the same order; also use 64 texts repeated twice, shuffled and partitioned variants, all-unique cold keys, fully warm replay and cache disabled. Use disjoint setup keys and fresh measured namespaces; verify equal token counts and no eviction. Keep ordinary batching identical across builds. Record revision, digests, actual layouts, host, request counts, rows, joins, runs, hits, CPU/completion, throughput, p50/p95/p99, RSS and allocations. Verify complete replies, sampled bytes and zero errors, timeouts or drops.
+
+Use at least five interleaved same-build pairs to estimate each metric's noise (largest absolute paired delta), then five alternating A/B pairs per cell. On eight-way collisions require at least 75% fewer **redundant** rows (submitted rows minus distinct cold keys per model), and lower median paired CPU/completion beyond noise in at least four favorable pairs out of five. Reject repeatable guard regressions outside noise (>5% throughput loss or CPU increase, >10% p95 or RSS increase), added warm-hit allocations, or any correctness failure. Extend samples if inconclusive; do not claim a tail improvement on short windows. Use qualified matching hosts for reference claims only. Roll out with the existing reply cache; revert the coordination change to roll back without migrating snapshots or disabling the cache.

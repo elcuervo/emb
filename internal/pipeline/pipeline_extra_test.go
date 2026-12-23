@@ -265,13 +265,12 @@ func TestBatcherDrainHandlesWorkErrorsAndSuccesses(t *testing.T) {
 	b := &Batcher{workChan: make(chan tokResult, 4)}
 	runBatcherLoop(t, b)
 
-	enc := []Encoding{{InputIDs: []int64{1, 2}, AttentionMask: []int64{1, 1}}}
 	res1 := make(chan Response, 1)
 	res2 := make(chan Response, 1)
 	res3 := make(chan Response, 1)
-	b.workChan <- tokResult{req: Request{Texts: []string{"aa"}, Result: res1}, encs: enc, tokens: 2}
-	b.workChan <- tokResult{req: Request{Texts: []string{"bb"}, Result: res2}, err: errors.New("tok boom")}
-	b.workChan <- tokResult{req: Request{Texts: []string{"cc"}, Result: res3}, encs: enc, tokens: 2}
+	b.workChan <- b.encode(Request{Texts: []string{"aa"}, Result: res1})
+	b.workChan <- tokResult{batchItem: batchItem{req: Request{Texts: []string{"bb"}, Result: res2}}, err: errors.New("tok boom")}
+	b.workChan <- b.encode(Request{Texts: []string{"cc"}, Result: res3})
 
 	if r := <-res2; r.Err == nil || !strings.Contains(r.Err.Error(), "tok boom") {
 		t.Fatalf("error result = %v, want tok boom", r.Err)
@@ -295,7 +294,7 @@ func TestBatcherRunReceivesWorkError(t *testing.T) {
 	runBatcherLoop(t, b)
 
 	res := make(chan Response, 1)
-	b.workChan <- tokResult{req: Request{Texts: []string{"bb"}, Result: res}, err: errors.New("tok boom")}
+	b.workChan <- tokResult{batchItem: batchItem{req: Request{Texts: []string{"bb"}, Result: res}}, err: errors.New("tok boom")}
 	if r := <-res; r.Err == nil || !strings.Contains(r.Err.Error(), "tok boom") {
 		t.Fatalf("error result = %v, want tok boom", r.Err)
 	}

@@ -15,29 +15,36 @@ module Emb
 
       module_function
 
-      # `||=` keeps the earliest deferral for a coalesced tuple. Entries are
-      # keyed by the canonical item object itself (compared by identity): a
-      # content hash would follow a payload mutation and strand the entry.
-      def record(item, entry)
-        deferrals[canonical(item)] ||= entry.merge(at: Telemetry.mono, wall: Time.now)
+      # BatchLoader#batch adds one item to the pending Set. Only a growing
+      # set accepted this exact object; a duplicate keeps the original object
+      # and its clock. Resolve by identity even if the payload later changes.
+      def record(item, operation:, model:, texts:, format:)
+        return yield unless Telemetry.available?
+
+        pending = BatchLoader::Executor.ensure_current.items_by_block[Emb::BATCH_PENDING_KEY]
+        size = pending.size
+        loader = yield
+        register(item, operation, model, texts, format) if pending.size > size
+        loader
       end
 
-      # batch-loader keeps the first instance of a coalesced key, so a
-      # duplicate call has to record against the item the block will resolve.
-      # shortcut: one linear scan of the pending scope per deferral (bounded by
-      # batch_size); revisit if deferral throughput ever matters.
-      def canonical(item)
-        pending = BatchLoader::Executor.current&.items_by_block&.[](Emb::BATCH_PENDING_KEY)
-        pending&.find { |queued| queued == item } || item
+      def register(item, operation, model, texts, format)
+        entries = Thread.current[KEY] ||= {}.compare_by_identity
+        entries[item] = { operation: operation, model: model.to_s, texts: texts, format: format,
+                          mode: Telemetry.mode_for(item.first), at: Telemetry.mono, wall: Time.now }
       end
+      private_class_method :register
 
       # Stamps the dispatch point of a share's items: the queue ends here,
       # before the command is written. The metric is emitted on resolution, so a
       # slice an earlier failure never attempted contributes no queue.
       def dispatched(slice)
+        entries = Thread.current[KEY]
+        return unless entries
+
         now = Telemetry.mono
         slice.each do |item|
-          entry = deferrals[item]
+          entry = entries[item]
           entry[:queue] ||= now - entry[:at] if entry
         end
       end
@@ -46,7 +53,7 @@ module Emb
       # resolved without ever being part of a sent command, so it is never read
       # as a fast inference.
       def resolve(item, dispatched: true, error: nil)
-        entry = deferrals.delete(item)
+        entry = take(item)
         return unless entry
 
         now = Telemetry.mono
@@ -58,15 +65,23 @@ module Emb
         Telemetry.histogram('emb.client.embed.duration', now - entry[:at], attributes: metric_attributes(entry))
       end
 
-      # Flushes deferrals that resolved without a command, then drops the scope's
-      # registry. Called when the batch scope ends and when a batch fails closed.
+      def take(item)
+        entries = Thread.current[KEY]
+        return unless entries
+
+        entry = entries.delete(item)
+        Thread.current[KEY] = nil if entries.empty?
+        entry
+      end
+
+      # Detach the registry before emitting survivors at scope end or failure.
       def flush
         entries = Thread.current[KEY]
-        return if entries.nil? || entries.empty?
+        return unless entries
 
+        Thread.current[KEY] = nil
         wall = Time.now
         entries.each_value { |entry| emit(entry, wall) }
-        entries.clear
       end
 
       def span_attributes(entry, dispatched:)
@@ -85,10 +100,6 @@ module Emb
         attributes = { 'emb.model' => entry[:model], 'emb.mode' => entry[:mode] }
         attributes['emb.format'] = entry[:format].to_s if entry[:format]
         attributes
-      end
-
-      def deferrals
-        Thread.current[KEY] ||= {}.compare_by_identity
       end
 
       def open_span(entry, dispatched:, queue: nil)

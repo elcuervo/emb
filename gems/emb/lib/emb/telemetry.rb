@@ -135,13 +135,17 @@ module Emb
     # One eager call: its span and its end-to-end duration, whichever way the
     # command ends.
     def self.embed_call(operation:, model:, texts:, format:, mode:, &)
-      entry = { at: mono, model: model.to_s, texts: texts, format: format, mode: mode.to_s }
-      attributes = { 'emb.operation' => operation, 'emb.model' => entry[:model], 'emb.texts' => texts }
-      attributes['emb.format'] = format.to_s if format
-      attributes['emb.mode'] = entry[:mode]
+      return yield unless available?
+
+      started = mono
+      metrics = { 'emb.model' => model.to_s, 'emb.mode' => mode.to_s }
+      metrics['emb.format'] = format.to_s if format
+      attributes = metrics.dup
+      attributes['emb.operation'] = operation
+      attributes['emb.texts'] = texts
       in_span(SPAN_EMBED, attributes: attributes, kind: :client, &)
     ensure
-      histogram('emb.client.embed.duration', mono - entry[:at], attributes: metric_attributes(entry)) if entry
+      histogram('emb.client.embed.duration', mono - started, attributes: metrics) if metrics
     end
 
     # One deferred batch: its span, its wall time, and its parallelism.
@@ -164,13 +168,6 @@ module Emb
     end
 
     def self.mono = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-
-    # A deferral entry: what a deferred call needs to emit its span when it
-    # resolves. Mode comes from the client so a per-call override is honored.
-    def self.entry_for(client, operation:, model:, texts:, format:)
-      { operation: operation, model: model.to_s, texts: texts, format: format,
-        mode: mode_for(client) }
-    end
 
     # The batching mode label used on spans and metrics: eager|multi|batch.
     def self.mode_for(client)
@@ -244,12 +241,6 @@ module Emb
       nil
     end
 
-    def self.metric_attributes(entry)
-      attributes = { 'emb.model' => entry[:model], 'emb.mode' => entry[:mode] }
-      attributes['emb.format'] = entry[:format].to_s if entry[:format]
-      attributes
-    end
-
     def self.safe
       yield
     rescue StandardError
@@ -257,7 +248,7 @@ module Emb
     end
 
     private_class_method :state, :build_state, :meter_for, :histograms_for,
-                         :counter_for, :metric_attributes, :around_span, :safe
+                         :counter_for, :around_span, :safe
   end
 end
 
