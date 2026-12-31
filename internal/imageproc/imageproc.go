@@ -300,6 +300,12 @@ func toNRGBA(src image.Image) *image.NRGBA {
 	}
 	b := src.Bounds()
 	dst := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	if _, ok := src.(*image.YCbCr); ok {
+		// JPEG pixels are opaque, so draw's fast RGBA conversion also gives straight alpha.
+		rgba := &image.RGBA{Pix: dst.Pix, Stride: dst.Stride, Rect: dst.Rect}
+		xdraw.Draw(rgba, dst.Rect, src, b.Min, xdraw.Src)
+		return dst
+	}
 	for y := 0; y < b.Dy(); y++ {
 		row := y * dst.Stride
 		for x := 0; x < b.Dx(); x++ {

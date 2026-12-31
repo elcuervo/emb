@@ -124,9 +124,11 @@ func TestImageResourcesErrorBranches(t *testing.T) {
 	})
 
 	t.Run("output info", func(t *testing.T) {
-		e := preResolved(t)
+		e := &ModelEntry{Name: "tiny", cfg: config.ModelConfig{
+			ONNX: writeTinyImageModel(t), ExecutionProvider: "cpu", Image: &config.ImageConfig{},
+		}}
 		useOutputs(t, func(string) (map[string]onnx.OutputInfo, error) { return nil, boom })
-		if _, err := e.buildImageResources(1); !errors.Is(err, boom) || !strings.Contains(err.Error(), "reading output info") {
+		if _, err := e.ImageResources(); !errors.Is(err, boom) || !strings.Contains(err.Error(), "reading output info") {
 			t.Fatalf("build error = %v, want the output-info failure", err)
 		}
 	})
@@ -135,9 +137,6 @@ func TestImageResourcesErrorBranches(t *testing.T) {
 		e := preResolved(t)
 		useInputs(t, func(string) ([]onnx.InputInfo, error) {
 			return []onnx.InputInfo{{Name: "pixel_values", Rank: 4, Dimensions: []int64{-1, 3, 8, 8}}}, nil
-		})
-		useOutputs(t, func(string) (map[string]onnx.OutputInfo, error) {
-			return map[string]onnx.OutputInfo{"pooler_output": {Name: "pooler_output", Rank: 2, Dim: 3}}, nil
 		})
 		e.cfg.ONNX = filepath.Join(t.TempDir(), "missing.onnx")
 		if _, err := e.buildImageResources(1); err == nil || !strings.Contains(err.Error(), "reading image graph") {
