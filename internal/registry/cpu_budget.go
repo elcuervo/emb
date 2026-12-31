@@ -148,6 +148,37 @@ func modelThreadShares(models map[string]config.ModelConfig, budget int) (map[st
 	return shares, reclaimed
 }
 
+// pairFallbackSlots is a resident ceiling, not a grant: the gate still
+// charges every run. Only an automatic, preloaded pair can plan together.
+// Called with the registry read lock held.
+func (r *Registry) pairFallbackSlots(entry *ModelEntry) int {
+	if !r.cpuPlan.elastic || len(r.models) != 2 {
+		return 0
+	}
+	var peer *ModelEntry
+	for _, e := range r.models {
+		cfg := &e.cfg
+		if !cfg.Preload || cfg.ExecutionProvider == "cuda" ||
+			cfg.Workers > 0 || cfg.IntraOpThreads > 0 || cfg.ExecutionMode == "parallel" ||
+			cfg.Weight != nil || cfg.CapacityProfile() != "auto" || !cfg.AutotuneEnabled() ||
+			e.configuredScriptSessions() > 0 {
+			return 0
+		}
+		if e != entry {
+			peer = e
+		}
+	}
+	if peer.cpuThreads == 1 && entry.cpuThreads > 1 {
+		if layout, ok := peer.Layout(); ok && layout.Reason == "over_budget" {
+			return max(1, r.cpuPlan.Capacity-layout.Workers*layout.Threads)
+		}
+	} else if entry.cpuThreads == 1 && peer.cpuThreads > 1 {
+		// Leave at least one runnable slot for the companion.
+		return r.cpuPlan.Capacity - 1
+	}
+	return 0
+}
+
 // policyPoolLayout decides an unbatched model's worker count and intra-op width
 // under the CPU policy. A pool serves several runs at once, so a run that
 // consumed the model's whole share made admission exclusive: group 1 measured

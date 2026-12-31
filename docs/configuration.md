@@ -495,15 +495,22 @@ private tensor buffers and a separate admission charge. `workers` and
 `embed_sessions_total` count execution slots, not copies of the weights.
 Explicit worker counts retain independent sessions.
 
-For a busy unbatched model with a one-token share, `capacity: throughput`
-lets the `over_budget` fallback use a third shared worker when the process
-budget, CPU count and memory estimate allow it. This requires automatic
-workers and thread width, sequential CPU execution and a non-reclaimed
-share. The worker borrows idle capacity through the same admission gate;
-it does not reserve another CPU. On paired searches, watch both dispatch
-and admission wait. If the companion model takes multiple threads, try
-`intra_op_threads: 1` on that model and compare end-to-end latency: this
-can shorten queues but slow the companion's individual runs.
+With two preloaded CPU embedding models and automatic settings, the server
+loads the smaller share first. On four CPUs, if the one-token model falls
+back to unbatched execution (`over_budget`), it can use a third shared
+worker. If the batched companion then runs out of calibration time, it
+uses one thread so both pools can run together when the reserve is lent.
+A completed calibration still wins. This can reduce dispatch wait on paired
+searches at the cost of slower individual batches. Check `EMB.INFO` for
+the actual worker counts and widths.
+
+The pair policy requires the automatic reserve, default weights, automatic
+workers and widths, sequential execution and no configured script sessions.
+Lazy models and explicit capacity profiles keep independent sizing.
+`capacity: throughput` still opts an individual unbatched model into the
+extra worker on a one-token `over_budget` fallback. In both cases the CPU
+and memory caps apply, and every worker must acquire admission; the extra
+worker does not reserve another CPU.
 
 The boot log and `EMB.INFO` (`calibration_source`,
 `calibration_reason`) make all of this distinguishable from a calibrated choice.
@@ -513,7 +520,7 @@ batch-sized worker defaults.
 
 **What it cannot guarantee.** Calibration is a measured startup choice for this
 process on this host. It does not change a running layout (restart to re-tune),
-does not create CPU isolation, does not tune multiple models jointly, and does
+does not create CPU isolation, does not benchmark multiple models jointly, and does
 not account for inter-op threads, tokenization, Go code, or sidecars. The
 admission budget bounds admitted intra-op work, not physical CPU use. A busy or
 noisy host can select a suboptimal layout; `calibrate: false` or explicit

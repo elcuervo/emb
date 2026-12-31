@@ -327,6 +327,64 @@ func TestThroughputFallbackBorrowsOneSharedWorker(t *testing.T) {
 	}
 }
 
+func TestAutomaticPairFallback(t *testing.T) {
+	requireMinilm(t)
+	initORT(t)
+	if autoTuneWorkers(parityModelPath, 3) < 3 {
+		t.Skip("the host cannot support a third worker")
+	}
+	for _, tc := range []struct {
+		name          string
+		bothBatch     bool
+		explicitWidth int
+		wantWorkers   int
+		wantWidth     int
+	}{
+		{"unbatched peer", false, 0, 3, 1},
+		{"two batchers", true, 0, 1, 2},
+		{"pinned companion", false, 2, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Force the batcher's deadline before its first trial.
+			now := time.Unix(0, 0)
+			withCalibrationSeams(t, ProcessCPUTimes, func() time.Time {
+				now = now.Add(time.Hour)
+				return now
+			})
+			r := New()
+			t.Cleanup(func() { _ = r.Close() })
+			r.cpuPlan = CPUPlan{Enabled: true, Capacity: 4, Budget: 3, Reserve: 1, elastic: true}
+			r.cpuGate, r.calibrate = permit.NewBudget(3), true
+			r.threadShare = map[string]int{"batch": 2, "peer": 1}
+			cfg := modelConfigOnMinilm(1, 0)
+			cfg.Preload = true
+			batch := cfg
+			batch.IntraOpThreads = tc.explicitWidth
+			// A graph returning a pooled vector has no separate pooling step.
+			cfg.Pooling, cfg.MaxLength = "none", 1
+			r.Add("batch", &ModelEntry{Name: "batch", Dim: batch.Dim, cfg: batch})
+			r.Add("peer", &ModelEntry{Name: "peer", Dim: cfg.Dim, cfg: cfg})
+			covSwapSeams(t)
+			newTokenizer = func(string, bool) (tokenizer.Tokenizer, error) { return registryTok{}, nil }
+			for _, e := range r.PreloadOrder() {
+				newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool, onnx.ProviderConfig) (onnx.Session, error) {
+					return &fakeSession{sensitive: e.Name == "peer" && !tc.bothBatch}, nil
+				}
+				if err := r.Initialize(e.Name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			peer, _ := r.models["peer"].Layout()
+			other, _ := r.models["batch"].Layout()
+			_, _, _, width, _ := r.models["batch"].CPUSettings()
+			if peer.Workers != tc.wantWorkers || other.Threads != tc.wantWidth || width != tc.wantWidth ||
+				(tc.explicitWidth == 0 && other.Reason != "deadline") {
+				t.Fatalf("peer=%+v batch=%+v reported width=%d", peer, other, width)
+			}
+		})
+	}
+}
+
 func TestDeadlineKeepsOnlyMeasuredImprovementOverPolicy(t *testing.T) {
 	cfg := modelConfigOnMinilm(0, 0)
 	if autoTuneWorkers(cfg.ONNX, 3) < 3 {

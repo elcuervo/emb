@@ -66,7 +66,6 @@ func run() error {
 		}
 	}()
 
-	var modelCount int
 	for name, modelCfg := range fc.Models {
 		if startupAborted(requests) {
 			return nil
@@ -77,10 +76,13 @@ func run() error {
 			return fmt.Errorf("loading model %q: %w", name, err)
 		}
 		reg.Add(name, entry)
-		// The embedding layout is decided at startup for a model configured for
-		// preload — never inside a request. A lazy model is laid out in the
-		// background and answers not-ready until it is.
-		if modelCfg.Preload {
+	}
+	for _, entry := range reg.PreloadOrder() {
+		if startupAborted(requests) {
+			return nil
+		}
+		name := entry.Name
+		if fc.Models[name].Preload {
 			if err := reg.Initialize(name); err != nil {
 				return fmt.Errorf("initializing model %q: %w", name, err)
 			}
@@ -88,9 +90,8 @@ func run() error {
 		if err := entry.Preload(); err != nil {
 			return fmt.Errorf("preloading model %q: %w", name, err)
 		}
-		modelCount++
 	}
-	reg.SetModelCount(modelCount)
+	reg.SetModelCount(len(fc.Models))
 	if fc.CPUBudget == "off" {
 		registry.WarnThreadBudget(reg.List(), registry.EffectiveNumCPU())
 	}

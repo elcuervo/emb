@@ -49,6 +49,7 @@ type ModelEntry struct {
 	cpuPolicy    bool
 	cpuThreads   int
 	cpuBudget    int
+	pairSlots    int // fallback room alongside the other preloaded CPU pool; zero disables
 	cpuGate      *permit.Budget
 	calibrate    bool
 	tunedWorkers atomic.Int64
@@ -1012,10 +1013,15 @@ func (e *ModelEntry) ensurePool() error {
 			return sess, nil
 		}, tok, cfg.Dim, cfg.MaxLength, budget, autoTuneWorkers(cfg.ONNX, budget), cfg.IntraOpThreads, cfg.Workers, timeoutMS > 0, batch)
 		// Never substitute the serial baseline just because the search timed out.
-		if layout.Source == "calibrated" || layout.Reason == "deadline_measured" {
+		switch {
+		case layout.Source == "calibrated" || layout.Reason == "deadline_measured":
 			intraThreads, numWorkers = layout.Threads, layout.Workers
-		} else if layout.Reason == "over_budget" && shareWorkers && cfg.IntraOpThreads == 0 &&
-			cfg.CapacityProfile() == "throughput" && !e.cpuShareReclaimed && e.cpuBudget > numWorkers {
+		case layout.Reason == "deadline" && timeoutMS > 0 && e.pairSlots > 0:
+			// Don't let an unmeasured batch width displace the other pool's workers.
+			intraThreads = min(intraThreads, e.pairSlots)
+		case layout.Reason == "over_budget" && shareWorkers && cfg.IntraOpThreads == 0 &&
+			(cfg.CapacityProfile() == "throughput" || e.pairSlots > numWorkers) &&
+			!e.cpuShareReclaimed && e.cpuBudget > numWorkers:
 			// A one-token share cannot trial concurrent runs. Allow one extra
 			// shared worker to borrow idle tokens, still charged at admission.
 			if autoTuneWorkers(cfg.ONNX, numWorkers+1) > numWorkers {
@@ -1847,6 +1853,16 @@ func (r *Registry) LayoutsDecided() (bool, string) {
 	return true, ""
 }
 
+// PreloadOrder puts the smaller CPU share first so a batcher can account
+// for the actual number of workers left by a failed determinism probe.
+func (r *Registry) PreloadOrder() []*ModelEntry {
+	entries := r.List()
+	if r.cpuPlan.elastic && len(entries) == 2 && entries[0].cpuThreads > entries[1].cpuThreads {
+		entries[0], entries[1] = entries[1], entries[0]
+	}
+	return entries
+}
+
 // Initialize loads the model's embedding pool and returns only when its layout
 // is decided (or the load failed). It is the startup path: it holds the registry
 // read lock for the load's duration, so a concurrent Close waits for it instead
@@ -1859,7 +1875,10 @@ func (r *Registry) Initialize(name string) error {
 	if !ok {
 		return fmt.Errorf("model '%s' not found", name)
 	}
-	entry.once.Do(entry.startLoad)
+	entry.once.Do(func() {
+		entry.pairSlots = r.pairFallbackSlots(entry)
+		entry.startLoad()
+	})
 	return entry.loadErr
 }
 
