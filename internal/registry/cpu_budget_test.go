@@ -41,6 +41,63 @@ func TestResolveCPUPlan(t *testing.T) {
 	}
 }
 
+func TestCPUReserveEligibility(t *testing.T) {
+	off := false
+	for _, tc := range []struct {
+		cfg   config.Config
+		cores int
+		want  bool
+	}{
+		{config.Config{}, 4, true},
+		{config.Config{CPUBudget: "auto"}, 8, true},
+		{config.Config{}, 3, false},
+		{config.Config{CPUReserve: intPtr(1)}, 4, false},
+		{config.Config{CPUBudget: "3"}, 4, false},
+		{config.Config{CPUBudget: "off"}, 4, false},
+		{config.Config{Calibrate: &off}, 4, false},
+	} {
+		plan, err := ResolveCPUPlan(&tc.cfg, CPUAllowance{CPUs: float64(tc.cores)})
+		if err != nil || plan.elastic != tc.want {
+			t.Fatalf("config %+v, cores=%d: plan=%+v err=%v", tc.cfg, tc.cores, plan, err)
+		}
+	}
+}
+
+func TestCPUReserveTracksDemand(t *testing.T) {
+	var loan reserveLoan
+	prev := budgetSample{at: time.Unix(1, 0), cpuUs: 1}
+	step := func(wait int64, uses, cpu, throttle uint64, want bool) {
+		t.Helper()
+		cur := prev
+		cur.at = prev.at.Add(time.Second)
+		cur.WaitUs += wait
+		cur.LoanUses += uses
+		cur.cpuUs += cpu
+		cur.throttleUs += throttle
+		if loan.observe(prev, cur, 4) != want {
+			t.Fatalf("prev=%+v cur=%+v want loan=%v", prev, cur, want)
+		}
+		prev = cur
+	}
+	step(500, 0, 500000, 0, false)
+	step(20000, 0, 2000000, 0, true)
+	step(0, 5, 2500000, 0, true)
+	step(0, 0, 0, 0, true)
+	step(0, 0, 0, 0, false)
+	step(50000, 0, 2000000, 0, true)
+	step(50000, 3, 2000000, 150000, false)
+	step(50000, 0, 3900000, 0, false)
+	step(50000, 0, 1800000, 0, false)
+	step(50000, 0, 1800000, 0, false)
+	step(50000, 0, 1800000, 0, true)
+	cur := prev
+	cur.at = prev.at.Add(time.Second)
+	cur.cpuUs = 0
+	if loan.observe(prev, cur, 4) {
+		t.Fatal("missing CPU accounting retained the loan")
+	}
+}
+
 func TestResolveCPUPlanRejectsInvalidReserveAndWarnsOverLimit(t *testing.T) {
 	for _, reserve := range []int{-1, 4} {
 		cfg := &config.Config{CPUReserve: &reserve}

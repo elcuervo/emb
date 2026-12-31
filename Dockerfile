@@ -5,8 +5,8 @@ ARG TARGETARCH
 # Runtime versions come from .github/versions.env. A non-empty build arg is
 # checked against that file, so a caller cannot silently build a different
 # version than the repository declares.
-ARG ORT_VERSION=
-ARG TOKENIZERS_VERSION=
+ARG ORT_VERSION=""
+ARG TOKENIZERS_VERSION=""
 # Build version injected into the binary (reported by INFO / -version).
 # Defaults to the repo VERSION file, so the image never silently reports "dev"
 # when git tags are unavailable in the build context. Override per build, e.g.

@@ -388,6 +388,19 @@ budget is `auto`; it must be smaller than detected capacity. A numeric
 `cpu_budget` is an explicit final budget and cannot be combined with
 `cpu_reserve`. A budget above detected capacity starts with a warning.
 
+With the default `auto` plan the server can lend **one** reserved CPU token
+to queued inference. It samples once per second. A waiter or 10 ms of
+accumulated gate wait in a second triggers a loan when process CPU usage is
+below 90% of capacity. Two windows without pressure or use of the extra token
+return it. CPU saturation, missing process CPU accounting or at least 100 ms
+of measured cgroup throttling per second withdraw it and require two clear
+windows before retrying. Running calls finish normally. Model layouts, the
+queue bound and the CPU shares chosen at startup never change.
+
+To keep the initial budget fixed, specify `cpu_reserve` (even the tier
+default), set a numeric `cpu_budget`, or disable calibration. On four CPUs,
+the default can move between three and four; `cpu_reserve: 1` holds three.
+
 Models split the initial budget deterministically by `weight` (default 1). When
 the configured weights and the one-unit-per-model floor would allocate more than
 the budget (more models than the budget has units), the excess is reclaimed from
@@ -404,7 +417,7 @@ session sizing and spinning behavior; this does not roll back the binary.
 A run whose width does not fit waits for capacity, and a narrower run is
 admitted into idle capacity past a wider one that is still blocked, so one slow
 run does not park every later one behind it. The queue is bounded at twice the
-budget in waiters: past that the server answers `ERR busy: admission queue full`
+initial budget in waiters: past that the server answers `ERR busy: admission queue full`
 instead of queueing without limit. `admission_timeout` additionally bounds how
 long a command may wait for admission (`10s` by default, an explicit `0` waits
 without a deadline); an expired wait answers `ERR busy: admission timed out`.

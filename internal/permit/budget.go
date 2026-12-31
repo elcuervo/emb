@@ -28,7 +28,9 @@ func IsAdmissionError(err error) bool {
 // deadline or the cancellation instead of blocking forever.
 type Budget struct {
 	mu          sync.Mutex
-	capacity    int
+	capacity    int // initial budget; explicit oversized runs still run alone
+	loan        int // at most one extra admission unit
+	loanUses    uint64
 	used        int
 	peak        int
 	waiters     []*budgetWaiter
@@ -168,6 +170,9 @@ func (b *Budget) dispatchLocked() {
 		w := b.waiters[idx]
 		b.waiters = append(b.waiters[:idx], b.waiters[idx+1:]...)
 		b.used += w.width
+		if b.used > b.capacity && w.width <= b.capacity {
+			b.loanUses++
+		}
 		if b.used > b.peak {
 			b.peak = b.used
 		}
@@ -234,10 +239,26 @@ func (b *Budget) canAdmit(width int) bool {
 	if width > b.capacity {
 		return b.used == 0
 	}
-	return b.used+width <= b.capacity
+	return b.used+width <= b.capacity+b.loan
 }
 
-func (b *Budget) Capacity() int { return b.capacity }
+// LendReserve changes only future grants. Returning the loan never preempts
+// an active run; granting it wakes eligible callers in the existing queue.
+func (b *Budget) LendReserve(lend bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.loan = 0
+	if lend {
+		b.loan = 1
+		b.dispatchLocked()
+	}
+}
+
+func (b *Budget) Capacity() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.capacity + b.loan
+}
 
 // Stats reports the admitted width and its high-water mark.
 func (b *Budget) Stats() (active, peak int) {
@@ -250,6 +271,7 @@ func (b *Budget) Stats() (active, peak int) {
 // callers queued, how many are queueing now, and how many waits ended without a
 // grant (refused at the bound or abandoned by their caller).
 type Pressure struct {
+	LoanUses uint64 // grants that needed the extra unit, not just a full base budget
 	WaitUs   int64
 	Waiters  int
 	Timeouts int
@@ -261,9 +283,10 @@ type Pressure struct {
 // from how long the runs it admitted took.
 func (b *Budget) Pressure() Pressure {
 	b.mu.Lock()
-	waiters := len(b.waiters)
+	waiters, loans := len(b.waiters), b.loanUses
 	b.mu.Unlock()
 	return Pressure{
+		LoanUses: loans,
 		WaitUs:   atomic.LoadInt64(&b.waitUs),
 		Waiters:  waiters,
 		Timeouts: int(atomic.LoadInt64(&b.timeouts)),

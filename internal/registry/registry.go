@@ -179,6 +179,10 @@ func (e *ModelEntry) Embeddable() bool {
 }
 
 func (e *ModelEntry) CPUSettings() (enabled bool, budget, share, threads int, spinning bool) {
+	budget = e.cpuBudget
+	if e.cpuGate != nil {
+		budget = e.cpuGate.Capacity()
+	}
 	if e.cudaResolved() {
 		threads = e.cfg.IntraOpThreads
 		if threads <= 0 {
@@ -187,7 +191,7 @@ func (e *ModelEntry) CPUSettings() (enabled bool, budget, share, threads int, sp
 		if !e.cpuPolicy || e.cpuGate == nil {
 			return false, 0, 0, threads, e.cfg.AllowsSpinning()
 		}
-		return true, e.cpuBudget, e.cpuThreads, threads, e.cfg.AllowsSpinning()
+		return true, budget, e.cpuThreads, threads, e.cfg.AllowsSpinning()
 	}
 	if !e.cpuPolicy {
 		threads = e.cfg.IntraOpThreads
@@ -209,7 +213,7 @@ func (e *ModelEntry) CPUSettings() (enabled bool, budget, share, threads int, sp
 	if e.cfg.AllowSpinning == nil {
 		spinning = false
 	}
-	return true, e.cpuBudget, e.cpuThreads, threads, spinning
+	return true, budget, e.cpuThreads, threads, spinning
 }
 
 // ShareReclaimed reports whether this model's per-model reservation was reclaimed
@@ -489,6 +493,10 @@ func NewWithConfig(cfg *config.Config) (*Registry, error) {
 func (r *Registry) CPUStatus() CPUPlan {
 	plan := r.cpuPlan
 	if r.cpuGate != nil {
+		if plan.elastic {
+			plan.Budget = r.cpuGate.Capacity()
+			plan.Reserve = plan.Capacity - plan.Budget
+		}
 		plan.Active, plan.Peak = r.cpuGate.Stats()
 		pressure := r.cpuGate.Pressure()
 		plan.AdmissionWaitUs = pressure.WaitUs

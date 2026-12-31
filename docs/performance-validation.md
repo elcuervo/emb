@@ -219,6 +219,19 @@ one-core arm (`saturation-enforced`) is where that assertion is enforced per
 change instead. Verified on the development machine: 16 pass, 1 skip, 0 fail,
 67 s.
 
+## Modal CPU budget smoke
+
+Run `just bench-cpu-modal` inside `nix develop` with a configured Modal
+account. It builds the local server and uses four capped vCPUs and 16 GiB.
+The first run downloads public SigLIP2 INT8 and multilingual E5 base FP32
+weights into a Modal volume. No local models or production queries are needed.
+
+The smoke compares `auto` with a fixed reserve of one and a fixed budget of
+four. It checks two demand and cache-only recovery cycles, unchanged worker
+layouts and matching vectors. Mixed traffic uses 24 paired searches/s and 35%
+cache hits. Burst throughput and mixed p95 are observations on the same host,
+not portable thresholds or a production performance guarantee.
+
 ## Regression gate for the plain embedding path
 
 `just bench-plain-emb` (also selected by `-run Smoke`, so `just bench-smoke` and

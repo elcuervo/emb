@@ -22,6 +22,7 @@ type CPUPlan struct {
 	QueueBound int
 	Enabled    bool
 	Explicit   bool
+	elastic    bool
 	Warning    string
 	Active     int
 	Peak       int
@@ -70,6 +71,7 @@ func ResolveCPUPlan(cfg *config.Config, allowance CPUAllowance) (CPUPlan, error)
 		return CPUPlan{}, fmt.Errorf("cpu_reserve must be between 0 and %d for detected capacity %d", capacity-1, capacity)
 	}
 	plan.Reserve, plan.Budget = reserve, capacity-reserve
+	plan.elastic = reserve > 0 && cfg.CPUReserve == nil && cfg.CalibrationEnabled()
 	return plan, nil
 }
 

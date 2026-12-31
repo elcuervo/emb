@@ -175,6 +175,17 @@ type CPUThrottle struct {
 // unreadable source leaves its fields zero so a stats read cannot break a server
 // on a platform without cgroups.
 func ReadCPUThrottle() CPUThrottle {
+	out := readCgroupThrottle()
+	if data, err := os.ReadFile(procStatPath); err == nil {
+		if steal, ok := parseProcStatSteal(string(data)); ok {
+			out.StealUs = steal
+			out.Known = true
+		}
+	}
+	return out
+}
+
+func readCgroupThrottle() CPUThrottle {
 	var out CPUThrottle
 	for _, p := range []string{
 		"cpu.stat",     // v2
@@ -187,12 +198,6 @@ func ReadCPUThrottle() CPUThrottle {
 		out.Periods, out.Throttled, out.ThrottleUs = parseCPUStat(string(data))
 		out.Known = true
 		break
-	}
-	if data, err := os.ReadFile(procStatPath); err == nil {
-		if steal, ok := parseProcStatSteal(string(data)); ok {
-			out.StealUs = steal
-			out.Known = true
-		}
 	}
 	return out
 }
