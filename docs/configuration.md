@@ -494,6 +494,17 @@ intra-op thread and sequential execution share the loaded graph. Each has
 private tensor buffers and a separate admission charge. `workers` and
 `embed_sessions_total` count execution slots, not copies of the weights.
 Explicit worker counts retain independent sessions.
+
+For a busy unbatched model with a one-token share, `capacity: throughput`
+lets the `over_budget` fallback use a third shared worker when the process
+budget, CPU count and memory estimate allow it. This requires automatic
+workers and thread width, sequential CPU execution and a non-reclaimed
+share. The worker borrows idle capacity through the same admission gate;
+it does not reserve another CPU. On paired searches, watch both dispatch
+and admission wait. If the companion model takes multiple threads, try
+`intra_op_threads: 1` on that model and compare end-to-end latency: this
+can shorten queues but slow the companion's individual runs.
+
 The boot log and `EMB.INFO` (`calibration_source`,
 `calibration_reason`) make all of this distinguishable from a calibrated choice.
 A batch-determinism probe failure turns batching off *before* calibration, so a

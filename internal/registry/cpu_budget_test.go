@@ -284,6 +284,49 @@ func policyRegistry(t *testing.T, budget string, calibrate *bool, session func()
 	return reg, entry
 }
 
+func TestThroughputFallbackBorrowsOneSharedWorker(t *testing.T) {
+	requireMinilm(t)
+	initORT(t)
+	for _, tc := range []struct {
+		name                string
+		profile             string
+		budget, workers     int
+		reclaimed, parallel bool
+		want                int
+	}{
+		{"spare capacity", "throughput", 4, 0, false, false, 3},
+		{"no spare capacity", "throughput", 2, 0, false, false, 2},
+		{"default", "", 4, 0, false, false, 2},
+		{"reclaimed", "throughput", 4, 0, true, false, 2},
+		{"independent graphs", "throughput", 4, 0, false, true, 2},
+		{"explicit workers", "throughput", 4, 2, false, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := modelConfigOnMinilm(0, tc.workers)
+			if tc.want == 3 && autoTuneWorkers(cfg.ONNX, 3) < 3 {
+				t.Skip("the host cannot support a third worker")
+			}
+			cfg.Capacity = tc.profile
+			if tc.parallel {
+				cfg.ExecutionMode = "parallel"
+			}
+			e := covPolicyEntry(t, cfg, permit.NewBudget(tc.budget), 1, func() (onnx.Session, error) {
+				return &fakeSession{}, nil
+			})
+			t.Cleanup(func() { _ = e.closeResources() })
+			e.cpuBudget, e.cpuShareReclaimed = tc.budget, tc.reclaimed
+			if err := e.ensurePool(); err != nil {
+				t.Fatal(err)
+			}
+			layout, _ := e.Layout()
+			if layout.Source != "fallback" || layout.Reason != "over_budget" || layout.Share != 1 ||
+				layout.Threads != 1 || layout.Workers != tc.want || e.Pool.Stats().NumWorkers != tc.want {
+				t.Fatalf("layout %+v, want fallback serving %dx1", layout, tc.want)
+			}
+		})
+	}
+}
+
 func TestDeadlineKeepsOnlyMeasuredImprovementOverPolicy(t *testing.T) {
 	cfg := modelConfigOnMinilm(0, 0)
 	if autoTuneWorkers(cfg.ONNX, 3) < 3 {

@@ -1014,6 +1014,13 @@ func (e *ModelEntry) ensurePool() error {
 		// Never substitute the serial baseline just because the search timed out.
 		if layout.Source == "calibrated" || layout.Reason == "deadline_measured" {
 			intraThreads, numWorkers = layout.Threads, layout.Workers
+		} else if layout.Reason == "over_budget" && shareWorkers && cfg.IntraOpThreads == 0 &&
+			cfg.CapacityProfile() == "throughput" && !e.cpuShareReclaimed && e.cpuBudget > numWorkers {
+			// A one-token share cannot trial concurrent runs. Allow one extra
+			// shared worker to borrow idle tokens, still charged at admission.
+			if autoTuneWorkers(cfg.ONNX, numWorkers+1) > numWorkers {
+				numWorkers++
+			}
 		}
 		e.setLayout(layoutOutcome{Source: layout.Source, Reason: layout.Reason, Workers: numWorkers, Threads: intraThreads, Share: e.cpuThreads, Elapsed: layout.Elapsed})
 		e.tunedThreads.Store(int64(intraThreads))
