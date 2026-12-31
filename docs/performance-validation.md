@@ -119,6 +119,12 @@ than identify it, and a key that drifted with them could never be compared with
 itself. Matching identities satisfy the host check even when sampled verdicts
 differ; they do not establish workload equivalence.
 
+Each bundle's `layouts` lists the live `EMB.INFO` CPU budget, workers,
+intra-op threads and calibration source/reason per tier and server boot.
+Use `cache: true` for cache-hit cells and `false` for the other workloads.
+`host.server_budget` describes the host, not the container's inference budget.
+Older bundles lack this layout evidence.
+
 ### Refusal rules
 
 - **Baseline capture** (`just bench-fargate-baseline`) refuses an unqualified

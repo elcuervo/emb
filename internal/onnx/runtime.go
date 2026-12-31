@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	ort "github.com/yalue/onnxruntime_go"
 )
@@ -23,6 +24,7 @@ const (
 
 type RuntimeSession struct {
 	session      *ort.DynamicAdvancedSession
+	refs         *atomic.Int32
 	dim          int
 	hasAttnMask  bool
 	hasTokenType bool
@@ -311,12 +313,30 @@ func (s *RuntimeSession) Run(inputIDs, attnMask []int64, batchSize, seqLen, dim 
 	return data[:len(data):len(data)], nil
 }
 
+// NewCPUWorker shares a CPU graph, never the mutable tensors returned by Run.
+// Create workers serially before closing the factory's handle. Each worker
+// must close its own handle after its last run.
+func (s *RuntimeSession) NewCPUWorker() *RuntimeSession {
+	if s.refs == nil {
+		s.refs = new(atomic.Int32)
+		s.refs.Store(1)
+	}
+	s.refs.Add(1)
+	return &RuntimeSession{
+		session: s.session, refs: s.refs, dim: s.dim, outputRank: s.outputRank,
+		hasAttnMask: s.hasAttnMask, hasTokenType: s.hasTokenType,
+	}
+}
+
 func (s *RuntimeSession) Close() error {
 	if s.outTensor != nil {
 		_ = s.outTensor.Destroy()
 		s.outTensor = nil
 	}
 	s.destroyInputs()
+	if s.refs != nil && s.refs.Add(-1) != 0 {
+		return nil
+	}
 	return s.session.Destroy()
 }
 

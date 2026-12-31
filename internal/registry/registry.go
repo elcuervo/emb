@@ -872,9 +872,35 @@ func (e *ModelEntry) ensurePool() error {
 		execMode = onnx.ExecModeParallel
 	}
 
+	// Width-one CPU workers run on their calling thread. Share the graph
+	// across trials and serving, but give every worker its own tensors.
+	var shared *onnx.RuntimeSession
+	defer func() {
+		if shared != nil {
+			_ = shared.Close()
+		}
+	}()
+	shareWorkers := false
 	sessionFactoryFor := func(threads int) (onnx.Session, error) {
-		return newRuntimeSession(modelData, cfg.ONNX, inputNames, []string{cfg.OutputTensor}, cfg.Dim, out.Rank,
+		if shared != nil {
+			if threads == 1 {
+				return shared.NewCPUWorker(), nil
+			}
+			err := shared.Close()
+			shared = nil
+			if err != nil {
+				return nil, err
+			}
+		}
+		sess, err := newRuntimeSession(modelData, cfg.ONNX, inputNames, []string{cfg.OutputTensor}, cfg.Dim, out.Rank,
 			threads, cfg.InterOpThreads, execMode, spinning, providerCfg)
+		if err == nil && shareWorkers && threads == 1 {
+			if runtime, ok := sess.(*onnx.RuntimeSession); ok {
+				shared = runtime
+				return shared.NewCPUWorker(), nil
+			}
+		}
+		return sess, err
 	}
 	sessionFactory := func() (onnx.Session, error) { return sessionFactoryFor(intraThreads) }
 
@@ -957,6 +983,7 @@ func (e *ModelEntry) ensurePool() error {
 		// GPU layout was fixed above; no CPU calibration or policy multiplication.
 	case cpuPolicy && e.calibrate && (cfg.IntraOpThreads <= 0 || cfg.Workers <= 0):
 		budget := max(1, e.cpuThreads)
+		shareWorkers = timeoutMS == 0 && cfg.Workers <= 0 && execMode == onnx.ExecModeSequential
 		// Trial the batch shape the pool actually serves: a batcher coalesces
 		// concurrent requests, so single-row scoring under-provisions width.
 		batch := 1
@@ -976,11 +1003,8 @@ func (e *ModelEntry) ensurePool() error {
 			}
 			return sess, nil
 		}, tok, cfg.Dim, cfg.MaxLength, budget, autoTuneWorkers(cfg.ONNX, budget), cfg.IntraOpThreads, cfg.Workers, timeoutMS > 0, batch)
-		// Only a calibrated choice replaces the policy layout. A fallback or an
-		// unresolved trial would otherwise collapse the model to the fallback's
-		// single thread while the process holds headroom — the defect the policy
-		// exists to fix — so the derived layout is kept and the reason reported.
-		if layout.Source == "calibrated" {
+		// Never substitute the serial baseline just because the search timed out.
+		if layout.Source == "calibrated" || layout.Reason == "deadline_measured" {
 			intraThreads, numWorkers = layout.Threads, layout.Workers
 		}
 		e.setLayout(layoutOutcome{Source: layout.Source, Reason: layout.Reason, Workers: numWorkers, Threads: intraThreads, Share: e.cpuThreads, Elapsed: layout.Elapsed})

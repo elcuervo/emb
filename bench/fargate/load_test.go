@@ -222,6 +222,25 @@ func TestRubyLoadReplaysTwinPipelines(t *testing.T) {
 	}
 }
 
+func TestBenchModelInfoRecordsServedLayout(t *testing.T) {
+	port, done := recordingRESP(t, 1, func(_ int, conn net.Conn) error {
+		if _, err := readRecordedCommand(bufio.NewReader(conn)); err != nil {
+			return err
+		}
+		_, err := io.WriteString(conn, "*14\r\n+dim\r\n:384\r\n+workers\r\n:3\r\n+cpu_budget\r\n:3\r\n"+
+			"+intra_op_threads\r\n:1\r\n+calibration_source\r\n$10\r\nunresolved\r\n"+
+			"+calibration_reason\r\n$17\r\ndeadline_measured\r\n+cache_hits\r\n:8\r\n")
+		return err
+	})
+	layout := serverLayout{Tier: 4, Cache: true}
+	dim, hits, err := benchModelInfo(port, "minilm", &layout)
+	done()
+	want := serverLayout{Tier: 4, Cache: true, Budget: 3, Workers: 3, Threads: 1, Source: "unresolved", Reason: "deadline_measured"}
+	if err != nil || dim != 384 || hits != 8 || layout != want {
+		t.Fatalf("dim=%d hits=%d layout=%+v err=%v, want served layout %+v", dim, hits, layout, err, want)
+	}
+}
+
 func TestUniqueCellReplaysTheMatrix(t *testing.T) {
 	const count, clients, reps = 17, 3, 3
 	for _, pipeline := range []int{1, 8} {

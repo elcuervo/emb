@@ -239,11 +239,18 @@ search:
 		}
 	}
 
+	best, bestScore = chooseCalibratedLayout(scores, candidates, batched, fallback)
 	reason := "no_valid_candidate"
 	if truncated {
 		reason = "deadline"
+		// A missed repeat need not discard a measured win over the fallback.
+		workers, threads := policyPoolLayout(budget, configuredWorkers, configuredThreads, batched)
+		policyScore := scores[[2]int{workers, threads}]
+		if best.Workers > workers && best.Threads == threads && policyScore > 0 &&
+			bestScore > policyScore*(1+calibrationTieTolerance) {
+			reason = "deadline_measured"
+		}
 	}
-	best, bestScore = chooseCalibratedLayout(scores, candidates, batched, fallback)
 	return finishCalibration(best, bestScore, fallback, reason, started, truncated)
 }
 
@@ -278,12 +285,7 @@ func chooseCalibratedLayout(scores map[[2]int]float64, candidates [][2]int, batc
 	return best, bestScore
 }
 
-// finishCalibration returns the winning layout, or the layout to serve with
-// when the search produced no calibrated choice. A search that ran out of
-// deadline is recorded as unresolved: the best measured layout is still served
-// (a truncated search must not throw away capacity it measured), but it is not
-// presented as calibrated. A search that ended without a measured winner is
-// unresolved with its reason.
+// An incomplete search stays unresolved even when a measured layout is usable.
 func finishCalibration(best calibratedLayout, bestScore float64, fallback calibratedLayout, reason string, started time.Time, truncated bool) calibratedLayout {
 	elapsed := calibrationNow().Sub(started)
 	if truncated {
@@ -292,7 +294,7 @@ func finishCalibration(best calibratedLayout, bestScore float64, fallback calibr
 			chosen = fallback
 		}
 		chosen.Source = "unresolved"
-		chosen.Reason = "deadline"
+		chosen.Reason = reason
 		chosen.Elapsed = elapsed
 		return chosen
 	}

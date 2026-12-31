@@ -426,9 +426,9 @@ Defaults require no model-specific tuning. Precedence, highest first:
 2. an explicit numeric `cpu_budget` sets both the admission budget and the
    candidate ceiling;
 3. `cpu_budget: auto` derives capacity and reserve;
-4. `calibrate: false` skips the trials and keeps conservative sizing — one
-   session at the model's share with the derived width — while admission stays
-   on;
+4. `calibrate: false` skips the trials and keeps policy sizing — one session
+   when batching, two workers at half the share (minimum one thread each)
+   otherwise — while admission stays on;
 5. `cpu_budget: off` restores legacy sizing, spinning, and shared scripted
    sessions, and bypasses calibration and admission entirely.
 
@@ -447,11 +447,10 @@ run-to-run noise band the **wider** layout wins when the model batches (the
 trial understates wide threads) and the lower-resource layout wins otherwise.
 An explicit dimension, or a budget with only one candidate, skips the trials.
 
-**Startup cost.** Trials are bounded by a 4-second deadline per model and at
-most 12 candidates, and the deadline is predicted between candidates from the
-last one's measured cost, so a slow model keeps its best validated layout
-instead of overrunning. The deadline also stops a candidate in flight, so one
-slow candidate cannot run past it.
+**Startup cost.** Calibration considers at most 12 candidates with a four-second
+deadline per model. It checks the deadline between runs and estimates the next
+trial's cost from the previous one. An in-flight native call can run past the
+deadline; incomplete trials are never scored.
 
 **Where calibration runs.** Off the request path, always. `preload: true`
 decides the layout during boot (readiness waits for it); a model left lazy
@@ -472,10 +471,17 @@ report a **fallback** with its reason (`invalid_limits`, `invalid_fixture: …`,
 baseline, unavailable CPU accounting, a rejected tail, or an expired deadline —
 is recorded as **unresolved** with its reason (`baseline_failed`,
 `cpu_accounting_unavailable`, `p95_regression`, `deadline`, `no_valid_candidate`)
-and keeps the policy layout, so a failed search never collapses a model to one
-thread while the process has headroom. A truncated search is unresolved even when
-it measured something: the smallest measured layout is never presented as a
-calibrated winner. The boot log and `EMB.INFO` (`calibration_source`,
+and keeps the policy layout. There is one exception for unbatched models:
+if completed trials showed that more workers at the same thread width beat
+the measured policy layout by over 5%, the server keeps that winning pool
+even if it runs out of time. This is reported as `unresolved` with reason
+`deadline_measured`, not as a completed calibration. The CPU and memory
+limits still apply. Automatically sized, unbatched CPU workers using one
+intra-op thread and sequential execution share the loaded graph. Each has
+private tensor buffers and a separate admission charge. `workers` and
+`embed_sessions_total` count execution slots, not copies of the weights.
+Explicit worker counts retain independent sessions.
+The boot log and `EMB.INFO` (`calibration_source`,
 `calibration_reason`) make all of this distinguishable from a calibrated choice.
 A batch-determinism probe failure turns batching off *before* calibration, so a
 degraded model is calibrated for single-row inference and cannot keep

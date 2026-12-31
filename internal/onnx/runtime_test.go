@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,6 +86,52 @@ func TestRuntimeSessionFailedOutputCreationIsNotReused(t *testing.T) {
 		}
 		heldTensor = sess.outTensor
 	}
+}
+
+func TestCPUWorkersKeepIndependentTensorsAndGraphLifetime(t *testing.T) {
+	ensureORT(t)
+	factory, err := NewRuntimeSessionFromBytes(namedTestModel(t), "",
+		[]string{"input_ids", "attention_mask", "token_type_ids"}, []string{"last_hidden_state"},
+		384, 3, 1, 1, ExecModeSequential, false, ProviderConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []int64{101, 2023, 2003, 102, 0}
+	mask := []int64{1, 1, 1, 1, 0}
+	workers := make([]*RuntimeSession, 3)
+	want := make([][]float32, len(workers))
+	for i := range workers {
+		n := i + 3
+		out, err := factory.Run(ids[:n], mask[:n], 1, n, 384)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[i] = slices.Clone(out)
+		workers[i] = factory.NewCPUWorker()
+	}
+	if err := factory.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i, worker := range workers {
+		wg.Go(func() {
+			defer func() {
+				if err := worker.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			for round := range 6 {
+				j := (i + round) % len(workers)
+				n := j + 3
+				out, err := worker.Run(ids[:n], mask[:n], 1, n, 384)
+				if err != nil || !slices.Equal(out, want[j]) {
+					t.Errorf("worker %d, length %d: output differs from serial, err=%v", i, n, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestRunShrinkAndRegrow(t *testing.T) {

@@ -227,6 +227,45 @@ func policyRegistry(t *testing.T, budget string, calibrate *bool, session func()
 	return reg, entry
 }
 
+func TestDeadlineKeepsOnlyMeasuredImprovementOverPolicy(t *testing.T) {
+	cfg := modelConfigOnMinilm(0, 0)
+	if autoTuneWorkers(cfg.ONNX, 3) < 3 {
+		t.Skip("the host cannot trial a third worker")
+	}
+	for _, tc := range []struct {
+		name      string
+		completed int
+		workers   int
+		reason    string
+	}{
+		{"serial only", 1, 2, "deadline"},
+		{"policy not measured", 2, 2, "deadline"},
+		{"first round complete", 3, 3, "deadline_measured"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Candidates at budget three: serial, 3x1, then policy 2x1.
+			now := time.Unix(0, 0)
+			completed := 0
+			withCalibrationSeams(t, func() (uint64, uint64) {
+				completed++
+				if completed == tc.completed {
+					now = now.Add(time.Hour)
+				}
+				return 1, 0
+			}, func() time.Time { return now })
+			reg, entry := policyRegistry(t, "3", nil, func() onnx.Session {
+				return calFakeSession{dur: 5 * time.Millisecond}
+			}, cfg)
+			t.Cleanup(func() { _ = reg.Close() })
+			layout, ok := entry.Layout()
+			if !ok || layout.Source != "unresolved" || layout.Reason != tc.reason ||
+				entry.Pool.Stats().NumWorkers != tc.workers || layout.Threads != 1 {
+				t.Fatalf("layout %+v, want unresolved:%s serving %dx1", layout, tc.reason, tc.workers)
+			}
+		})
+	}
+}
+
 // TestLayoutProvenanceIsPublished covers the startup contract: the chosen
 // layout carries how it was chosen, so a calibrated layout is distinguishable
 // from a policy-derived one, and an unresolved trial carries its reason.

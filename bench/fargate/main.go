@@ -204,6 +204,17 @@ type harnessConfig struct {
 	P50Gate          float64 `json:"p50_gate"`
 }
 
+// One live layout per server boot. Cache-hit cells use a separate process.
+type serverLayout struct {
+	Tier    int    `json:"tier"`
+	Cache   bool   `json:"cache"`
+	Budget  int    `json:"cpu_budget"`
+	Workers int    `json:"workers"`
+	Threads int    `json:"intra_op_threads"`
+	Source  string `json:"calibration_source"`
+	Reason  string `json:"calibration_reason"`
+}
+
 type benchCell struct {
 	Tier     int      `json:"tier"`
 	Workload string   `json:"workload"`
@@ -220,13 +231,14 @@ type benchCell struct {
 // (host fingerprint), with what (model digests), how (config), what came out
 // (cells), and what the run asserts about itself (assertions).
 type result struct {
-	Revision   string        `json:"revision"`
-	Created    string        `json:"created"`
-	Host       hostBundle    `json:"host"`
-	Model      modelInputs   `json:"model"`
-	Config     harnessConfig `json:"config"`
-	Cells      []benchCell   `json:"cells"`
-	Assertions []assertion   `json:"assertions"`
+	Revision   string         `json:"revision"`
+	Created    string         `json:"created"`
+	Host       hostBundle     `json:"host"`
+	Model      modelInputs    `json:"model"`
+	Config     harnessConfig  `json:"config"`
+	Layouts    []serverLayout `json:"layouts,omitempty"`
+	Cells      []benchCell    `json:"cells"`
+	Assertions []assertion    `json:"assertions"`
 }
 
 func tierMemory(tier int) string {
@@ -793,7 +805,7 @@ func corpusBench(lats []float64, wallSeconds float64) *bench {
 	return &bench{rps: float64(len(lats)) / wallSeconds, p50: pct(lats, 50), p90: pct(lats, 90), p99: pct(lats, 99)}
 }
 
-func benchModelInfo(port int, model string, wantCache bool) (dim int, hits int64, err error) {
+func benchModelInfo(port int, model string, layout *serverLayout) (dim int, hits int64, err error) {
 	client := resp.NewClient(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), "", false)
 	if err := client.Dial(); err != nil {
 		return 0, 0, err
@@ -818,18 +830,31 @@ func benchModelInfo(port int, model string, wantCache bool) (dim int, hits int64
 	var cache bool
 	for i := 0; i+1 < len(reply.Elems); i += 2 {
 		key, value := reply.Elems[i], reply.Elems[i+1]
-		if value.Type != ':' {
-			continue
-		}
 		switch key.String() {
 		case "dim":
 			dim = int(value.Int)
 		case "cache_hits":
+			if value.Type != ':' {
+				return 0, 0, fmt.Errorf("EMB.INFO %s: expected integer cache_hits", model)
+			}
 			cache, hits = true, value.Int
+		case "workers":
+			layout.Workers = int(value.Int)
+		case "intra_op_threads":
+			layout.Threads = int(value.Int)
+		case "cpu_budget":
+			layout.Budget = int(value.Int)
+		case "calibration_source":
+			layout.Source = value.String()
+		case "calibration_reason":
+			layout.Reason = value.String()
 		}
 	}
-	if dim <= 0 || cache != wantCache {
-		return 0, 0, fmt.Errorf("EMB.INFO %s: dim=%d cache=%t, want positive dimension and cache=%t", model, dim, cache, wantCache)
+	if dim <= 0 || cache != layout.Cache {
+		return 0, 0, fmt.Errorf("EMB.INFO %s: dim=%d cache=%t, want positive dimension and cache=%t", model, dim, cache, layout.Cache)
+	}
+	if layout.Workers <= 0 || layout.Threads <= 0 || layout.Budget <= 0 || layout.Source == "" || layout.Source == "none" {
+		return 0, 0, fmt.Errorf("EMB.INFO %s: incomplete CPU layout: %+v", model, *layout)
 	}
 	return dim, hits, nil
 }
@@ -964,11 +989,13 @@ func runMatrix(o *options, res *result) error {
 			stopServer(name, o.keep)
 			return err
 		}
-		dim, _, err := benchModelInfo(port, o.model, false)
+		layout := serverLayout{Tier: tier}
+		dim, _, err := benchModelInfo(port, o.model, &layout)
 		if err != nil {
 			stopServer(name, o.keep)
 			return err
 		}
+		res.Layouts = append(res.Layouts, layout)
 		for _, pipe := range o.pipelines {
 			for _, n := range o.clients {
 				if err := collectFixedCell(o, res, tier, port, "fixed-length", n, pipe); err != nil {
@@ -996,10 +1023,12 @@ func runMatrix(o *options, res *result) error {
 			stopServer(cname, o.keep)
 			return err
 		}
-		if err := warmCache(o, tier, cport); err != nil {
+		cached := serverLayout{Tier: tier, Cache: true}
+		if err := warmCache(o, cport, &cached); err != nil {
 			stopServer(cname, o.keep)
 			return err
 		}
+		res.Layouts = append(res.Layouts, cached)
 		for _, pipe := range o.pipelines {
 			for _, n := range o.clients {
 				if err := collectFixedCell(o, res, tier, cport, "cache-hit", n, pipe); err != nil {
@@ -1015,16 +1044,16 @@ func runMatrix(o *options, res *result) error {
 
 const fixedText = "hello world"
 
-func warmCache(o *options, tier, port int) error {
-	dim, before, err := benchModelInfo(port, o.model, true)
+func warmCache(o *options, port int, layout *serverLayout) error {
+	dim, before, err := benchModelInfo(port, o.model, layout)
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(o.outDir, fmt.Sprintf("warmup-%d", tier))
+	path := filepath.Join(o.outDir, fmt.Sprintf("warmup-%d", layout.Tier))
 	if _, _, err := replayCorpus(o, port, dim, 1, 1, []string{fixedText, fixedText}, path); err != nil {
 		return err
 	}
-	_, after, err := benchModelInfo(port, o.model, true)
+	_, after, err := benchModelInfo(port, o.model, &serverLayout{Tier: layout.Tier, Cache: true})
 	if err == nil && after <= before {
 		return fmt.Errorf("warmup did not register a cache hit for %s", o.model)
 	}
