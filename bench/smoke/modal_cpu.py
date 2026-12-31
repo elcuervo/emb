@@ -8,6 +8,7 @@ import struct
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import modal
@@ -170,34 +171,44 @@ def exercise(client, arm, reference):
     return results
 
 
-@app.function(image=image, cpu=(4, 4), memory=16384, timeout=720, volumes={"/models": models})
-def smoke():
-    import redis
-
+def prepare_models():
     download("onnx-community/siglip2-base-patch16-224-ONNX", SIG, "text_model_int8.onnx")
     download("Xenova/multilingual-e5-base", E5, "model.onnx")
     models.commit()
-    path = Path("/tmp/cpu-smoke.yaml")
+
+
+@contextmanager
+def server(port, extra=""):
+    import redis
+
+    path = Path(f"/tmp/cpu-smoke-{port}.yaml")
+    path.write_text(CONFIG.replace(f":{PORT}", f":{port}") + extra + "\n")
+    proc = subprocess.Popen(["emb", "-config", str(path)], env={**os.environ, "GOMAXPROCS": "4"})
+    try:
+        with redis.Redis(port=port, socket_timeout=10) as client:
+            deadline = time.monotonic() + 90
+            while True:
+                try:
+                    if client.ping():
+                        break
+                except redis.ConnectionError:
+                    if proc.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
+            yield client
+    finally:
+        proc.terminate()
+        proc.wait(timeout=30)
+
+
+@app.function(image=image, cpu=(4, 4), memory=16384, timeout=720, volumes={"/models": models})
+def smoke():
+    prepare_models()
     results, reference = {}, {}
     for arm, extra in (("three", "cpu_reserve: 1"), ("auto", ""), ("four", "cpu_budget: 4")):
-        path.write_text(CONFIG + extra + "\n")
-        proc = subprocess.Popen(["emb", "-config", str(path)], env={**os.environ, "GOMAXPROCS": "4"})
-        try:
-            with redis.Redis(port=PORT, socket_timeout=10) as client:
-                deadline = time.monotonic() + 90
-                while True:
-                    try:
-                        if client.ping():
-                            break
-                    except redis.ConnectionError:
-                        if proc.poll() is not None or time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.1)
-                results[arm] = exercise(client, arm, reference)
-                print(arm, results[arm], flush=True)
-        finally:
-            proc.terminate()
-            proc.wait(timeout=30)
+        with server(PORT, extra) as client:
+            results[arm] = exercise(client, arm, reference)
+            print(arm, results[arm], flush=True)
     assert results["three"]["mixed_wait_ms"] > 0, "fixed control did not exercise admission"
     assert results["four"]["mixed_wait_ms"] == 0, "paired widths should fit in four slots"
     return results

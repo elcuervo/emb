@@ -181,6 +181,29 @@ RSpec.describe Emb::RoundRobinPool do
     end
   end
 
+  describe 'connection lifetime' do
+    it 'expires each socket independently and only on a fresh checkout' do
+      now = 100
+      allow(Process).to receive(:clock_gettime).and_call_original
+      allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now }
+      pool = described_class.new(2, connection_lifetime: 10) { RedisClient.new(port: EMB_PORT, protocol: 2) }
+      allow(pool).to receive(:rand).and_return(0.5, 0.9)
+      2.times { pool.with { |conn| expect(conn.call('PING')).to eq('PONG') } }
+
+      now += 5
+      pool.with do |conn|
+        expect(conn).not_to be_connected
+        expect(conn.call('PING')).to eq('PONG')
+      end
+      pool.with do |conn|
+        expect(conn).to be_connected
+        now += 10
+        expect(pool.with(&:connected?)).to be_truthy
+      end
+      2.times { expect(pool.with(&:connected?)).to be_falsey }
+    end
+  end
+
   describe 'concurrency' do
     it 'never uses one connection from two threads at once and runs in parallel' do
       tracker = Tracker.new

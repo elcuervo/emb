@@ -12,7 +12,7 @@ module Emb
     # Accepts a single redis URL (String) or several (Array of Strings) naming
     # interchangeable emb instances serving the same model set; each url gets
     # its own pool of `pool` connections (see ConnectionRouter).
-    def initialize(pool: nil, lazy: nil, **redis_options)
+    def initialize(pool: nil, lazy: nil, connection_lifetime: Emb.configuration.connection_lifetime, **redis_options)
       cfg = Emb.configuration
       @lazy_mode = lazy.nil? ? cfg.lazy : validate_lazy!(lazy)
       configure_batch(redis_options, cfg)
@@ -21,7 +21,7 @@ module Emb
       # fail-closed batches can report the retry budget (Emb::ServerError).
       redis_options = merged_redis_options(redis_options, cfg, url)
       @reconnect_attempts = redis_options.fetch(:reconnect_attempts, cfg.reconnect_attempts)
-      @router = ConnectionRouter.new(pool || cfg.pool, instance_urls(url), redis_options)
+      @router = ConnectionRouter.new(pool || cfg.pool, instance_urls(url), redis_options, connection_lifetime:)
       @registry = {}
     end
 
@@ -114,7 +114,7 @@ module Emb
     # Per-call protocol: bypasses Configuration#protocol=, so validate here too.
     def merged_redis_options(opts, cfg, url)
       defaults = cfg.to_h
-      keys = defaults.keys - %i[url pool lazy batch_size max_image_batch_bytes text_packing]
+      keys = defaults.keys - %i[url pool lazy batch_size max_image_batch_bytes text_packing connection_lifetime]
       keys -= %i[host port] if url
 
       keys.each do |key|

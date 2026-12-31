@@ -130,6 +130,22 @@ and queue it there even while other instances sit idle. Round-robin spreading ac
 `pool` connections spreads traffic across up to `pool` instances, so set `pool` to
 **at least your expected emb instance count** (e.g. `pool: 10` for 10 instances).
 
+Round-robin cannot move an existing TCP connection to a new replica. If a
+long-lived pool stays uneven after scaling out, opt into periodic reassignment:
+
+```ruby
+Emb.configure { |c| c.connection_lifetime = 300 } # seconds, example only
+```
+
+Each socket gets a random lifetime between half and all of the configured
+interval. The next checkout after expiry closes the old socket **before**
+sending a command. The normal connection setup runs again; no in-flight
+request is interrupted or replayed. No background timer runs. Use a positive
+number of seconds or `nil` (default, including `Emb.new(connection_lifetime: nil)`
+to override global rotation). New connections can land on the same replica.
+Leave rotation off for direct endpoints or well-balanced pools: reconnecting
+costs a handshake and can make a balanced split less even.
+
 Commands beyond the pool's parallelism do **not** time out: when `pool` commands are
 already in flight, later commands wait for the first connection to free
 (there is no checkout timeout — unlike the previous pool's 5s

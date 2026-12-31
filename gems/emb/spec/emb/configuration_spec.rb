@@ -119,6 +119,29 @@ RSpec.describe Emb::Configuration do
     end
   end
 
+  describe 'connection_lifetime' do
+    it 'applies the configured lifetime and lets a client opt out' do
+      Emb.configure { |c| c.connection_lifetime = 60 }
+      rotating = Emb.new(pool: 1)
+      persistent = Emb.new(pool: 1, connection_lifetime: nil)
+      allow(Process).to receive(:clock_gettime).and_call_original
+      allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC).and_return(0, 61, 122, 183)
+      [rotating, persistent].each do |client|
+        pool = client.pools.first
+        allow(pool.connections.first).to receive(:close)
+        2.times { pool.with(&:itself) }
+      end
+      expect(rotating.pools.first.connections.first).to have_received(:close).once
+      expect(persistent.pools.first.connections.first).not_to have_received(:close)
+    end
+
+    it 'rejects invalid expiration intervals before using the network' do
+      [0, -1, '60', false, Float::NAN, Float::INFINITY].each do |interval|
+        expect { Emb.new(connection_lifetime: interval) }.to raise_error(ArgumentError, /connection_lifetime/)
+      end
+    end
+  end
+
   describe 'protocol' do
     it 'defaults to 2 (RESP2), the only mode the gem decodes' do
       expect(Emb.configuration.protocol).to eq(2)

@@ -232,6 +232,23 @@ layouts and matching vectors. Mixed traffic uses 24 paired searches/s and 35%
 cache hits. Burst throughput and mixed p95 are observations on the same host,
 not portable thresholds or a production performance guarantee.
 
+## Modal connection balancing smoke
+
+`just bench-connections-modal` runs five local `emb` processes with four Go
+threads each on a shared 20-vCPU, 32 GiB Modal container. It uses the CPU
+smoke's public models and the working-tree Ruby client. A TCP proxy pins 100
+sockets from 20 five-connection pools to replicas. It compares persistent
+sockets with an accelerated six-second lifetime, starting skewed, balanced
+and with a fifth replica receiving no existing connections. Replacements
+choose uniformly at random, not by load.
+
+Each synthetic search forces both lazy embeddings. Three open-loop phases
+run at 65, 90 and 70 searches/s with about 31%, 35% and 18% repeated queries.
+Latency starts at scheduled arrival. The smoke checks vector shape, command
+counts, errors and whether a cold fifth replica starts serving. Compare peak
+replica share and tail latency within a run. This simulates TCP pinning,
+not AWS placement policy, network or TLS costs.
+
 ## Regression gate for the plain embedding path
 
 `just bench-plain-emb` (also selected by `-run Smoke`, so `just bench-smoke` and

@@ -526,6 +526,10 @@ bench-plain-emb:
 bench-cpu-modal:
     @modal run bench/smoke/modal_cpu.py
 
+# Replay paired Ruby searches over pinned TCP connections to five live replicas.
+bench-connections-modal:
+    @modal run bench/smoke/modal_connections.py
+
 # Run a CUDA smoke test and rough CUDA-vs-CPU benchmark on a Modal GPU. Builds
 # Dockerfile.cuda remotely and runs the real binary against models/minilm;
 # validates provider resolution, arch inference, reply shape, and batch

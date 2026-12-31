@@ -4,7 +4,7 @@ module Emb
   class Configuration
     OPTIONS = %i[
       host port url pool lazy batch_size max_image_batch_bytes text_packing driver protocol
-      connect_timeout read_timeout write_timeout reconnect_attempts
+      connect_timeout read_timeout write_timeout reconnect_attempts connection_lifetime
     ].freeze
 
     # Execution modes for embed calls. false = eager (default, one EMB round

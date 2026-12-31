@@ -28,9 +28,9 @@ module Emb
 
     def self.last_instance = Thread.current[LAST_INSTANCE]
 
-    def initialize(size, urls, redis_options)
+    def initialize(size, urls, redis_options, connection_lifetime: nil)
       @pools = urls.map do |url|
-        RoundRobinPool.new(size) do
+        RoundRobinPool.new(size, connection_lifetime:) do
           RedisClient.new(url: url, **redis_options)
         end
       end
