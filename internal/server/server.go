@@ -598,7 +598,7 @@ func (s *Server) ListenAndServe() error {
 		return err
 	}
 	s.startTelemetry()
-	return s.srv.Serve(ln)
+	return s.serve(ln)
 }
 
 // Start binds synchronously, then serves in a goroutine. Binding before the
@@ -612,7 +612,7 @@ func (s *Server) Start() (<-chan error, error) {
 	s.startTelemetry()
 	done := make(chan error, 1)
 	go func() {
-		done <- s.srv.Serve(ln)
+		done <- s.serve(ln)
 	}()
 	return done, nil
 }
@@ -624,6 +624,15 @@ func (s *Server) Addr() string {
 		return a
 	}
 	return s.addr
+}
+
+func (s *Server) serve(ln net.Listener) error {
+	if s.reg != nil {
+		if stop := s.reg.StartCPUSampler(); stop != nil {
+			defer stop()
+		}
+	}
+	return s.srv.Serve(ln)
 }
 
 // startTelemetry launches the OTLP exporter once the listener is bound. It is

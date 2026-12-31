@@ -522,6 +522,14 @@ bench-smoke:
 bench-plain-emb:
     @EMB_BENCH_SMOKE=1 {{ort_var}}="{{ort_lib}}:${{ort_var}}" go test ./internal/server/ -run PlainEMB -v -count=1 -timeout 600s
 
+# Two-model admission, cache-only recovery and fixed controls on four capped CPUs.
+bench-cpu-modal:
+    @modal run bench/smoke/modal_cpu.py
+
+# Replay paired Ruby searches over pinned TCP connections to five live replicas.
+bench-connections-modal:
+    @modal run bench/smoke/modal_connections.py
+
 # Run a CUDA smoke test and rough CUDA-vs-CPU benchmark on a Modal GPU. Builds
 # Dockerfile.cuda remotely and runs the real binary against models/minilm;
 # validates provider resolution, arch inference, reply shape, and batch

@@ -41,6 +41,63 @@ func TestResolveCPUPlan(t *testing.T) {
 	}
 }
 
+func TestCPUReserveEligibility(t *testing.T) {
+	off := false
+	for _, tc := range []struct {
+		cfg   config.Config
+		cores int
+		want  bool
+	}{
+		{config.Config{}, 4, true},
+		{config.Config{CPUBudget: "auto"}, 8, true},
+		{config.Config{}, 3, false},
+		{config.Config{CPUReserve: intPtr(1)}, 4, false},
+		{config.Config{CPUBudget: "3"}, 4, false},
+		{config.Config{CPUBudget: "off"}, 4, false},
+		{config.Config{Calibrate: &off}, 4, false},
+	} {
+		plan, err := ResolveCPUPlan(&tc.cfg, CPUAllowance{CPUs: float64(tc.cores)})
+		if err != nil || plan.elastic != tc.want {
+			t.Fatalf("config %+v, cores=%d: plan=%+v err=%v", tc.cfg, tc.cores, plan, err)
+		}
+	}
+}
+
+func TestCPUReserveTracksDemand(t *testing.T) {
+	var loan reserveLoan
+	prev := budgetSample{at: time.Unix(1, 0), cpuUs: 1}
+	step := func(wait int64, uses, cpu, throttle uint64, want bool) {
+		t.Helper()
+		cur := prev
+		cur.at = prev.at.Add(time.Second)
+		cur.WaitUs += wait
+		cur.LoanUses += uses
+		cur.cpuUs += cpu
+		cur.throttleUs += throttle
+		if loan.observe(prev, cur, 4) != want {
+			t.Fatalf("prev=%+v cur=%+v want loan=%v", prev, cur, want)
+		}
+		prev = cur
+	}
+	step(500, 0, 500000, 0, false)
+	step(20000, 0, 2000000, 0, true)
+	step(0, 5, 2500000, 0, true)
+	step(0, 0, 0, 0, true)
+	step(0, 0, 0, 0, false)
+	step(50000, 0, 2000000, 0, true)
+	step(50000, 3, 2000000, 150000, false)
+	step(50000, 0, 3900000, 0, false)
+	step(50000, 0, 1800000, 0, false)
+	step(50000, 0, 1800000, 0, false)
+	step(50000, 0, 1800000, 0, true)
+	cur := prev
+	cur.at = prev.at.Add(time.Second)
+	cur.cpuUs = 0
+	if loan.observe(prev, cur, 4) {
+		t.Fatal("missing CPU accounting retained the loan")
+	}
+}
+
 func TestResolveCPUPlanRejectsInvalidReserveAndWarnsOverLimit(t *testing.T) {
 	for _, reserve := range []int{-1, 4} {
 		cfg := &config.Config{CPUReserve: &reserve}
@@ -225,6 +282,146 @@ func policyRegistry(t *testing.T, budget string, calibrate *bool, session func()
 		t.Fatalf("ensurePool: %v", err)
 	}
 	return reg, entry
+}
+
+func TestThroughputFallbackBorrowsOneSharedWorker(t *testing.T) {
+	requireMinilm(t)
+	initORT(t)
+	for _, tc := range []struct {
+		name                string
+		profile             string
+		budget, workers     int
+		reclaimed, parallel bool
+		want                int
+	}{
+		{"spare capacity", "throughput", 4, 0, false, false, 3},
+		{"no spare capacity", "throughput", 2, 0, false, false, 2},
+		{"default", "", 4, 0, false, false, 2},
+		{"reclaimed", "throughput", 4, 0, true, false, 2},
+		{"independent graphs", "throughput", 4, 0, false, true, 2},
+		{"explicit workers", "throughput", 4, 2, false, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := modelConfigOnMinilm(0, tc.workers)
+			if tc.want == 3 && autoTuneWorkers(cfg.ONNX, 3) < 3 {
+				t.Skip("the host cannot support a third worker")
+			}
+			cfg.Capacity = tc.profile
+			if tc.parallel {
+				cfg.ExecutionMode = "parallel"
+			}
+			e := covPolicyEntry(t, cfg, permit.NewBudget(tc.budget), 1, func() (onnx.Session, error) {
+				return &fakeSession{}, nil
+			})
+			t.Cleanup(func() { _ = e.closeResources() })
+			e.cpuBudget, e.cpuShareReclaimed = tc.budget, tc.reclaimed
+			if err := e.ensurePool(); err != nil {
+				t.Fatal(err)
+			}
+			layout, _ := e.Layout()
+			if layout.Source != "fallback" || layout.Reason != "over_budget" || layout.Share != 1 ||
+				layout.Threads != 1 || layout.Workers != tc.want || e.Pool.Stats().NumWorkers != tc.want {
+				t.Fatalf("layout %+v, want fallback serving %dx1", layout, tc.want)
+			}
+		})
+	}
+}
+
+func TestAutomaticPairFallback(t *testing.T) {
+	requireMinilm(t)
+	initORT(t)
+	if autoTuneWorkers(parityModelPath, 3) < 3 {
+		t.Skip("the host cannot support a third worker")
+	}
+	for _, tc := range []struct {
+		name          string
+		bothBatch     bool
+		explicitWidth int
+		wantWorkers   int
+		wantWidth     int
+	}{
+		{"unbatched peer", false, 0, 3, 1},
+		{"two batchers", true, 0, 1, 2},
+		{"pinned companion", false, 2, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Force the batcher's deadline before its first trial.
+			now := time.Unix(0, 0)
+			withCalibrationSeams(t, ProcessCPUTimes, func() time.Time {
+				now = now.Add(time.Hour)
+				return now
+			})
+			r := New()
+			t.Cleanup(func() { _ = r.Close() })
+			r.cpuPlan = CPUPlan{Enabled: true, Capacity: 4, Budget: 3, Reserve: 1, elastic: true}
+			r.cpuGate, r.calibrate = permit.NewBudget(3), true
+			r.threadShare = map[string]int{"batch": 2, "peer": 1}
+			cfg := modelConfigOnMinilm(1, 0)
+			cfg.Preload = true
+			batch := cfg
+			batch.IntraOpThreads = tc.explicitWidth
+			// A graph returning a pooled vector has no separate pooling step.
+			cfg.Pooling, cfg.MaxLength = "none", 1
+			r.Add("batch", &ModelEntry{Name: "batch", Dim: batch.Dim, cfg: batch})
+			r.Add("peer", &ModelEntry{Name: "peer", Dim: cfg.Dim, cfg: cfg})
+			covSwapSeams(t)
+			newTokenizer = func(string, bool) (tokenizer.Tokenizer, error) { return registryTok{}, nil }
+			for _, e := range r.PreloadOrder() {
+				newRuntimeSession = func([]byte, string, []string, []string, int, int, int, int, int, bool, onnx.ProviderConfig) (onnx.Session, error) {
+					return &fakeSession{sensitive: e.Name == "peer" && !tc.bothBatch}, nil
+				}
+				if err := r.Initialize(e.Name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			peer, _ := r.models["peer"].Layout()
+			other, _ := r.models["batch"].Layout()
+			_, _, _, width, _ := r.models["batch"].CPUSettings()
+			if peer.Workers != tc.wantWorkers || other.Threads != tc.wantWidth || width != tc.wantWidth ||
+				(tc.explicitWidth == 0 && other.Reason != "deadline") {
+				t.Fatalf("peer=%+v batch=%+v reported width=%d", peer, other, width)
+			}
+		})
+	}
+}
+
+func TestDeadlineKeepsOnlyMeasuredImprovementOverPolicy(t *testing.T) {
+	cfg := modelConfigOnMinilm(0, 0)
+	if autoTuneWorkers(cfg.ONNX, 3) < 3 {
+		t.Skip("the host cannot trial a third worker")
+	}
+	for _, tc := range []struct {
+		name      string
+		completed int
+		workers   int
+		reason    string
+	}{
+		{"serial only", 1, 2, "deadline"},
+		{"policy not measured", 2, 2, "deadline"},
+		{"first round complete", 3, 3, "deadline_measured"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Candidates at budget three: serial, 3x1, then policy 2x1.
+			now := time.Unix(0, 0)
+			completed := 0
+			withCalibrationSeams(t, func() (uint64, uint64) {
+				completed++
+				if completed == tc.completed {
+					now = now.Add(time.Hour)
+				}
+				return 1, 0
+			}, func() time.Time { return now })
+			reg, entry := policyRegistry(t, "3", nil, func() onnx.Session {
+				return calFakeSession{dur: 5 * time.Millisecond}
+			}, cfg)
+			t.Cleanup(func() { _ = reg.Close() })
+			layout, ok := entry.Layout()
+			if !ok || layout.Source != "unresolved" || layout.Reason != tc.reason ||
+				entry.Pool.Stats().NumWorkers != tc.workers || layout.Threads != 1 {
+				t.Fatalf("layout %+v, want unresolved:%s serving %dx1", layout, tc.reason, tc.workers)
+			}
+		})
+	}
 }
 
 // TestLayoutProvenanceIsPublished covers the startup contract: the chosen

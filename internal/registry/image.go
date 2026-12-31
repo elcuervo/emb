@@ -295,12 +295,14 @@ func (r *ImageResources) Embed(ctx context.Context, tensors [][]float32, outs []
 		return nil, timing, fmt.Errorf("image request selected no outputs")
 	}
 	elem := r.Plan.ElementCount()
-	batch := make([]float32, n*elem)
 	for i, t := range tensors {
 		if len(t) != elem {
 			return nil, timing, fmt.Errorf("image %d: tensor has %d elements, want %d", i, len(t), elem)
 		}
-		copy(batch[i*elem:], t)
+	}
+	batch := tensors[0]
+	if n > 1 {
+		batch = slices.Concat(tensors...)
 	}
 	shape := []int64{int64(n), 3, int64(r.Plan.Size), int64(r.Plan.Size)}
 	outsByTensor, timing, err := r.runTimed(ctx, []onnx.NamedTensor{{
@@ -543,13 +545,12 @@ func (e *ModelEntry) buildImageResources(numSessions int) (*ImageResources, erro
 	for i, in := range inputInfos {
 		inputNames[i] = in.Name
 	}
-	outInfo, err := imageGraphOutputInfo(graphPath)
-	if err != nil {
-		return nil, fmt.Errorf("reading output info for image graph %q of %q: %w", graphPath, e.Name, err)
-	}
-	outputNames := make([]string, 0, len(outInfo))
-	for n := range outInfo {
-		outputNames = append(outputNames, n)
+	// ORT copies each bound output to Go. Multiple products can share one tensor.
+	outputNames := make([]string, 0, len(outputs))
+	for _, out := range outputs {
+		if !slices.Contains(outputNames, out.Tensor) {
+			outputNames = append(outputNames, out.Tensor)
+		}
 	}
 
 	modelData, err := os.ReadFile(graphPath)

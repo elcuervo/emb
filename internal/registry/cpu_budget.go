@@ -22,6 +22,7 @@ type CPUPlan struct {
 	QueueBound int
 	Enabled    bool
 	Explicit   bool
+	elastic    bool
 	Warning    string
 	Active     int
 	Peak       int
@@ -70,6 +71,7 @@ func ResolveCPUPlan(cfg *config.Config, allowance CPUAllowance) (CPUPlan, error)
 		return CPUPlan{}, fmt.Errorf("cpu_reserve must be between 0 and %d for detected capacity %d", capacity-1, capacity)
 	}
 	plan.Reserve, plan.Budget = reserve, capacity-reserve
+	plan.elastic = reserve > 0 && cfg.CPUReserve == nil && cfg.CalibrationEnabled()
 	return plan, nil
 }
 
@@ -144,6 +146,37 @@ func modelThreadShares(models map[string]config.ModelConfig, budget int) (map[st
 		reclaimed = append(reclaimed, victim)
 	}
 	return shares, reclaimed
+}
+
+// pairFallbackSlots is a resident ceiling, not a grant: the gate still
+// charges every run. Only an automatic, preloaded pair can plan together.
+// Called with the registry read lock held.
+func (r *Registry) pairFallbackSlots(entry *ModelEntry) int {
+	if !r.cpuPlan.elastic || len(r.models) != 2 {
+		return 0
+	}
+	var peer *ModelEntry
+	for _, e := range r.models {
+		cfg := &e.cfg
+		if !cfg.Preload || cfg.ExecutionProvider == "cuda" ||
+			cfg.Workers > 0 || cfg.IntraOpThreads > 0 || cfg.ExecutionMode == "parallel" ||
+			cfg.Weight != nil || cfg.CapacityProfile() != "auto" || !cfg.AutotuneEnabled() ||
+			e.configuredScriptSessions() > 0 {
+			return 0
+		}
+		if e != entry {
+			peer = e
+		}
+	}
+	if peer.cpuThreads == 1 && entry.cpuThreads > 1 {
+		if layout, ok := peer.Layout(); ok && layout.Reason == "over_budget" {
+			return max(1, r.cpuPlan.Capacity-layout.Workers*layout.Threads)
+		}
+	} else if entry.cpuThreads == 1 && peer.cpuThreads > 1 {
+		// Leave at least one runnable slot for the companion.
+		return r.cpuPlan.Capacity - 1
+	}
+	return 0
 }
 
 // policyPoolLayout decides an unbatched model's worker count and intra-op width

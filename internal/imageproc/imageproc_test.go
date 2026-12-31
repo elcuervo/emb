@@ -32,6 +32,28 @@ func solidPNG(t *testing.T, w, h int, c color.Color) []byte {
 	return buf.Bytes()
 }
 
+func TestYCbCrSubimageMatchesStraightAlphaConversion(t *testing.T) {
+	for _, ratio := range []image.YCbCrSubsampleRatio{image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio444} {
+		img := image.NewYCbCr(image.Rect(0, 0, 17, 13), ratio)
+		for i := range img.Y {
+			img.Y[i] = byte(i * 17)
+		}
+		for i := range img.Cb {
+			img.Cb[i], img.Cr[i] = byte(3*i), byte(255-7*i)
+		}
+		src := img.SubImage(image.Rect(3, 1, 14, 10))
+		got := toNRGBA(src)
+		for y := range src.Bounds().Dy() {
+			for x := range src.Bounds().Dx() {
+				want := color.NRGBAModel.Convert(src.At(x+3, y+1))
+				if got.NRGBAAt(x, y) != want {
+					t.Fatalf("%s at (%d,%d): got %v, want %v", ratio, x, y, got.NRGBAAt(x, y), want)
+				}
+			}
+		}
+	}
+}
+
 func TestDecodeFormats(t *testing.T) {
 	src := image.NewNRGBA(image.Rect(0, 0, 3, 5))
 	for y := 0; y < 5; y++ {

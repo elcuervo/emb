@@ -536,7 +536,8 @@ dig @10.0.0.2 +noall +authority emb.internal
 
 ### Reading the process CPU plan
 
-`emb-top` renders the CPU plan the server resolved at startup: a
+`emb-top` renders the live CPU budget, including a temporary
+[reserve loan](configuration.md#thread-budget) under admission pressure: a
 `cpu budget <N> · tokens <in use>/<N> · peak <N> · <allowance> cores (<source>)`
 line under the gauges in the node dashboard, and a summed line in the cluster
 view. `tokens` is admitted intra-op work: a model running at its width holds the

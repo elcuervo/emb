@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -209,6 +210,39 @@ func TestTotalSystemMemoryReportsZeroWhenUnavailable(t *testing.T) {
 }
 
 // --- sampler ----------------------------------------------------------------
+
+func TestCPUSamplerAdmitsWaiterAndReclaimsReserveOnStop(t *testing.T) {
+	origTimes, origRoot := processTimes, cgroupRoot
+	t.Cleanup(func() { processTimes, cgroupRoot = origTimes, origRoot })
+	cgroupRoot = t.TempDir()
+	processTimes = func(int32) (*cpu.TimesStat, error) { return &cpu.TimesStat{User: 1}, nil }
+
+	reg := New()
+	reg.cpuPlan = CPUPlan{Capacity: 4, Budget: 3, Reserve: 1, Enabled: true, elastic: true}
+	reg.cpuGate = permit.NewBudget(3)
+	release, err := reg.cpuGate.AcquireContext(t.Context(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	stop := reg.StartCPUSampler()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	extra, err := reg.cpuGate.AcquireContext(ctx, 1)
+	during := reg.CPUStatus()
+	stop()
+	if err != nil {
+		t.Fatalf("waiting request never got the reserve: %v", err)
+	}
+	defer extra()
+	if during.Budget != 4 || during.Active != 4 || during.Reserve != 0 {
+		t.Fatalf("unexpected loan: %+v", during)
+	}
+	if after := reg.CPUStatus(); after.Budget != 3 || after.Reserve != 1 || after.Active != 4 {
+		t.Fatalf("stop must reclaim capacity without preempting admitted work: %+v", after)
+	}
+}
 
 func TestStopSamplerWithoutAChannelIsANoOp(t *testing.T) {
 	(&ScriptResources{}).stopSampler()
@@ -704,6 +738,72 @@ func TestEnsurePoolCalibrationClampsTrialBatchToMaxBatch(t *testing.T) {
 	}
 	if outcome, ok := e.Layout(); !ok || outcome.Source == "" {
 		t.Fatalf("layout = %+v (ok=%v), want a decided layout", outcome, ok)
+	}
+}
+
+type trackedCPUFactory struct {
+	*onnx.RuntimeSession
+	closes int
+	err    error
+}
+
+func (f *trackedCPUFactory) Close() error {
+	f.closes++
+	return errors.Join(f.RuntimeSession.Close(), f.err)
+}
+
+func TestSharedCPUFactoryLifetime(t *testing.T) {
+	requireMinilm(t)
+	initORT(t)
+	for _, tc := range []struct {
+		name  string
+		share int
+		err   error
+	}{
+		{"workers survive factory close", 1, nil},
+		{"width change fails to release factory", 4, errors.New("release graph")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// End calibration after the serial trial so the four-token policy
+			// switches from a shared one-thread graph to two-thread sessions.
+			now := time.Unix(0, 0)
+			withCalibrationSeams(t, func() (uint64, uint64) {
+				now = now.Add(time.Hour)
+				return 1, 0
+			}, func() time.Time { return now })
+			covSwapSeams(t)
+			var factory *trackedCPUFactory
+			newRuntimeSession = func(data []byte, path string, inputs, outputs []string, dim, rank, intra, inter, mode int, spin bool, provider onnx.ProviderConfig) (onnx.Session, error) {
+				if factory != nil {
+					t.Fatal("opened another graph instead of sharing or stopping on release failure")
+				}
+				s, err := onnx.NewRuntimeSessionFromBytes(data, path, inputs, outputs, dim, rank, intra, inter, mode, spin, provider)
+				if err != nil {
+					return nil, err
+				}
+				factory = &trackedCPUFactory{RuntimeSession: s, err: tc.err}
+				return factory, nil
+			}
+			cfg := modelConfigOnMinilm(0, 0)
+			e := &ModelEntry{Name: "shared", Dim: cfg.Dim, cfg: cfg, cpuPolicy: true, calibrate: true, cpuThreads: tc.share}
+			t.Cleanup(func() { _ = e.closeResources() })
+			err := e.ensurePool()
+			if !errors.Is(err, tc.err) || factory == nil || factory.closes != 1 {
+				t.Fatalf("pool error=%v, factory=%+v, want error %v and one close", err, factory, tc.err)
+			}
+			if tc.err != nil {
+				if e.LoadedPool() != nil {
+					t.Fatal("published a pool after a failed width change")
+				}
+				return
+			}
+			resp, err := e.Pool.Embed([]string{"first", "second"})
+			if err != nil || resp.Err != nil || len(resp.Embeddings) != 2 ||
+				len(resp.Embeddings[0]) != cfg.Dim*4 || len(resp.Embeddings[1]) != cfg.Dim*4 ||
+				bytes.Equal(resp.Embeddings[0], resp.Embeddings[1]) {
+				t.Fatalf("shared workers failed to serve distinct embeddings: %v, %v", err, resp.Err)
+			}
+		})
 	}
 }
 

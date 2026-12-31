@@ -35,7 +35,11 @@ builds against it (the Ruby gem does — see [Clients](clients.md#validating-a-c
 | `HELLO [2\|3]` | Negotiate the RESP protocol version for the connection (default 2); bare `HELLO` reports the current version |
 | `PING` | PONG |
 
-`EMB.INFO` and `EMB.STATS` report the process CPU plan chosen at startup.
+`EMB.INFO` and `EMB.STATS` report the current process CPU budget. With
+automatic [reserve lending](configuration.md#thread-budget), `cpu_budget`
+rises by one and `cpu_reserve` falls by one during a loan. `cpu_peak_tokens`
+is a lifetime peak; even active tokens can exceed a newly reduced budget
+while admitted work drains.
 `EMB.STATS` carries `cpu_allowance`, `cpu_allowance_source`, `cpu_capacity`,
 `cpu_reserve`, `cpu_budget`, `cpu_active_tokens`, `cpu_peak_tokens`, and the
 admission pressure `cpu_admission_wait_us`, `cpu_admission_waiters`,

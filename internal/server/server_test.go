@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elcuervo/emb/internal/config"
 	"github.com/elcuervo/emb/internal/onnx"
 	"github.com/elcuervo/emb/internal/pipeline"
 	"github.com/elcuervo/emb/internal/registry"
@@ -1575,6 +1576,32 @@ func TestStatsRESPParity(t *testing.T) {
 			}
 			c.Close()
 		})
+	}
+}
+
+func TestStatsAutomaticCPUBudgetAtIdle(t *testing.T) {
+	reg, err := registry.NewWithConfig(&config.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	plan := reg.CPUStatus()
+	addr := startTestServer(t, New("127.0.0.1:0", reg, "", "", nil))
+	c := dial(t, addr)
+	defer c.Close()
+	if _, err := c.Write(respCommand("EMB.STATS")); err != nil {
+		t.Fatal(err)
+	}
+	resp := readRESP(t, c)
+	for _, want := range []string{
+		"cpu_budget_enabled\r\n:1\r\n",
+		fmt.Sprintf("cpu_budget\r\n:%d\r\n", plan.Capacity-plan.Reserve),
+		fmt.Sprintf("cpu_reserve\r\n:%d\r\n", plan.Reserve),
+		"cpu_active_tokens\r\n:0\r\n",
+	} {
+		if !strings.Contains(resp, want) {
+			t.Fatalf("expected %q in idle stats: %q", want, resp)
+		}
 	}
 }
 

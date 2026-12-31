@@ -388,6 +388,19 @@ budget is `auto`; it must be smaller than detected capacity. A numeric
 `cpu_budget` is an explicit final budget and cannot be combined with
 `cpu_reserve`. A budget above detected capacity starts with a warning.
 
+With the default `auto` plan the server can lend **one** reserved CPU token
+to queued inference. It samples once per second. A waiter or 10 ms of
+accumulated gate wait in a second triggers a loan when process CPU usage is
+below 90% of capacity. Two windows without pressure or use of the extra token
+return it. CPU saturation, missing process CPU accounting or at least 100 ms
+of measured cgroup throttling per second withdraw it and require two clear
+windows before retrying. Running calls finish normally. Model layouts, the
+queue bound and the CPU shares chosen at startup never change.
+
+To keep the initial budget fixed, specify `cpu_reserve` (even the tier
+default), set a numeric `cpu_budget`, or disable calibration. On four CPUs,
+the default can move between three and four; `cpu_reserve: 1` holds three.
+
 Models split the initial budget deterministically by `weight` (default 1). When
 the configured weights and the one-unit-per-model floor would allocate more than
 the budget (more models than the budget has units), the excess is reclaimed from
@@ -404,7 +417,7 @@ session sizing and spinning behavior; this does not roll back the binary.
 A run whose width does not fit waits for capacity, and a narrower run is
 admitted into idle capacity past a wider one that is still blocked, so one slow
 run does not park every later one behind it. The queue is bounded at twice the
-budget in waiters: past that the server answers `ERR busy: admission queue full`
+initial budget in waiters: past that the server answers `ERR busy: admission queue full`
 instead of queueing without limit. `admission_timeout` additionally bounds how
 long a command may wait for admission (`10s` by default, an explicit `0` waits
 without a deadline); an expired wait answers `ERR busy: admission timed out`.
@@ -426,9 +439,9 @@ Defaults require no model-specific tuning. Precedence, highest first:
 2. an explicit numeric `cpu_budget` sets both the admission budget and the
    candidate ceiling;
 3. `cpu_budget: auto` derives capacity and reserve;
-4. `calibrate: false` skips the trials and keeps conservative sizing — one
-   session at the model's share with the derived width — while admission stays
-   on;
+4. `calibrate: false` skips the trials and keeps policy sizing — one session
+   when batching, two workers at half the share (minimum one thread each)
+   otherwise — while admission stays on;
 5. `cpu_budget: off` restores legacy sizing, spinning, and shared scripted
    sessions, and bypasses calibration and admission entirely.
 
@@ -447,11 +460,10 @@ run-to-run noise band the **wider** layout wins when the model batches (the
 trial understates wide threads) and the lower-resource layout wins otherwise.
 An explicit dimension, or a budget with only one candidate, skips the trials.
 
-**Startup cost.** Trials are bounded by a 4-second deadline per model and at
-most 12 candidates, and the deadline is predicted between candidates from the
-last one's measured cost, so a slow model keeps its best validated layout
-instead of overrunning. The deadline also stops a candidate in flight, so one
-slow candidate cannot run past it.
+**Startup cost.** Calibration considers at most 12 candidates with a four-second
+deadline per model. It checks the deadline between runs and estimates the next
+trial's cost from the previous one. An in-flight native call can run past the
+deadline; incomplete trials are never scored.
 
 **Where calibration runs.** Off the request path, always. `preload: true`
 decides the layout during boot (readiness waits for it); a model left lazy
@@ -472,10 +484,35 @@ report a **fallback** with its reason (`invalid_limits`, `invalid_fixture: …`,
 baseline, unavailable CPU accounting, a rejected tail, or an expired deadline —
 is recorded as **unresolved** with its reason (`baseline_failed`,
 `cpu_accounting_unavailable`, `p95_regression`, `deadline`, `no_valid_candidate`)
-and keeps the policy layout, so a failed search never collapses a model to one
-thread while the process has headroom. A truncated search is unresolved even when
-it measured something: the smallest measured layout is never presented as a
-calibrated winner. The boot log and `EMB.INFO` (`calibration_source`,
+and keeps the policy layout. There is one exception for unbatched models:
+if completed trials showed that more workers at the same thread width beat
+the measured policy layout by over 5%, the server keeps that winning pool
+even if it runs out of time. This is reported as `unresolved` with reason
+`deadline_measured`, not as a completed calibration. The CPU and memory
+limits still apply. Automatically sized, unbatched CPU workers using one
+intra-op thread and sequential execution share the loaded graph. Each has
+private tensor buffers and a separate admission charge. `workers` and
+`embed_sessions_total` count execution slots, not copies of the weights.
+Explicit worker counts retain independent sessions.
+
+With two preloaded CPU embedding models and automatic settings, the server
+loads the smaller share first. On four CPUs, if the one-token model falls
+back to unbatched execution (`over_budget`), it can use a third shared
+worker. If the batched companion then runs out of calibration time, it
+uses one thread so both pools can run together when the reserve is lent.
+A completed calibration still wins. This can reduce dispatch wait on paired
+searches at the cost of slower individual batches. Check `EMB.INFO` for
+the actual worker counts and widths.
+
+The pair policy requires the automatic reserve, default weights, automatic
+workers and widths, sequential execution and no configured script sessions.
+Lazy models and explicit capacity profiles keep independent sizing.
+`capacity: throughput` still opts an individual unbatched model into the
+extra worker on a one-token `over_budget` fallback. In both cases the CPU
+and memory caps apply, and every worker must acquire admission; the extra
+worker does not reserve another CPU.
+
+The boot log and `EMB.INFO` (`calibration_source`,
 `calibration_reason`) make all of this distinguishable from a calibrated choice.
 A batch-determinism probe failure turns batching off *before* calibration, so a
 degraded model is calibrated for single-row inference and cannot keep
@@ -483,7 +520,7 @@ batch-sized worker defaults.
 
 **What it cannot guarantee.** Calibration is a measured startup choice for this
 process on this host. It does not change a running layout (restart to re-tune),
-does not create CPU isolation, does not tune multiple models jointly, and does
+does not create CPU isolation, does not benchmark multiple models jointly, and does
 not account for inter-op threads, tokenization, Go code, or sidecars. The
 admission budget bounds admitted intra-op work, not physical CPU use. A busy or
 noisy host can select a suboptimal layout; `calibrate: false` or explicit

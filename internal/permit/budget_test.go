@@ -51,6 +51,41 @@ func TestBudgetDoesNotBargeAroundWideWaiter(t *testing.T) {
 	n.release()
 }
 
+func TestBudgetReserveWakesWaiterAndDrains(t *testing.T) {
+	b := NewBudget(3)
+	first := acquire(t, b, 2)
+	next := make(chan acquireResult, 1)
+	go func() { next <- goAcquire(b, 2) }()
+	waitBudgetQueue(t, b, 1)
+	b.LendReserve(true)
+	var second acquireResult
+	select {
+	case second = <-next:
+		if second.err != nil {
+			t.Fatal(second.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("loan left an eligible waiter blocked")
+	}
+	b.LendReserve(false)
+	if active, peak := b.Stats(); active != 4 || peak != 4 || b.Pressure().LoanUses != 1 {
+		t.Fatalf("return preempted work or lost the loan: active=%d peak=%d", active, peak)
+	}
+	go func() { next <- goAcquire(b, 2) }()
+	waitBudgetQueue(t, b, 1)
+	first()
+	waitBudgetQueue(t, b, 1)
+	second.release()
+	third := <-next
+	if third.err != nil {
+		t.Fatal(third.err)
+	}
+	third.release()
+	if active, _ := b.Stats(); active != 0 || b.Capacity() != 3 {
+		t.Fatalf("did not drain: active=%d budget=%d", active, b.Capacity())
+	}
+}
+
 func TestBudgetAdmitsOversizedRunAlone(t *testing.T) {
 	b := NewBudget(2)
 	large := make(chan acquireResult, 1)

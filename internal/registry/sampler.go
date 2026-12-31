@@ -27,6 +27,88 @@ var autotuneTick = autotuneWindow
 // so tests can drive the sampler's classification deterministically.
 var sampleCPUTimes = ProcessCPUTimes
 
+// The process gate lends one default reserve token, not another session.
+// Count grants that needed it so removing the wait doesn't undo the loan.
+type budgetSample struct {
+	permit.Pressure
+	at         time.Time
+	cpuUs      uint64
+	throttleUs uint64
+}
+
+func (r *Registry) budgetSample() budgetSample {
+	user, sys := ProcessCPUTimes()
+	return budgetSample{
+		Pressure:   r.cpuGate.Pressure(),
+		at:         time.Now(),
+		cpuUs:      user + sys,
+		throttleUs: readCgroupThrottle().ThrottleUs,
+	}
+}
+
+type reserveLoan struct {
+	active   bool
+	quiet    int
+	cooldown int
+}
+
+func (l *reserveLoan) observe(prev, cur budgetSample, capacity int) bool {
+	elapsed := cur.at.Sub(prev.at).Microseconds()
+	// Fall back on missing/reset accounting, sustained throttling, or CPU
+	// saturation. Two quiet windows avoid cycling on a brief gap in traffic.
+	switch {
+	case elapsed <= 0 || prev.cpuUs == 0 || cur.cpuUs < prev.cpuUs ||
+		cur.throttleUs < prev.throttleUs ||
+		cur.throttleUs-prev.throttleUs >= uint64(elapsed)/10 ||
+		float64(cur.cpuUs-prev.cpuUs) >= autotuneCPUHigh*float64(capacity)*float64(elapsed):
+		l.active, l.quiet, l.cooldown = false, 0, 2
+	case l.cooldown > 0:
+		l.cooldown--
+	case cur.WaitUs-prev.WaitUs >= elapsed/100 || cur.Waiters > 0 || cur.LoanUses > prev.LoanUses:
+		l.active, l.quiet = true, 0
+	case l.active:
+		l.quiet++
+		if l.quiet >= 2 {
+			l.active = false
+		}
+	}
+	return l.active
+}
+
+// StartCPUSampler returns a stop function for the serving lifetime, or nil
+// for a fixed plan. Startup probes and calibration never drive the sampler.
+func (r *Registry) StartCPUSampler() func() {
+	if !r.cpuPlan.elastic {
+		return nil
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	prev := r.budgetSample()
+	go func() {
+		defer close(done)
+		t := time.NewTicker(autotuneWindow)
+		defer t.Stop()
+		var loan reserveLoan
+		for {
+			select {
+			case <-stop:
+				r.cpuGate.LendReserve(false)
+				return
+			case <-t.C:
+				cur := r.budgetSample()
+				active := loan.active
+				if loan.observe(prev, cur, r.cpuPlan.Capacity) != active {
+					r.cpuGate.LendReserve(loan.active)
+				}
+				prev = cur
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		<-done
+	}
+}
+
 // startSampler starts the traffic sampler for a scripted model. It is a no-op
 // once started.
 func (r *ScriptResources) startSampler(cores int) {

@@ -28,9 +28,9 @@ module Emb
 
     def self.last_instance = Thread.current[LAST_INSTANCE]
 
-    def initialize(size, urls, redis_options)
+    def initialize(size, urls, redis_options, connection_lifetime: nil)
       @pools = urls.map do |url|
-        RoundRobinPool.new(size) do
+        RoundRobinPool.new(size, connection_lifetime:) do
           RedisClient.new(url: url, **redis_options)
         end
       end
@@ -82,7 +82,7 @@ module Emb
       Thread.current[LAST_INSTANCE] = label if Emb::Telemetry.available?
       debug = Emb.debug?
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC) if debug
-      result = pool.with { |r| r.call(*args) }
+      result = pool.with(args) { |r| r.call(*args) }
       log_command(args, started) if debug
       result
     end

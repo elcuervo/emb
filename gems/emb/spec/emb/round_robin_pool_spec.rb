@@ -181,6 +181,86 @@ RSpec.describe Emb::RoundRobinPool do
     end
   end
 
+  describe 'connection lifetime' do
+    it 'expires each socket independently and only on a fresh checkout' do
+      now = 100
+      allow(Process).to receive(:clock_gettime).and_call_original
+      allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now }
+      pool = described_class.new(2, connection_lifetime: 10) { RedisClient.new(port: EMB_PORT, protocol: 2) }
+      allow(pool).to receive(:rand).and_return(0.5, 0.9)
+      2.times { pool.with { |conn| expect(conn.call('PING')).to eq('PONG') } }
+
+      now += 5
+      pool.with do |conn|
+        expect(conn).not_to be_connected
+        expect(conn.call('PING')).to eq('PONG')
+      end
+      pool.with do |conn|
+        expect(conn).to be_connected
+        now += 10
+        expect(pool.with(&:connected?)).to be_truthy
+      end
+      2.times { expect(pool.with(&:connected?)).to be_falsey }
+    end
+  end
+
+  describe 'adaptive rotation' do
+    subject(:client) { Emb.new(pool: 2, connection_lifetime: :adaptive) }
+
+    let(:sockets) { Array.new(2) { instance_spy(RedisClient) } }
+
+    before do
+      allow(RedisClient).to receive(:new).and_return(*sockets)
+      now = 0.0
+      allow(Process).to receive(:clock_gettime).and_call_original
+      allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now }
+      sockets.each do |socket|
+        allow(socket).to receive(:call) do |*args|
+          now += args.last.to_f / 1000
+          args.last
+        end
+      end
+    end
+
+    def request(milliseconds, model = 'text')
+      client.send_command('EMB', model, milliseconds.to_s)
+    end
+
+    it 'waits for repeated outliers and retires only the affected socket before its next use' do
+      8.times { request(40) }
+      [120, 40, 40, 40, 40, 40].each { |ms| request(ms) }
+      expect(request(120)).to eq('120')
+      expect(sockets.first).not_to have_received(:close)
+      2.times { request(40) }
+      expect(sockets.first).to have_received(:close).once
+      expect(sockets.last).not_to have_received(:close)
+      expect(sockets.first).to have_received(:call).exactly(9).times
+    end
+
+    it 'does not count cache hits, model cost differences or stale outliers against healthy sockets' do
+      8.times do
+        request(40)
+        request(150, 'larger')
+      end
+      8.times { request(1) }
+      [40, 40, 120, 40, 40, 40, 40, 40, 40, 40, 120, 40, 40].each { |ms| request(ms) }
+      sockets.each { |socket| expect(socket).not_to have_received(:close) }
+    end
+
+    it 'does not treat failed or multi-text calls as slow single-query responses' do
+      8.times { request(40) }
+      request(120)
+      request(40)
+      client.send_command('EMB', 'text', 'one', '200')
+      request(40)
+      allow(sockets.first).to receive(:call).and_raise(RedisClient::ReadTimeoutError)
+      expect { request(200) }.to raise_error(RedisClient::ReadTimeoutError)
+      request(40)
+      expect { request(200) }.to raise_error(RedisClient::ReadTimeoutError)
+      expect(sockets.first).not_to have_received(:close)
+    end
+  end
+
   describe 'concurrency' do
     it 'never uses one connection from two threads at once and runs in parallel' do
       tracker = Tracker.new

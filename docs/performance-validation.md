@@ -119,6 +119,12 @@ than identify it, and a key that drifted with them could never be compared with
 itself. Matching identities satisfy the host check even when sampled verdicts
 differ; they do not establish workload equivalence.
 
+Each bundle's `layouts` lists the live `EMB.INFO` CPU budget, workers,
+intra-op threads and calibration source/reason per tier and server boot.
+Use `cache: true` for cache-hit cells and `false` for the other workloads.
+`host.server_budget` describes the host, not the container's inference budget.
+Older bundles lack this layout evidence.
+
 ### Refusal rules
 
 - **Baseline capture** (`just bench-fargate-baseline`) refuses an unqualified
@@ -212,6 +218,39 @@ burst above is skipped on a host whose CPU fraction cannot reach 0.90 — and th
 one-core arm (`saturation-enforced`) is where that assertion is enforced per
 change instead. Verified on the development machine: 16 pass, 1 skip, 0 fail,
 67 s.
+
+## Modal CPU budget smoke
+
+Run `just bench-cpu-modal` inside `nix develop` with a configured Modal
+account. It builds the local server and uses four capped vCPUs and 16 GiB.
+The first run downloads public SigLIP2 INT8 and multilingual E5 base FP32
+weights into a Modal volume. No local models or production queries are needed.
+
+The smoke compares `auto` with a fixed reserve of one and a fixed budget of
+four. It checks two demand and cache-only recovery cycles, unchanged worker
+layouts and matching vectors. Mixed traffic uses 24 paired searches/s and 35%
+cache hits. Burst throughput and mixed p95 are observations on the same host,
+not portable thresholds or a production performance guarantee.
+
+## Modal connection balancing smoke
+
+`just bench-connections-modal` runs five local `emb` processes with four Go
+threads each on a shared 20-vCPU, 32 GiB Modal container. It uses the CPU
+smoke's public models and the working-tree Ruby client. A TCP proxy pins 100
+sockets from 20 five-connection pools to replicas. It compares persistent
+sockets, an accelerated six-second lifetime and adaptive rotation, starting
+skewed, balanced and with a fifth replica receiving no existing connections. Replacements
+choose uniformly at random, not by load.
+
+Each synthetic search forces both lazy embeddings. Three open-loop phases
+run at 65, 90 and 70 searches/s with about 31%, 35% and 18% repeated queries.
+Latency starts at scheduled arrival. The smoke checks vector shape, command
+counts, errors, timed turnover and adaptive reconnect volume. Compare peak
+replica share, tail latency and traffic reaching the fifth replica within
+a run. Adaptive rotation needs a latency signal; it does not guarantee
+discovery of a new replica. This simulates TCP pinning, not AWS placement
+policy, network or TLS costs. To change only the socket placement draws,
+run `modal run bench/smoke/modal_connections.py --seed 912`.
 
 ## Regression gate for the plain embedding path
 

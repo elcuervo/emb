@@ -49,6 +49,7 @@ type ModelEntry struct {
 	cpuPolicy    bool
 	cpuThreads   int
 	cpuBudget    int
+	pairSlots    int // fallback room alongside the other preloaded CPU pool; zero disables
 	cpuGate      *permit.Budget
 	calibrate    bool
 	tunedWorkers atomic.Int64
@@ -179,6 +180,10 @@ func (e *ModelEntry) Embeddable() bool {
 }
 
 func (e *ModelEntry) CPUSettings() (enabled bool, budget, share, threads int, spinning bool) {
+	budget = e.cpuBudget
+	if e.cpuGate != nil {
+		budget = e.cpuGate.Capacity()
+	}
 	if e.cudaResolved() {
 		threads = e.cfg.IntraOpThreads
 		if threads <= 0 {
@@ -187,7 +192,7 @@ func (e *ModelEntry) CPUSettings() (enabled bool, budget, share, threads int, sp
 		if !e.cpuPolicy || e.cpuGate == nil {
 			return false, 0, 0, threads, e.cfg.AllowsSpinning()
 		}
-		return true, e.cpuBudget, e.cpuThreads, threads, e.cfg.AllowsSpinning()
+		return true, budget, e.cpuThreads, threads, e.cfg.AllowsSpinning()
 	}
 	if !e.cpuPolicy {
 		threads = e.cfg.IntraOpThreads
@@ -209,7 +214,7 @@ func (e *ModelEntry) CPUSettings() (enabled bool, budget, share, threads int, sp
 	if e.cfg.AllowSpinning == nil {
 		spinning = false
 	}
-	return true, e.cpuBudget, e.cpuThreads, threads, spinning
+	return true, budget, e.cpuThreads, threads, spinning
 }
 
 // ShareReclaimed reports whether this model's per-model reservation was reclaimed
@@ -489,6 +494,10 @@ func NewWithConfig(cfg *config.Config) (*Registry, error) {
 func (r *Registry) CPUStatus() CPUPlan {
 	plan := r.cpuPlan
 	if r.cpuGate != nil {
+		if plan.elastic {
+			plan.Budget = r.cpuGate.Capacity()
+			plan.Reserve = plan.Capacity - plan.Budget
+		}
 		plan.Active, plan.Peak = r.cpuGate.Stats()
 		pressure := r.cpuGate.Pressure()
 		plan.AdmissionWaitUs = pressure.WaitUs
@@ -872,9 +881,39 @@ func (e *ModelEntry) ensurePool() error {
 		execMode = onnx.ExecModeParallel
 	}
 
+	// Width-one CPU workers run on their calling thread. Share the graph
+	// across trials and serving, but give every worker its own tensors.
+	type cpuWorkerFactory interface {
+		NewCPUWorker() *onnx.RuntimeSession
+		Close() error
+	}
+	var shared cpuWorkerFactory
+	defer func() {
+		if shared != nil {
+			_ = shared.Close()
+		}
+	}()
+	shareWorkers := false
 	sessionFactoryFor := func(threads int) (onnx.Session, error) {
-		return newRuntimeSession(modelData, cfg.ONNX, inputNames, []string{cfg.OutputTensor}, cfg.Dim, out.Rank,
+		if shared != nil {
+			if threads == 1 {
+				return shared.NewCPUWorker(), nil
+			}
+			err := shared.Close()
+			shared = nil
+			if err != nil {
+				return nil, err
+			}
+		}
+		sess, err := newRuntimeSession(modelData, cfg.ONNX, inputNames, []string{cfg.OutputTensor}, cfg.Dim, out.Rank,
 			threads, cfg.InterOpThreads, execMode, spinning, providerCfg)
+		if err == nil && shareWorkers && threads == 1 {
+			if factory, ok := sess.(cpuWorkerFactory); ok {
+				shared = factory
+				return shared.NewCPUWorker(), nil
+			}
+		}
+		return sess, err
 	}
 	sessionFactory := func() (onnx.Session, error) { return sessionFactoryFor(intraThreads) }
 
@@ -957,6 +996,7 @@ func (e *ModelEntry) ensurePool() error {
 		// GPU layout was fixed above; no CPU calibration or policy multiplication.
 	case cpuPolicy && e.calibrate && (cfg.IntraOpThreads <= 0 || cfg.Workers <= 0):
 		budget := max(1, e.cpuThreads)
+		shareWorkers = timeoutMS == 0 && cfg.Workers <= 0 && execMode == onnx.ExecModeSequential
 		// Trial the batch shape the pool actually serves: a batcher coalesces
 		// concurrent requests, so single-row scoring under-provisions width.
 		batch := 1
@@ -976,12 +1016,21 @@ func (e *ModelEntry) ensurePool() error {
 			}
 			return sess, nil
 		}, tok, cfg.Dim, cfg.MaxLength, budget, autoTuneWorkers(cfg.ONNX, budget), cfg.IntraOpThreads, cfg.Workers, timeoutMS > 0, batch)
-		// Only a calibrated choice replaces the policy layout. A fallback or an
-		// unresolved trial would otherwise collapse the model to the fallback's
-		// single thread while the process holds headroom — the defect the policy
-		// exists to fix — so the derived layout is kept and the reason reported.
-		if layout.Source == "calibrated" {
+		// Never substitute the serial baseline just because the search timed out.
+		switch {
+		case layout.Source == "calibrated" || layout.Reason == "deadline_measured":
 			intraThreads, numWorkers = layout.Threads, layout.Workers
+		case layout.Reason == "deadline" && timeoutMS > 0 && e.pairSlots > 0:
+			// Don't let an unmeasured batch width displace the other pool's workers.
+			intraThreads = min(intraThreads, e.pairSlots)
+		case layout.Reason == "over_budget" && shareWorkers && cfg.IntraOpThreads == 0 &&
+			(cfg.CapacityProfile() == "throughput" || e.pairSlots > numWorkers) &&
+			!e.cpuShareReclaimed && e.cpuBudget > numWorkers:
+			// A one-token share cannot trial concurrent runs. Allow one extra
+			// shared worker to borrow idle tokens, still charged at admission.
+			if autoTuneWorkers(cfg.ONNX, numWorkers+1) > numWorkers {
+				numWorkers++
+			}
 		}
 		e.setLayout(layoutOutcome{Source: layout.Source, Reason: layout.Reason, Workers: numWorkers, Threads: intraThreads, Share: e.cpuThreads, Elapsed: layout.Elapsed})
 		e.tunedThreads.Store(int64(intraThreads))
@@ -1808,6 +1857,16 @@ func (r *Registry) LayoutsDecided() (bool, string) {
 	return true, ""
 }
 
+// PreloadOrder puts the smaller CPU share first so a batcher can account
+// for the actual number of workers left by a failed determinism probe.
+func (r *Registry) PreloadOrder() []*ModelEntry {
+	entries := r.List()
+	if r.cpuPlan.elastic && len(entries) == 2 && entries[0].cpuThreads > entries[1].cpuThreads {
+		entries[0], entries[1] = entries[1], entries[0]
+	}
+	return entries
+}
+
 // Initialize loads the model's embedding pool and returns only when its layout
 // is decided (or the load failed). It is the startup path: it holds the registry
 // read lock for the load's duration, so a concurrent Close waits for it instead
@@ -1820,7 +1879,10 @@ func (r *Registry) Initialize(name string) error {
 	if !ok {
 		return fmt.Errorf("model '%s' not found", name)
 	}
-	entry.once.Do(entry.startLoad)
+	entry.once.Do(func() {
+		entry.pairSlots = r.pairFallbackSlots(entry)
+		entry.startLoad()
+	})
 	return entry.loadErr
 }
 
