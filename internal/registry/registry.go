@@ -883,7 +883,11 @@ func (e *ModelEntry) ensurePool() error {
 
 	// Width-one CPU workers run on their calling thread. Share the graph
 	// across trials and serving, but give every worker its own tensors.
-	var shared *onnx.RuntimeSession
+	type cpuWorkerFactory interface {
+		NewCPUWorker() *onnx.RuntimeSession
+		Close() error
+	}
+	var shared cpuWorkerFactory
 	defer func() {
 		if shared != nil {
 			_ = shared.Close()
@@ -904,8 +908,8 @@ func (e *ModelEntry) ensurePool() error {
 		sess, err := newRuntimeSession(modelData, cfg.ONNX, inputNames, []string{cfg.OutputTensor}, cfg.Dim, out.Rank,
 			threads, cfg.InterOpThreads, execMode, spinning, providerCfg)
 		if err == nil && shareWorkers && threads == 1 {
-			if runtime, ok := sess.(*onnx.RuntimeSession); ok {
-				shared = runtime
+			if factory, ok := sess.(cpuWorkerFactory); ok {
+				shared = factory
 				return shared.NewCPUWorker(), nil
 			}
 		}
