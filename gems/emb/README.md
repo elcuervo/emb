@@ -141,8 +141,19 @@ Each socket gets a random lifetime between half and all of the configured
 interval. The next checkout after expiry closes the old socket **before**
 sending a command. The normal connection setup runs again; no in-flight
 request is interrupted or replayed. No background timer runs. Use a positive
-number of seconds or `nil` (default, including `Emb.new(connection_lifetime: nil)`
-to override global rotation). New connections can land on the same replica.
+number of seconds, `:adaptive` or `nil` (default; `Emb.new(connection_lifetime: nil)`
+also overrides global rotation). New connections can land on the same replica.
+
+`Emb.new(connection_lifetime: :adaptive)` rotates only sockets that repeatedly
+serve slow single-text `EMB` requests. It measures successful calls after
+checkout, ignoring replies under 5 ms (likely cache hits). Each pool learns a
+rolling average per model. After four observations, a call counts as slow if
+it exceeds that average by both 35% and 15 ms. Two slow calls in the socket's
+last four measured calls retire it on its next checkout. A pool of one stays
+persistent. No probes or retries are added.
+
+Adaptive rotation cannot discover an idle replica if existing connections
+are equally fast. Use a timed lifetime when guaranteed turnover matters.
 Leave rotation off for direct endpoints or well-balanced pools: reconnecting
 costs a handshake and can make a balanced split less even.
 

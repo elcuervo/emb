@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative 'adaptive_rotation'
+
 module Emb
   # A thread-safe pool of N RedisClient connections with work-conserving
   # round-robin selection. Behind connection-level load balancers (AWS Service
@@ -37,7 +39,11 @@ module Emb
       raise ArgumentError, "pool size must be >= 1 (got #{size})" if size < 1
 
       @size = size
-      configure_rotation(connection_lifetime) unless connection_lifetime.nil?
+      if connection_lifetime == :adaptive
+        @adaptive = AdaptiveRotation.new(size) if size > 1
+      elsif !connection_lifetime.nil?
+        configure_rotation(connection_lifetime)
+      end
       @connections = Array.new(size, &)
       @free = free_queue
       INSTANCES&.[]=(self, self)
@@ -48,12 +54,12 @@ module Emb
     # waits for the first connection to free. A nested `with` from the same
     # thread re-enters the connection this pool already holds; other pools are
     # unaffected.
-    def with(&)
+    def with(command = nil, &)
       held = Thread.current[THREAD_KEY]
       if held&.key?(self)
         yield @connections[held[self]]
       else
-        acquire(held, &)
+        acquire(held, command, &)
       end
     end
 
@@ -63,6 +69,7 @@ module Emb
     def reload_after_fork!
       @connections.each { |conn| conn.close if conn.respond_to?(:close) }
       @expires_at&.fill(nil)
+      @adaptive = AdaptiveRotation.new(@size) if @adaptive
       @free = free_queue(exclude: Thread.current[THREAD_KEY]&.[](self))
     end
 
@@ -89,7 +96,7 @@ module Emb
     def configure_rotation(seconds)
       lifetime = seconds.to_f if seconds.is_a?(Numeric) && seconds.real?
       unless lifetime&.positive? && lifetime.finite?
-        raise ArgumentError, 'connection_lifetime must be a finite positive number of seconds or nil'
+        raise ArgumentError, 'connection_lifetime must be :adaptive, a finite positive number of seconds or nil'
       end
 
       @lifetime = lifetime
@@ -109,23 +116,21 @@ module Emb
 
     # Takes the next free connection, records it as held by this thread/pool,
     # and returns it to the queue on exit — even when the block raises.
-    def acquire(held)
-      idx = nil
-      begin
-        idx = @free.pop
-        held ||= {}
-        Thread.current[THREAD_KEY] = held
-        held[self] = idx
-        rotate_if_due(idx) if @expires_at
-        yield @connections[idx]
-      ensure
-        # idx stays nil when no connection was taken; otherwise the taken index
-        # is returned even on async interrupt.
-        if idx
-          held&.delete(self)
-          Thread.current[THREAD_KEY] = nil if held&.empty?
-          @free << idx
-        end
+    def acquire(held, command, &)
+      idx = @free.pop
+      held ||= {}
+      Thread.current[THREAD_KEY] = held
+      held[self] = idx
+      return @adaptive.with(idx, @connections[idx], command, &) if @adaptive
+
+      rotate_if_due(idx) if @expires_at
+      yield @connections[idx]
+    ensure
+      # idx stays nil if interrupted while waiting for a free connection.
+      if idx
+        held&.delete(self)
+        Thread.current[THREAD_KEY] = nil if held&.empty?
+        @free << idx
       end
     end
   end

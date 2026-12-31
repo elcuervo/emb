@@ -19,6 +19,7 @@ end
 
 srand(648)
 options = JSON.parse(ARGV.fetch(0), symbolize_names: true)
+options[:connection_lifetime] = :adaptive if options[:connection_lifetime] == 'adaptive'
 # Each Puma worker owns a five-socket pool. Establish every flow before the replay.
 clients = Array.new(20) do
   client = Emb.new(url: 'redis://127.0.0.1:16400', pool: 5, lazy: :batch, read_timeout: 5,

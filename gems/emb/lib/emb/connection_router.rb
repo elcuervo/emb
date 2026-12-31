@@ -82,7 +82,7 @@ module Emb
       Thread.current[LAST_INSTANCE] = label if Emb::Telemetry.available?
       debug = Emb.debug?
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC) if debug
-      result = pool.with { |r| r.call(*args) }
+      result = pool.with(args) { |r| r.call(*args) }
       log_command(args, started) if debug
       result
     end

@@ -87,7 +87,10 @@ async def replay(nodes, split, lifetime, seed):
             if proc.returncode is None:
                 proc.kill()
                 await proc.wait()
-    if lifetime:
+    if lifetime == "adaptive":
+        # Equal service times need not create new flows, even after scale-out.
+        assert opened < 2 * sum(split), f"adaptive churn: {opened} sockets"
+    elif lifetime:
         assert opened >= 2 * sum(split) and min(rows[-1]["commands"]) > 0, rows
     else:
         assert opened == sum(split)
@@ -96,20 +99,22 @@ async def replay(nodes, split, lifetime, seed):
 
 
 @app.function(image=client_image, cpu=(20, 20), memory=32768, timeout=900, volumes={"/models": models})
-def run():
+def run(seed):
     prepare_models()
     with ExitStack() as stack:
         nodes = [stack.enter_context(server(PORT + i)) for i in range(5)]
         assert all(fields(c, "EMB.STATS")["cpu_capacity"] == 4 for c in nodes)
         results = []
         for i, split in enumerate(([30, 24, 20, 16, 10], [20] * 5, [25, 25, 25, 25, 0])):
-            # Accelerated lifetime: exercise several generations in seconds, not minutes.
-            for lifetime in ([6, None] if i == 1 else [None, 6]):
-                rows = asyncio.run(replay(nodes, split, lifetime, 648 + i))
-                results.append(dict(split=split, lifetime=lifetime, rows=rows))
+            # Rotate arm order; six seconds accelerates only the timed control.
+            arms = [None, 6, "adaptive"]
+            for lifetime in arms[i:] + arms[:i]:
+                print(f"split={split} lifetime={lifetime}", flush=True)
+                rows = asyncio.run(replay(nodes, split, lifetime, seed + i))
+                results.append(dict(split=split, seed=seed + i, lifetime=lifetime, rows=rows))
         return results
 
 
 @app.local_entrypoint()
-def main():
-    print(json.dumps(run.remote(), indent=2))
+def main(seed: int = 648):
+    print(json.dumps(run.remote(seed), indent=2))
